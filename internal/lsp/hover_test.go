@@ -1275,13 +1275,14 @@ end
 	uri := "file://" + path
 	server.docs.Set(uri, src)
 
-	// line 5 is the bare call `schema(source, true, block)`
+	// line 5 is the bare call `schema(source, true, block)`: a call of
+	// schema/3, the private function (the macro is schema/2).
 	call := hoverAt(t, server, uri, 5, 4)
 	if call == nil {
 		t.Fatal("expected hover on the bare call")
 	}
-	if !strings.Contains(call.Contents.Value, "defmacro schema") {
-		t.Errorf("expected the macro signature on a call, got:\n%s", call.Contents.Value)
+	if !strings.Contains(call.Contents.Value, "defp schema(source, meta?, block)") || strings.Contains(call.Contents.Value, "@type") {
+		t.Errorf("expected the signature of schema/3 on a call, got:\n%s", call.Contents.Value)
 	}
 
 	// line 8 is `@spec build(schema()) :: schema()` — col 14 is on the type
@@ -1320,5 +1321,29 @@ end`
 	}
 	if !strings.Contains(h.Contents.Value, "Builds an admin URL.") {
 		t.Errorf("hover missing the doc: %q", h.Contents.Value)
+	}
+}
+
+func TestHover_BoundVariableStartsNoBEAM(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	docURI := "file://" + filepath.Join(server.projectRoot, "lib/vars.ex")
+	server.docs.Set(docURI, `defmodule MyApp.Vars do
+  def run(list) do
+    length = Enum.count(list)
+    length + 1
+  end
+end
+`)
+
+	if hover := hoverAt(t, server, docURI, 3, 5); hover != nil {
+		t.Errorf("hover on a variable = %q, want none", hover.Contents.Value)
+	}
+	server.beamMu.Lock()
+	started := len(server.beams)
+	server.beamMu.Unlock()
+	if started != 0 {
+		t.Errorf("hover on a variable started %d BEAM processes, want 0", started)
 	}
 }

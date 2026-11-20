@@ -1278,114 +1278,6 @@ end
 	}
 }
 
-func TestFindProjectRoot(t *testing.T) {
-	// Helper: create a directory tree inside t.TempDir() and return the root.
-	mktree := func(t *testing.T, files []string) string {
-		t.Helper()
-		root := t.TempDir()
-		for _, rel := range files {
-			full := filepath.Join(root, rel)
-			if strings.HasSuffix(rel, "/") {
-				if err := os.MkdirAll(full, 0o755); err != nil {
-					t.Fatal(err)
-				}
-				continue
-			}
-			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(full, []byte(""), 0o644); err != nil {
-				t.Fatal(err)
-			}
-		}
-		return root
-	}
-
-	t.Run("new layout at root", func(t *testing.T) {
-		root := mktree(t, []string{".dexter/dexter.db", "apps/app/lib/foo.ex"})
-		got := FindProjectRoot(filepath.Join(root, "apps", "app"))
-		if got != root {
-			t.Errorf("got %q, want %q", got, root)
-		}
-	})
-
-	t.Run("legacy file at root", func(t *testing.T) {
-		root := mktree(t, []string{".dexter.db", "apps/app/lib/foo.ex"})
-		got := FindProjectRoot(filepath.Join(root, "apps", "app"))
-		if got != root {
-			t.Errorf("got %q, want %q", got, root)
-		}
-	})
-
-	t.Run("git fallback", func(t *testing.T) {
-		root := mktree(t, []string{".git/", "apps/app/lib/foo.ex"})
-		got := FindProjectRoot(filepath.Join(root, "apps", "app"))
-		if got != root {
-			t.Errorf("got %q, want %q", got, root)
-		}
-	})
-
-	t.Run("git worktree file", func(t *testing.T) {
-		root := mktree(t, []string{".git", "lib/foo.ex"})
-		got := FindProjectRoot(filepath.Join(root, "lib"))
-		if got != root {
-			t.Errorf("got %q, want %q", got, root)
-		}
-	})
-
-	t.Run("nested linked worktree does not climb to the main checkout's index", func(t *testing.T) {
-		root := mktree(t, []string{".dexter/dexter.db", ".git/HEAD", "wt/lib/foo.ex"})
-		wt := filepath.Join(root, "wt")
-		if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+filepath.Join(root, ".git", "worktrees", "wt")+"\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if got := FindProjectRoot(filepath.Join(wt, "lib"), "mix.exs"); got != wt {
-			t.Errorf("got %q, want %q", got, wt)
-		}
-	})
-
-	t.Run("wrong marker types are ignored", func(t *testing.T) {
-		root := mktree(t, []string{".dexter/dexter.db/", ".dexter.db/", "mix.exs/", "lib/"})
-		start := filepath.Join(root, "lib")
-		got := FindProjectRoot(start, "mix.exs")
-		if got != start {
-			t.Errorf("got %q, want %q", got, start)
-		}
-	})
-
-	t.Run("mix.exs extra marker", func(t *testing.T) {
-		root := mktree(t, []string{"apps/app/mix.exs", "apps/app/lib/foo.ex"})
-		start := filepath.Join(root, "apps", "app", "lib")
-		got := FindProjectRoot(start, "mix.exs")
-		want := filepath.Join(root, "apps", "app")
-		if got != want {
-			t.Errorf("got %q, want %q", got, want)
-		}
-	})
-
-	t.Run("no marker returns input", func(t *testing.T) {
-		root := mktree(t, []string{"lib/foo.ex"})
-		start := filepath.Join(root, "lib")
-		got := FindProjectRoot(start)
-		if got != start {
-			t.Errorf("got %q, want %q", got, start)
-		}
-	})
-
-	t.Run("new layout preferred over legacy", func(t *testing.T) {
-		// New layout at the repo root, legacy file inside a nested subdir.
-		// Walking up from the subdir must return the repo root (matching
-		// .dexter/dexter.db first), not the subdir — a reversed priority
-		// would incorrectly match the closer .dexter.db.
-		root := mktree(t, []string{".dexter/dexter.db", "apps/app/.dexter.db"})
-		cwd := filepath.Join(root, "apps", "app")
-		got := FindProjectRoot(cwd)
-		if got != root {
-			t.Errorf("got %q, want %q", got, root)
-		}
-	})
-}
-
 // makeFile creates a real file so IndexFile's os.Stat succeeds, and returns its path.
 func makeFile(t *testing.T, dir, name string) string {
 	t.Helper()
@@ -2087,5 +1979,102 @@ func TestListFilePathsUnder(t *testing.T) {
 	}
 	if got, _ := s.ListFilePathsUnder(filepath.Join(dir, "lib/a.ex")); len(got) != 0 {
 		t.Errorf("ListFilePathsUnder(file) = %v, want none", got)
+	}
+}
+
+// SameDatabaseFile compares the inode of the file at the index path with the
+// one Open opened. A copy at the path, or no file, is not the same file.
+func TestSameDatabaseFile(t *testing.T) {
+	root := t.TempDir()
+	s, err := Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	if same, err := s.SameDatabaseFile(); err != nil || !same {
+		t.Fatalf("SameDatabaseFile() = %v, %v; want true", same, err)
+	}
+	path := DBPath(root)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path, path+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if same, err := s.SameDatabaseFile(); err != nil || same {
+		t.Fatalf("with no file at the path: SameDatabaseFile() = %v, %v; want false", same, err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if same, err := s.SameDatabaseFile(); err != nil || same {
+		t.Fatalf("with a copy at the path: SameDatabaseFile() = %v, %v; want false", same, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".moved", path); err != nil {
+		t.Fatal(err)
+	}
+	if same, err := s.SameDatabaseFile(); err != nil || !same {
+		t.Fatalf("with the file moved back: SameDatabaseFile() = %v, %v; want true", same, err)
+	}
+}
+
+// TestWriteGenerationMovesOnEveryWrite: caches keyed by WriteGeneration
+// (use chains, injected delegates) must see each write, also one of an
+// editor buffer, which a rename of open files makes.
+func TestWriteGenerationMovesOnEveryWrite(t *testing.T) {
+	s, dir := setupTestStore(t)
+	path := filepath.Join(dir, "a.ex")
+	if err := os.WriteFile(path, []byte("defmodule A do\nend\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	defs := []parser.Definition{{Module: "A", Line: 1, FilePath: path, Kind: "module"}}
+	for name, write := range map[string]func() error{
+		"file":   func() error { return s.IndexFileWithRefs(path, defs, nil) },
+		"buffer": func() error { return s.IndexBufferWithRefs(path, defs, nil) },
+		"remove": func() error { return s.RemoveFile(path) },
+	} {
+		before := s.WriteGeneration()
+		if err := write(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if s.WriteGeneration() == before {
+			t.Errorf("%s: WriteGeneration did not move", name)
+		}
+	}
+}
+
+// TestListSubmodulesMatchesTheExactPrefix: `_` and case are not wildcards. A
+// rename of MyApp.Api_V1 must not take MyApp.ApiXV1.Sub or MyApp.api_v1.Sub
+// along.
+func TestListSubmodulesMatchesTheExactPrefix(t *testing.T) {
+	s, dir := setupTestStore(t)
+	defer func() { _ = s.Close() }()
+
+	path := writeElixirFile(t, dir, "lib/api.ex", `defmodule MyApp.Api_V1 do
+end
+defmodule MyApp.Api_V1.Sub do
+end
+defmodule MyApp.ApiXV1.Sub do
+end
+defmodule MyApp.api_v1.Sub do
+end
+`)
+	defs, _, err := parser.ParseFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.IndexFile(path, defs); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ListSubmodules("MyApp.Api_V1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "MyApp.Api_V1.Sub" {
+		t.Fatalf("ListSubmodules = %v, want [MyApp.Api_V1.Sub]", got)
 	}
 }

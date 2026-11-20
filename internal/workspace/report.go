@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/remoteoss/dexter/internal/notify"
@@ -14,26 +15,29 @@ const (
 	condWatch         = "watcher"
 	condWatchCoverage = "watcher.coverage"
 	condWatchFallback = "watcher.fallback"
+	condStrayIndex    = "root.stray-index"
 )
 
-// reportRoot warns when the workspace root does not look like a project. An
+// reportRoot warns when the workspace root does not look like a project, and
+// about old indexes above it that no session uses (they can be very large). An
 // editor decides what it opens, so Dexter serves the directory anyway; the
 // warning is shown in every editor that attaches, because each of them pays for
 // the index.
 func reportRoot(root string, reporter *notify.Reporter) {
-	if store.IsHomeDir(root) {
-		if store.HasIndex(root) {
-			return
-		}
+	if msg := store.StrayIndexMessage(store.StrayIndexesAbove(root)); msg != "" {
+		reporter.Set(condStrayIndex, notify.Warning, msg)
+	}
+	var notProject *store.NotProjectError
+	if !errors.As(store.NonProjectRootError(root), &notProject) {
+		return
+	}
+	if notProject.Home {
 		reporter.Set(condRoot, notify.Warning, fmt.Sprintf(
 			"Dexter: %s is your home directory, not a project, but the editor opened it as the workspace. Dexter indexes it anyway, which can take a long time. Open the project directory instead, or set --root <path> in the dexter command of the editor.", root))
 		return
 	}
-	if store.LooksLikeProject(root) {
-		return
-	}
 	reporter.Set(condRoot, notify.Warning, fmt.Sprintf(
-		"Dexter: %s does not look like an Elixir project (no mix.exs, .git, or Dexter database). Dexter indexes it anyway. If it is the wrong directory, open the project directory instead, or set --root <path> in the dexter command of the editor.", root))
+		"Dexter: %s has no mix.exs or .git, so it is probably not an Elixir project. Dexter indexes every file below it, which can be slow. Open the project directory, or set --root <path> in the editor's dexter command.", root))
 }
 
 // damagedIndexMessage explains an index that was damaged and was deleted for
@@ -60,9 +64,14 @@ func otherOpenFailureMessage(root string, err error) string {
 }
 
 // versionMismatchMessage explains an index that was written by another index
-// version and must be rebuilt.
-func versionMismatchMessage(stored, current int) string {
+// version and must be rebuilt. again is set when this build upgraded the index
+// before, so an older build rebuilt it since.
+func versionMismatchMessage(stored, current int, again bool) string {
 	switch {
+	case again:
+		return fmt.Sprintf(
+			"Dexter: an older Dexter build rebuilt this project's index again (index version %d; this build uses %d), so Dexter rebuilds it once more now; navigation is limited until the rebuild ends. An editor or a terminal for this project still runs an older dexter, for example one that mise, Homebrew, or an editor plugin installed, or an editor that was open before the upgrade. Each start of the other build rebuilds the index again. Update that dexter (for example `mise upgrade dexter` or `brew upgrade dexter`) and restart the editor.",
+			stored, current)
 	case stored == 0:
 		return "Dexter: the index has no version, so the build that wrote it did not finish. Rebuilding it now; navigation is limited until the rebuild ends."
 	case stored > current:
@@ -71,7 +80,7 @@ func versionMismatchMessage(stored, current int) string {
 			stored, current)
 	default:
 		return fmt.Sprintf(
-			"Dexter: the index was written by an older Dexter build (index version %d; this build uses %d). Rebuilding it now; navigation is limited until the rebuild ends. This occurs one time after an upgrade.",
+			"Dexter: the index was written by an older Dexter build (index version %d; this build uses %d). Rebuilding it now; navigation is limited until the rebuild ends. This occurs one time after an upgrade. An editor that was open before the upgrade still runs the older build: restart it.",
 			stored, current)
 	}
 }

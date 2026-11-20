@@ -104,6 +104,38 @@ func TestExpressionAtCursor(t *testing.T) {
 			wantFunc: "baz",
 		},
 		{
+			name:     "cursor right after function name, before paren",
+			code:     "    Foo.Bar.baz(123)",
+			line:     0,
+			col:      15,
+			wantMod:  "Foo.Bar",
+			wantFunc: "baz",
+		},
+		{
+			name:     "cursor right after function name, before comma",
+			code:     "    f(Foo.bar, 1)",
+			line:     0,
+			col:      13,
+			wantMod:  "Foo",
+			wantFunc: "bar",
+		},
+		{
+			name:     "cursor at end of line after function name",
+			code:     "    Foo.bar\nx",
+			line:     0,
+			col:      11,
+			wantMod:  "Foo",
+			wantFunc: "bar",
+		},
+		{
+			name:     "cursor after closing paren is not an expression",
+			code:     "    foo(x) + 1",
+			line:     0,
+			col:      10,
+			wantMod:  "",
+			wantFunc: "",
+		},
+		{
 			name:     "cursor on first module segment",
 			code:     "    Foo.bar()",
 			line:     0,
@@ -176,12 +208,12 @@ func TestExpressionAtCursor(t *testing.T) {
 			wantFunc: "",
 		},
 		{
-			name:     "cursor on paren",
+			name:     "cursor on paren touches the function name",
 			code:     "    Foo.bar()",
 			line:     0,
 			col:      11, // the open paren
-			wantMod:  "",
-			wantFunc: "",
+			wantMod:  "Foo",
+			wantFunc: "bar",
 		},
 		// --- Token-aware improvements over char-based version ---
 		{
@@ -434,143 +466,6 @@ func TestExpressionAtCursor_ExprBounds(t *testing.T) {
 	}
 	if ctx2.ExprEnd != 11 {
 		t.Errorf("ExprEnd = %d, want 11", ctx2.ExprEnd)
-	}
-}
-
-func TestArityAtCallsite_KeywordTailCountsAsOneArgument(t *testing.T) {
-	code := "SharedLib.Repo.insert(changeset, returning: true, on_conflict: :replace)"
-	tf := NewTokenizedFile(code)
-	ctx := tf.ExpressionAtCursor(0, strings.Index(code, "insert")+2)
-	if got := tf.ArityAtCallsite(0, ctx.ExprStart, ctx.ExprEnd); got != 2 {
-		t.Fatalf("ArityAtCallsite() = %d, want 2", got)
-	}
-}
-
-func TestArityAtCallsite_ComplexForms(t *testing.T) {
-	tests := []struct {
-		name string
-		code string
-		want int
-	}{
-		{
-			name: "commas in fn body do not add arguments",
-			code: "SharedLib.Worker.run(fn left, right -> {left, right} end)",
-			want: 1,
-		},
-		{
-			name: "trailing do block is a keyword list argument",
-			code: "SharedLib.Worker.run(:value) do\n  :ok\nend",
-			want: 2,
-		},
-		{
-			name: "inline do keyword tail is one argument",
-			code: "SharedLib.Worker.run(:value, do: :ok, else: :error)",
-			want: 2,
-		},
-		{
-			name: "slash without capture is ambiguous",
-			code: "SharedLib.Worker.run / 2",
-			want: -1,
-		},
-		{
-			name: "capture slash supplies arity",
-			code: "&SharedLib.Worker.run/2",
-			want: 2,
-		},
-		{
-			name: "outer block ownership is ambiguous",
-			code: "if SharedLib.Worker.run(:value) do\n  :ok\nend",
-			want: -1,
-		},
-		{
-			name: "parenthesis-free call is ambiguous",
-			code: "SharedLib.Worker.run :value, mode: :fast",
-			want: -1,
-		},
-		{
-			name: "unparenthesized if owns the following commas",
-			code: "SharedLib.Worker.run(if ready, do: :ok, else: :error)",
-			want: 1,
-		},
-		{
-			name: "unparenthesized for owns its generators",
-			code: "SharedLib.Worker.run(for x <- xs, y <- ys, do: {x, y})",
-			want: 1,
-		},
-		{
-			name: "unparenthesized with owns its clauses",
-			code: "SharedLib.Worker.run(with {:ok, a} <- fetch(), {:ok, b} <- load(a), do: b)",
-			want: 1,
-		},
-		{
-			name: "parenthesis-free remote call owns the following commas",
-			code: "SharedLib.Worker.run(MyApp.Accounts.get user, opts)",
-			want: 1,
-		},
-		{
-			name: "parenthesis-free call after a match owns the following commas",
-			code: "SharedLib.Worker.run(result = fetch user, opts)",
-			want: 1,
-		},
-		{
-			name: "parenthesis-free call as the last argument",
-			code: "SharedLib.Worker.run(:value, fetch user)",
-			want: 2,
-		},
-		{
-			name: "parenthesized if keeps outer arguments",
-			code: "SharedLib.Worker.run(if(ready, do: :ok), :value)",
-			want: 2,
-		},
-		{
-			name: "word operators are not calls",
-			code: "SharedLib.Worker.run(a in b, not c, d and e, f or g)",
-			want: 4,
-		},
-		{
-			name: "binary minus is not a call",
-			code: "SharedLib.Worker.run(a - 1, b - c, d)",
-			want: 3,
-		},
-		{
-			name: "unary minus after a space starts a call",
-			code: "SharedLib.Worker.run(fetch -1, d)",
-			want: 1,
-		},
-		{
-			name: "definition head do block is not an argument",
-			code: "def run(left, right) do\n  :ok\nend",
-			want: 2,
-		},
-		{
-			name: "private macro head do block is not an argument",
-			code: "defmacrop run(left) do\n  :ok\nend",
-			want: 1,
-		},
-		{
-			name: "do block ends a parenthesis-free call",
-			code: "SharedLib.Worker.run(case x do\n  _ -> {1, 2}\nend, y)",
-			want: 2,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			tf := NewTokenizedFile(tt.code)
-			ctx := tf.ExpressionAtCursor(0, strings.Index(tt.code, "run")+1)
-			if got := tf.ArityAtCallsite(0, ctx.ExprStart, ctx.ExprEnd); got != tt.want {
-				t.Fatalf("ArityAtCallsite() = %d, want %d", got, tt.want)
-			}
-		})
-	}
-}
-
-func TestArityAtCallsite_InterpolationIsAmbiguous(t *testing.T) {
-	code := `"#{SharedLib.Worker.run(:value)}"`
-	tf := NewTokenizedFile(code)
-	ctx := tf.ExpressionAtCursor(0, strings.Index(code, "run")+1)
-	if got := tf.ArityAtCallsite(0, ctx.ExprStart, ctx.ExprEnd); got != -1 {
-		t.Fatalf("ArityAtCallsite() = %d, want -1", got)
 	}
 }
 
@@ -1828,7 +1723,7 @@ end`
 }
 
 func TestParseUsingBody_KeywordModuleHints(t *testing.T) {
-	t.Run("Keyword.put_new adds module as transitive use", func(t *testing.T) {
+	t.Run("Keyword.put_new adds module as a graph edge", func(t *testing.T) {
 		text := `defmodule Remote.Oban.Pro.Worker do
   defmacro __using__(opts) do
     opts = Keyword.put_new(opts, :oban_module, Oban.Pro.Worker)
@@ -1838,15 +1733,9 @@ func TestParseUsingBody_KeywordModuleHints(t *testing.T) {
     end
   end
 end`
-		_, _, transUses, _, _ := parseUsingBody(text)
-		found := false
-		for _, u := range transUses {
-			if u == "Oban.Pro.Worker" {
-				found = true
-			}
-		}
-		if !found {
-			t.Errorf("expected Oban.Pro.Worker in transUses, got %v", transUses)
+		_, _, transUses, _, _, _, _, _, optUses := parseUsingBodyDetailed(text)
+		if !slices.Contains(optUses, "Oban.Pro.Worker") || slices.Contains(transUses, "Oban.Pro.Worker") {
+			t.Errorf("expected Oban.Pro.Worker in optUses only, got optUses %v, transUses %v", optUses, transUses)
 		}
 	})
 
@@ -3139,13 +3028,13 @@ func TestFindBareFunctionCalls(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := FindBareFunctionCalls(tt.text, tt.funcName)
+			got := findBareFunctionCalls(tt.text, tt.funcName)
 			if len(got) != len(tt.want) {
-				t.Fatalf("FindBareFunctionCalls(%q) = %v, want %v", tt.funcName, got, tt.want)
+				t.Fatalf("findBareFunctionCalls(%q) = %v, want %v", tt.funcName, got, tt.want)
 			}
 			for i := range got {
 				if got[i] != tt.want[i] {
-					t.Errorf("FindBareFunctionCalls(%q)[%d] = %d, want %d", tt.funcName, i, got[i], tt.want[i])
+					t.Errorf("findBareFunctionCalls(%q)[%d] = %d, want %d", tt.funcName, i, got[i], tt.want[i])
 				}
 			}
 		})
@@ -3935,5 +3824,58 @@ end`
 	aliases := ExtractAliasesInScope(text, 9)
 	if aliases["U"] != "SharedLib.Accounts.Users" {
 		t.Errorf("expected U -> SharedLib.Accounts.Users, got %q", aliases["U"])
+	}
+}
+
+// findBareFunctionCalls scans text for unqualified calls to functionName,
+// including direct calls like functionName(...) and pipe calls like |> functionName.
+// Returns 1-based line numbers. Definition lines are excluded.
+func findBareFunctionCalls(text string, functionName string) []int {
+	if !strings.Contains(text, functionName) {
+		return nil
+	}
+	source := []byte(text)
+	full := parser.TokenizeFull(source)
+	return findBareCallLines(source, full.Tokens, full.Interp, functionName)
+}
+
+// Keyword.merge names modules the options can pass on: the use-chain graph
+// keeps them as edges, as for put, but a lookup for one caller does not
+// walk them (the options decide).
+func TestParseUsingBody_MergeIsAGraphEdge(t *testing.T) {
+	text := `defmodule PL.Merger do
+  defmacro __using__(opts) do
+    opts = Keyword.merge([base: PL.Second], opts)
+
+    quote do
+      use PL.Wrapper, unquote(opts)
+    end
+  end
+end`
+	_, _, transUses, _, _, _, _, _, optUses := parseUsingBodyDetailed(text)
+	if !slices.Contains(optUses, "PL.Second") || slices.Contains(transUses, "PL.Second") {
+		t.Errorf("optUses = %v, transUses = %v, want PL.Second in optUses only", optUses, transUses)
+	}
+}
+
+// An option edit in a helper that builds the quote is a graph edge too.
+func TestParseUsingBody_HelperEditIsAGraphEdge(t *testing.T) {
+	text := `defmodule PL.HelperEdit do
+  defmacro __using__(opts) do
+    build(opts)
+  end
+
+  defp build(opts) do
+    opts = Keyword.put_new(opts, :base, PL.Second)
+
+    quote do
+      use PL.Wrapper, unquote(opts)
+    end
+  end
+end`
+	body := (&usingCacheEntry{}).usingBody
+	_, _, body.transUses, _, _, _, _, _, body.optUses = parseUsingBodyDetailed(text)
+	if !slices.Contains(body.graphUses(), "PL.Second") || !slices.Contains(body.graphUses(), "PL.Wrapper") {
+		t.Errorf("graphUses = %v, want PL.Wrapper and PL.Second", body.graphUses())
 	}
 }

@@ -2,10 +2,12 @@ package lsp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -126,10 +128,10 @@ end
 	}
 }
 
-// waitFor polls condition every 10ms until it returns true or two seconds elapse.
+// waitFor polls condition every 10ms until it returns true or ten seconds elapse.
 func waitFor(t *testing.T, condition func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if condition() {
 			return
@@ -137,6 +139,14 @@ func waitFor(t *testing.T, condition func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("condition not met within timeout")
+}
+
+// Regression: waitFor gave up after two seconds, so its tests failed on a
+// loaded machine where the background work took longer.
+func TestWaitForAllowsSlowConditions(t *testing.T) {
+	t.Parallel()
+	start := time.Now()
+	waitFor(t, func() bool { return time.Since(start) > 3*time.Second })
 }
 
 func TestServer_DidChangeWatchedFiles_Create(t *testing.T) {
@@ -245,9 +255,6 @@ func TestServer_InitializationOptions(t *testing.T) {
 		if server.debug {
 			t.Error("debug should default to false")
 		}
-		if server.definitionStyle != "all" {
-			t.Errorf("definitionStyle: got %q, want %q", server.definitionStyle, "all")
-		}
 	})
 
 	// Claude Code plugin template substitution yields strings, not booleans.
@@ -257,13 +264,12 @@ func TestServer_InitializationOptions(t *testing.T) {
 		opts          map[string]interface{}
 		wantFollowDel bool
 		wantDebug     bool
-		wantStyle     string
 	}{
-		{"bool true/false", map[string]interface{}{"followDelegates": false, "debug": true, "definitionStyle": "first"}, false, true, "first"},
-		{"string true/false", map[string]interface{}{"followDelegates": "false", "debug": "true", "definitionStyle": "all"}, false, true, "all"},
-		{"string 1/0", map[string]interface{}{"followDelegates": "0", "debug": "1"}, false, true, "all"},
-		{"empty string leaves default", map[string]interface{}{"followDelegates": "", "debug": "", "definitionStyle": ""}, true, false, "all"},
-		{"unsupported values leave default", map[string]interface{}{"followDelegates": 1, "debug": 0, "definitionStyle": "bogus"}, true, false, "all"},
+		{"bool true/false", map[string]interface{}{"followDelegates": false, "debug": true}, false, true},
+		{"string true/false", map[string]interface{}{"followDelegates": "false", "debug": "true"}, false, true},
+		{"string 1/0", map[string]interface{}{"followDelegates": "0", "debug": "1"}, false, true},
+		{"empty string leaves default", map[string]interface{}{"followDelegates": "", "debug": ""}, true, false},
+		{"unsupported type leaves default", map[string]interface{}{"followDelegates": 1, "debug": 0}, true, false},
 	}
 
 	for _, tc := range cases {
@@ -284,395 +290,7 @@ func TestServer_InitializationOptions(t *testing.T) {
 			if server.debug != tc.wantDebug {
 				t.Errorf("debug: got %v, want %v", server.debug, tc.wantDebug)
 			}
-			if server.definitionStyle != tc.wantStyle {
-				t.Errorf("definitionStyle: got %q, want %q", server.definitionStyle, tc.wantStyle)
-			}
 		})
-	}
-}
-
-func TestServer_ApplyDefinitionStyle(t *testing.T) {
-	server, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	locs := []protocol.Location{
-		{URI: "file:///a.ex", Range: lineRange(0)},
-		{URI: "file:///a.ex", Range: lineRange(5)},
-		{URI: "file:///a.ex", Range: lineRange(9)},
-	}
-
-	// Default "all" returns everything
-	got := server.applyDefinitionStyle(locs)
-	if len(got) != 3 {
-		t.Errorf("expected 3 locations with style %q, got %d", "all", len(got))
-	}
-
-	// "first" returns only the first
-	server.definitionStyle = "first"
-	got = server.applyDefinitionStyle(locs)
-	if len(got) != 1 {
-		t.Errorf("expected 1 location with style %q, got %d", "first", len(got))
-	}
-	if got[0].Range.Start.Line != 0 {
-		t.Errorf("expected first location (line 0), got line %d", got[0].Range.Start.Line)
-	}
-
-	// Single location is unaffected by "first"
-	got = server.applyDefinitionStyle(locs[:1])
-	if len(got) != 1 {
-		t.Errorf("expected 1 location with style %q and single input, got %d", "first", len(got))
-	}
-
-	// Empty slice is unaffected
-	got = server.applyDefinitionStyle(nil)
-	if len(got) != 0 {
-		t.Errorf("expected 0 locations for nil input, got %d", len(got))
-	}
-}
-
-// A call with a single matching definition returns exactly one location.
-func TestDefinition_SingleDef_ReturnsOneLocation(t *testing.T) {
-	server, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	indexFile(t, server.store, server.projectRoot, "lib/math.ex", `defmodule MyApp.Math do
-  def add(a, b), do: a + b
-end
-`)
-
-	callerPath := filepath.Join(server.projectRoot, "lib", "caller.ex")
-	callerContent := `defmodule MyApp.Caller do
-  def run, do: MyApp.Math.add(1, 2)
-end
-`
-	indexFile(t, server.store, server.projectRoot, "lib/caller.ex", callerContent)
-	callerURI := "file://" + callerPath
-	server.docs.Set(callerURI, callerContent)
-
-	// Cursor on "add" in MyApp.Math.add(1, 2)
-	locs := definitionAt(t, server, callerURI, 1, 25)
-	if len(locs) != 1 {
-		t.Fatalf("expected exactly 1 location for single def, got %d: %+v", len(locs), locs)
-	}
-}
-
-// A call returns only the definition matching its arity.
-func TestDefinition_MultiArity_ReturnsOneLocation(t *testing.T) {
-	server, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	indexFile(t, server.store, server.projectRoot, "lib/math.ex", `defmodule MyApp.Math do
-  def square(x), do: x * x
-
-  def square(x, factor), do: (x * x) * factor
-end
-`)
-
-	callerPath := filepath.Join(server.projectRoot, "lib", "caller.ex")
-	callerContent := `defmodule MyApp.Caller do
-  def run, do: MyApp.Math.square(3)
-end
-`
-	indexFile(t, server.store, server.projectRoot, "lib/caller.ex", callerContent)
-	callerURI := "file://" + callerPath
-	server.docs.Set(callerURI, callerContent)
-
-	// Cursor on "square" in MyApp.Math.square(3)
-	locs := definitionAt(t, server, callerURI, 1, 28)
-	if len(locs) != 1 {
-		t.Fatalf("expected 1 location for square/1, got %d: %+v", len(locs), locs)
-	}
-}
-
-func TestDefinition_CurrentModuleBareCallUsesArityAndStyle(t *testing.T) {
-	t.Run("selects matching arity", func(t *testing.T) {
-		server, cleanup := setupTestServer(t)
-		defer cleanup()
-
-		content := `defmodule MyApp.Current do
-  def calculate(value), do: value
-  def calculate(left, right), do: left + right
-  def run, do: calculate(1, 2)
-end
-`
-		path := filepath.Join(server.projectRoot, "lib", "current.ex")
-		indexFile(t, server.store, server.projectRoot, "lib/current.ex", content)
-		uri := "file://" + path
-		server.docs.Set(uri, content)
-
-		locs := definitionAt(t, server, uri, 3, 17)
-		if len(locs) != 1 || locs[0].Range.Start.Line != 2 {
-			t.Fatalf("expected calculate/2 on line 2, got %+v", locs)
-		}
-	})
-
-	t.Run("returns all same-arity heads by default", func(t *testing.T) {
-		server, cleanup := setupTestServer(t)
-		defer cleanup()
-
-		content := `defmodule MyApp.Current do
-  def calculate(:first), do: 1
-  def calculate(:second), do: 2
-  def run, do: calculate(:first)
-end
-`
-		path := filepath.Join(server.projectRoot, "lib", "current.ex")
-		indexFile(t, server.store, server.projectRoot, "lib/current.ex", content)
-		uri := "file://" + path
-		server.docs.Set(uri, content)
-
-		locs := definitionAt(t, server, uri, 3, 17)
-		if len(locs) != 2 {
-			t.Fatalf("expected both calculate/1 heads, got %+v", locs)
-		}
-	})
-
-	t.Run("ignores declarations in nested and later modules", func(t *testing.T) {
-		server, cleanup := setupTestServer(t)
-		defer cleanup()
-
-		content := `defmodule MyApp.Current do
-  def calculate, do: :current
-  def run, do: calculate()
-
-  defmodule Inner do
-    def calculate, do: :inner
-  end
-end
-
-defmodule MyApp.Other do
-  def calculate, do: :other
-end
-`
-		path := filepath.Join(server.projectRoot, "lib", "current.ex")
-		indexFile(t, server.store, server.projectRoot, "lib/current.ex", content)
-		uri := "file://" + path
-		server.docs.Set(uri, content)
-
-		locs := definitionAt(t, server, uri, 2, 17)
-		if len(locs) != 1 || locs[0].Range.Start.Line != 1 {
-			t.Fatalf("expected only MyApp.Current.calculate/0 on line 1, got %+v", locs)
-		}
-	})
-}
-
-func TestDefinition_UseChainSelectsProviderByArity(t *testing.T) {
-	server, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	indexFile(t, server.store, server.projectRoot, "lib/one.ex", `defmodule SharedLib.One do
-  def execute(value), do: value
-end
-`)
-	indexFile(t, server.store, server.projectRoot, "lib/two.ex", `defmodule SharedLib.Two do
-  def execute(left, right), do: {left, right}
-end
-`)
-	indexFile(t, server.store, server.projectRoot, "lib/injector.ex", `defmodule SharedLib.Injector do
-  defmacro __using__(_opts) do
-    quote do
-      import SharedLib.One
-      import SharedLib.Two
-    end
-  end
-end
-`)
-
-	callerPath := filepath.Join(server.projectRoot, "lib", "consumer.ex")
-	callerContent := `defmodule MyApp.Consumer do
-  use SharedLib.Injector
-  def run, do: execute(:value)
-end
-`
-	indexFile(t, server.store, server.projectRoot, "lib/consumer.ex", callerContent)
-	callerURI := "file://" + callerPath
-	server.docs.Set(callerURI, callerContent)
-
-	locs := definitionAt(t, server, callerURI, 2, 16)
-	if len(locs) != 1 || !strings.HasSuffix(string(locs[0].URI), "/lib/one.ex") {
-		t.Fatalf("expected SharedLib.One.execute/1, got %+v", locs)
-	}
-}
-
-func TestDefinition_UseChainSameInjectorDifferentOptsSelectsProviderByArity(t *testing.T) {
-	server, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	indexFile(t, server.store, server.projectRoot, "lib/one.ex", `defmodule SharedLib.One do
-  def execute(value), do: value
-end
-`)
-	indexFile(t, server.store, server.projectRoot, "lib/two.ex", `defmodule SharedLib.Two do
-  def execute(left, right), do: {left, right}
-end
-`)
-	indexFile(t, server.store, server.projectRoot, "lib/injector.ex", `defmodule SharedLib.Injector do
-  defmacro __using__(opts) do
-    provider = Keyword.get(opts, :provider, SharedLib.Two)
-    quote do
-      import unquote(provider)
-    end
-  end
-end
-`)
-
-	callerPath := filepath.Join(server.projectRoot, "lib", "consumer.ex")
-	callerContent := `defmodule MyApp.Consumer do
-  use SharedLib.Injector, provider: SharedLib.One
-  use SharedLib.Injector, provider: SharedLib.Two
-  def run, do: execute(:value)
-end
-`
-	indexFile(t, server.store, server.projectRoot, "lib/consumer.ex", callerContent)
-	callerURI := "file://" + callerPath
-	server.docs.Set(callerURI, callerContent)
-
-	locs := definitionAt(t, server, callerURI, 3, 16)
-	if len(locs) != 1 || !strings.HasSuffix(string(locs[0].URI), "/lib/one.ex") {
-		t.Fatalf("expected SharedLib.One.execute/1, got %+v", locs)
-	}
-}
-
-func TestDefinition_KeywordTailCountsAsOneArgument(t *testing.T) {
-	server, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	indexFile(t, server.store, server.projectRoot, "lib/repo.ex", `defmodule SharedLib.Repo do
-  def insert(changeset, opts), do: {changeset, opts}
-  def insert(changeset, opts, metadata), do: {changeset, opts, metadata}
-end
-`)
-
-	callerPath := filepath.Join(server.projectRoot, "lib", "caller.ex")
-	callerContent := `defmodule MyApp.Caller do
-  def run(changeset), do: SharedLib.Repo.insert(changeset, returning: true, on_conflict: :replace)
-end
-`
-	indexFile(t, server.store, server.projectRoot, "lib/caller.ex", callerContent)
-	callerURI := "file://" + callerPath
-	server.docs.Set(callerURI, callerContent)
-
-	locs := definitionAt(t, server, callerURI, 1, 44)
-	if len(locs) != 1 {
-		t.Fatalf("expected exactly 1 location for insert/2, got %d: %+v", len(locs), locs)
-	}
-	if got := locs[0].Range.Start.Line; got != 1 {
-		t.Fatalf("expected keyword tail to resolve insert/2 on line 1, got line %d", got)
-	}
-}
-
-// A defdelegate and a def sharing a name resolve to the one matching the call.
-func TestDefinition_DelegateAndDefSameName_ReturnsOneLocation(t *testing.T) {
-	server, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	indexFile(t, server.store, server.projectRoot, "lib/worker.ex", `defmodule MyApp.Worker do
-  def call(attrs), do: {:ok, attrs}
-end
-`)
-
-	indexFile(t, server.store, server.projectRoot, "lib/api.ex", `defmodule MyApp.Api do
-  defdelegate do_thing(x), to: MyApp.Worker, as: :call
-
-  def do_thing(x, y), do: {x, y}
-end
-`)
-
-	callerPath := filepath.Join(server.projectRoot, "lib", "caller.ex")
-	callerContent := `defmodule MyApp.Caller do
-  def run, do: MyApp.Api.do_thing("hello")
-end
-`
-	indexFile(t, server.store, server.projectRoot, "lib/caller.ex", callerContent)
-	callerURI := "file://" + callerPath
-	server.docs.Set(callerURI, callerContent)
-
-	// Cursor on "do_thing" in MyApp.Api.do_thing("hello")
-	locs := definitionAt(t, server, callerURI, 1, 27)
-	if len(locs) != 1 {
-		t.Fatalf("expected 1 location for do_thing/1, got %d: %+v", len(locs), locs)
-	}
-}
-
-// A delegate with default arguments calls its target at the declared full arity.
-func TestDefinition_DefaultArgumentDelegateFollowsDeclaredArity(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		worker string
-	}{
-		{"skips a target overload at the call arity", `defmodule SharedLib.Worker do
-  def run(x), do: x
-  def run(x, opts), do: {x, opts}
-end
-`},
-		{"reaches a target with only the full arity", `defmodule SharedLib.Worker do
-  def run(x, opts), do: {x, opts}
-end
-`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			server, cleanup := setupTestServer(t)
-			defer cleanup()
-
-			indexFile(t, server.store, server.projectRoot, "lib/worker.ex", tc.worker)
-			indexFile(t, server.store, server.projectRoot, "lib/api.ex", `defmodule SharedLib.Api do
-  defdelegate run(x, opts \\ []), to: SharedLib.Worker
-end
-`)
-			callerPath := filepath.Join(server.projectRoot, "lib", "caller.ex")
-			callerContent := `defmodule MyApp.Caller do
-  def call, do: SharedLib.Api.run(:value)
-end
-`
-			indexFile(t, server.store, server.projectRoot, "lib/caller.ex", callerContent)
-			callerURI := "file://" + callerPath
-			server.docs.Set(callerURI, callerContent)
-
-			workerLines, _ := server.store.LookupFunctionByArity("SharedLib.Worker", "run", 2)
-			if len(workerLines) != 1 {
-				t.Fatalf("expected one indexed SharedLib.Worker.run/2, got %+v", workerLines)
-			}
-			locs := definitionAt(t, server, callerURI, 1, 30)
-			if len(locs) != 1 || !strings.HasSuffix(string(locs[0].URI), "/lib/worker.ex") ||
-				int(locs[0].Range.Start.Line) != workerLines[0].Line-1 {
-				t.Fatalf("expected SharedLib.Worker.run/2, got %+v", locs)
-			}
-		})
-	}
-}
-
-// Same-arity heads: "all" returns every head, "first" only the first.
-func TestDefinition_MultipleHeadsSameArity_StyleControlled(t *testing.T) {
-	server, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	indexFile(t, server.store, server.projectRoot, "lib/accounts.ex", `defmodule MyApp.Accounts do
-  def fetch_user(%{id: id}), do: id
-  def fetch_user(email) when is_binary(email), do: email
-  def fetch_user(id) when is_integer(id), do: id
-end
-`)
-
-	callerPath := filepath.Join(server.projectRoot, "lib", "caller.ex")
-	callerContent := `defmodule MyApp.Caller do
-  def run, do: MyApp.Accounts.fetch_user("nick@example.com")
-end
-`
-	indexFile(t, server.store, server.projectRoot, "lib/caller.ex", callerContent)
-	callerURI := "file://" + callerPath
-	server.docs.Set(callerURI, callerContent)
-
-	// Cursor on "fetch_user" in MyApp.Accounts.fetch_user("...")
-	locs := definitionAt(t, server, callerURI, 1, 32)
-	if len(locs) < 2 {
-		t.Fatalf("expected multiple locations for 3 function heads with style=all, got %d", len(locs))
-	}
-
-	// With style="first", caller should see only the first head.
-	server.definitionStyle = "first"
-	locs = definitionAt(t, server, callerURI, 1, 32)
-	if len(locs) != 1 {
-		t.Fatalf("expected exactly 1 location with definitionStyle=first, got %d", len(locs))
 	}
 }
 
@@ -3354,7 +2972,7 @@ end`
 		if !foundMeta {
 			t.Fatalf("expected definition location in meta.ex, got %v", got.locs)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("definition timed out; possible infinite loop in multi-alias brace scanning")
 	}
 }
@@ -4695,7 +4313,7 @@ func TestDidSave_FormatterConfigRestartDoesNotHoldBeamMuWhileClosing(t *testing.
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("DidSave did not finish after Close was unblocked")
 	}
 }
@@ -5084,6 +4702,40 @@ end
 	}
 	if findSymbol(grandChild.Children, "grandchild_func/0") == nil {
 		t.Error("grandchild_func/0 not found in GrandChild")
+	}
+}
+
+func TestDocumentSymbol_EndOnTheSameLine(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	content := `defmodule MyApp.A do
+  def foo do :ok end
+  def bar, do: 1
+end
+
+defmodule MyApp.B do
+  test "x" do assert true end
+  def baz do
+    :ok
+  end
+end
+`
+	docURI := "file:///test/inline_end.ex"
+	server.docs.Set(docURI, content)
+
+	symbols := documentSymbols(t, server, docURI)
+	if names := collectNames(symbols); len(names) != 2 || names[0] != "MyApp.A" || names[1] != "MyApp.B" {
+		t.Fatalf("top-level symbols = %v, want [MyApp.A MyApp.B]", names)
+	}
+	if names := collectNames(symbols[0].Children); len(names) != 2 || names[0] != "foo/0" || names[1] != "bar/0" {
+		t.Errorf("MyApp.A children = %v, want [foo/0 bar/0]", names)
+	}
+	if foo := findSymbol(symbols[0].Children, "foo/0"); foo != nil && foo.Range.End.Line != 1 {
+		t.Errorf("foo/0 range ends on line %d, want 1", foo.Range.End.Line)
+	}
+	if findSymbol(symbols[1].Children, "baz/0") == nil {
+		t.Errorf("baz/0 not a child of MyApp.B: %v", collectNames(symbols[1].Children))
 	}
 }
 
@@ -7052,7 +6704,9 @@ end`)
 		t.Fatal(err)
 	}
 
-	server.pruneMissingFiles(map[string]struct{}{})
+	if err := server.pruneMissingFiles(map[string]struct{}{}); err != nil {
+		t.Fatal(err)
+	}
 
 	if results, _ := server.store.LookupFunction("Concurrent", "saved"); len(results) == 0 {
 		t.Errorf("pruned %s, which exists on disk", onDisk)
@@ -7080,7 +6734,9 @@ end`)
 	}
 	t.Cleanup(func() { _ = os.Chmod(privateDir, 0o755) })
 
-	server.pruneMissingFiles(map[string]struct{}{})
+	if err := server.pruneMissingFiles(map[string]struct{}{}); err != nil {
+		t.Fatal(err)
+	}
 	if results, _ := server.store.LookupFunction("Kept", "present"); len(results) == 0 {
 		t.Error("pruned a file after Lstat failed for a reason other than non-existence")
 	}
@@ -7096,7 +6752,7 @@ end`)
 	server.index.writes.Lock()
 	server.index.unavailable = true
 	server.index.writes.Unlock()
-	server.indexOneFile(path)
+	_ = server.indexOneFile(path)
 
 	if results, _ := server.store.LookupFunction("Rejected", "value"); len(results) != 0 {
 		t.Error("incremental write proceeded after index recreation failed")
@@ -7122,7 +6778,9 @@ end`)
 		}
 	}()
 
-	server.buildTextEdits([]renameSite{{filePath: path, line: 2}}, "old_name", "new_name", nil)
+	if _, err := server.buildTextEdits(context.Background(), []renameSite{{filePath: path, line: 2, fromIndex: true, bareOK: true}}, "MyApp.Accounts", "old_name", "new_name"); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan struct{})
 	go func() {
 		server.index.backgroundWork.Wait()
@@ -7139,7 +6797,7 @@ end`)
 	locked = false
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("open-buffer rename did not finish after the full build released the write lock")
 	}
 
@@ -8745,12 +8403,121 @@ func TestRemoveFilesUnderRootMatchesUncleanStoredPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	server.RemoveFilesUnderRoot(stdlib)
+	if err := server.RemoveFilesUnderRoot(stdlib); err != nil {
+		t.Fatal(err)
+	}
 	paths, err := server.store.ListFilePaths()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(paths) != 1 || paths[0] != kept {
 		t.Errorf("stored paths = %v, want only %s", paths, kept)
+	}
+}
+
+// buildTextEdits runs a token rename over sites for an editor, as a rename
+// does: it plans the edits and commits them under the rename lock.
+func (s *Server) buildTextEdits(ctx context.Context, sites []renameSite, module, oldToken, newToken string) (*WorkspaceEdit, error) {
+	end, err := s.beginRename(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer end()
+	return s.commitTextEdits(s.planTextEdits(sites, []string{module}, nil, oldToken, newToken, requesterEditor))
+}
+
+func TestGetFileLine_AfterALongLine(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	path := filepath.Join(t.TempDir(), "long.ex")
+	content := "defmodule Long do\n  @data \"" + strings.Repeat("x", 100*1024) + "\"\n  def foo, do: :ok\nend\n"
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	line, ok := server.getFileLine(path, 3)
+	if !ok || line != "  def foo, do: :ok" {
+		t.Fatalf("getFileLine = %q, %v; want the line after the long one", line, ok)
+	}
+}
+
+// TestColdBuildFallbackStampsTheIndexVersion: a cold build that falls back to
+// the incremental pass leaves a full index in the current format. Without the
+// version, the next start would take it for an unfinished build and delete it.
+func TestColdBuildFallbackStampsTheIndexVersion(t *testing.T) {
+	testHookFullBuild = func() error { return errors.New("bulk load failed") }
+	t.Cleanup(func() { testHookFullBuild = nil })
+
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+	for i := 0; i < 3; i++ {
+		writeTestFile(t, server.projectRoot, fmt.Sprintf("lib/gen%d.ex", i), moduleSource(i, 0))
+	}
+	reindexOnce(t, server)
+	if r, _ := server.store.LookupFunction("MyApp.Gen2", "run_v0"); len(r) != 1 {
+		t.Fatal("the fallback did not index the files")
+	}
+	if got := server.store.GetIndexVersion(); got != version.IndexVersion {
+		t.Fatalf("index version after the fallback = %d, want %d", got, version.IndexVersion)
+	}
+}
+
+// TestDefinition_DottedNestedModule: Elixir nests `defmodule Deep.Inner`
+// inside Outer as Outer.Deep.Inner and aliases Deep in Outer, so the call
+// `Deep.Inner.foo()` there goes to it. A defimpl in a module is not nested.
+func TestDefinition_DottedNestedModule(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	content := `defmodule Outer do
+  defmodule Deep.Inner do
+    def foo, do: :inner
+  end
+
+  def go, do: Deep.Inner.foo()
+end
+`
+	indexFile(t, server.store, server.projectRoot, "lib/outer.ex", content)
+	docURI := "file://" + filepath.Join(server.projectRoot, "lib/outer.ex")
+	server.docs.Set(docURI, content)
+
+	if aliases := ExtractAliasesInScope(content, 5); aliases["Deep"] != "Outer.Deep" {
+		t.Errorf("aliases at the call = %v, want Deep: Outer.Deep", aliases)
+	}
+	locs := definitionAt(t, server, docURI, 5, 26)
+	if len(locs) != 1 || locs[0].Range.Start.Line != 2 {
+		t.Fatalf("definition of Deep.Inner.foo = %v, want line 2", locs)
+	}
+	symbols := documentSymbols(t, server, docURI)
+	if len(symbols) != 1 || findSymbol(symbols[0].Children, "Deep.Inner") == nil {
+		t.Errorf("document symbols = %v, want Deep.Inner under Outer", collectNames(symbols[0].Children))
+	}
+}
+
+// TestInitializeAcceptsItsOwnRootFromAProxy: the `dexter lsp` proxy gives the
+// daemon of each project an initialize whose workspace folder is that
+// daemon's own root. A daemon accepts it and answers with the result that
+// the proxy gives an editor itself; a folder outside its root is still
+// refused.
+func TestInitializeAcceptsItsOwnRootFromAProxy(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+	server.workspaceEvents = &recordedEvents{}
+	own := string(uri.File(server.projectRoot))
+	result, err := server.Initialize(context.Background(), &protocol.InitializeParams{
+		RootURI:          protocol.DocumentURI(own),
+		WorkspaceFolders: []protocol.WorkspaceFolder{{URI: own, Name: filepath.Base(server.projectRoot)}},
+	})
+	if err != nil {
+		t.Fatalf("Initialize with the daemon's own root: %v", err)
+	}
+	if !reflect.DeepEqual(result, NewInitializeResult()) {
+		t.Fatalf("Initialize result differs from NewInitializeResult")
+	}
+	other := string(uri.File(t.TempDir()))
+	if _, err := server.Initialize(context.Background(), &protocol.InitializeParams{
+		WorkspaceFolders: []protocol.WorkspaceFolder{{URI: other, Name: "other"}},
+	}); err == nil {
+		t.Fatal("Initialize with a folder outside the daemon root was accepted")
 	}
 }

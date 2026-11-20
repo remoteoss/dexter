@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -156,7 +157,7 @@ end
     :ok
   end
 
-  defmodule MyApp.Outer.Inner do
+  defmodule Inner do
     def inner_func do
       :ok
     end
@@ -225,11 +226,36 @@ func runDexter(t *testing.T, binary string, dir string, args ...string) string {
 	// points at the process's directory, and the spelled path is what the daemon
 	// indexes so stored paths match the URIs this test sends.
 	cmd.Env = append(os.Environ(), "DEXTER_DAEMON_IDLE_TIMEOUT=1s", "PWD="+mustAbs(t, dir))
+	stopDaemonAtCleanup(t, binary, dir)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("dexter %v failed: %v\n%s", args, err, out)
 	}
 	return strings.TrimSpace(string(out))
+}
+
+// stoppedAtCleanup holds the test and directory pairs that stopDaemonAtCleanup
+// has registered.
+var stoppedAtCleanup sync.Map
+
+// stopDaemonAtCleanup stops the daemon that a CLI call in dir started, when
+// the test ends. A daemon that is still in its idle timeout can write to
+// .dexter while the test removes its temporary directory, which then fails
+// with "directory not empty". The cleanup runs before the removal of a
+// directory that t.TempDir made earlier, and a forced stop waits for the
+// daemon to exit.
+func stopDaemonAtCleanup(t *testing.T, binary, dir string) {
+	t.Helper()
+	key := t.Name() + "\x00" + dir
+	if _, loaded := stoppedAtCleanup.LoadOrStore(key, true); loaded {
+		return
+	}
+	t.Cleanup(func() {
+		stoppedAtCleanup.Delete(key)
+		stop := exec.Command(binary, "stop", "--force", "--root", dir)
+		stop.Dir = dir
+		_ = stop.Run()
+	})
 }
 
 func TestIntegration_InitAndLookup(t *testing.T) {
@@ -743,6 +769,7 @@ func TestIntegration_StopDaemon(t *testing.T) {
 
 	// Spawn the daemon with a long idle timeout so it cannot disappear between
 	// the commands on a slow machine.
+	stopDaemonAtCleanup(t, binary, root)
 	spawn := exec.Command(binary, "lookup", "--root", root, "MyApp.Repo")
 	spawn.Dir = root
 	spawn.Env = append(os.Environ(), "DEXTER_DAEMON_IDLE_TIMEOUT=30s", "PWD="+root)
@@ -800,6 +827,7 @@ func TestIntegration_StopDaemonForce(t *testing.T) {
 func TestIntegration_RefusesNonProjectRoot(t *testing.T) {
 	binary := buildDexter(t)
 	scratch := t.TempDir()
+	stopDaemonAtCleanup(t, binary, scratch)
 
 	run := func(args ...string) (string, error) {
 		cmd := exec.Command(binary, args...)
@@ -827,7 +855,8 @@ func TestIntegration_RefusesNonProjectRoot(t *testing.T) {
 		t.Fatalf("refused commands left an index behind: %v", err)
 	}
 
-	// -y/--yes is the way through, and it is sticky.
+	// -y/--yes is the way through, for that command only: an index alone
+	// does not make the directory a project for the next command.
 	if out, err := run("lookup", "-y", "MyApp.Repo"); err != nil {
 		t.Fatalf("lookup -y failed: %v\n%s", err, out)
 	}
@@ -835,9 +864,13 @@ func TestIntegration_RefusesNonProjectRoot(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(scratch, ".dexter", "dexter.db")); err != nil {
 		t.Fatalf("-y did not create an index: %v", err)
 	}
-	if out, err := run("lookup", "MyApp.Repo"); err != nil {
-		t.Fatalf("lookup after -y was refused: %v\n%s", err, out)
+	if out, err := run("lookup", "MyApp.Repo"); err == nil {
+		t.Fatalf("lookup without -y used the index that -y made:\n%s", out)
 	}
+	if out, err := run("lookup", "-y", "MyApp.Repo"); err != nil {
+		t.Fatalf("lookup -y again failed: %v\n%s", err, out)
+	}
+	_, _ = run("stop")
 }
 
 func TestIntegration_RefusesGitBackedHome(t *testing.T) {
@@ -850,6 +883,7 @@ func TestIntegration_RefusesGitBackedHome(t *testing.T) {
 	if err := os.Mkdir(child, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	stopDaemonAtCleanup(t, binary, child)
 	cmd := exec.Command(binary, "lookup", "MyApp.Repo")
 	cmd.Dir = child
 	cmd.Env = append(os.Environ(), "HOME="+home, "PWD="+child)
@@ -857,8 +891,10 @@ func TestIntegration_RefusesGitBackedHome(t *testing.T) {
 	if err == nil {
 		t.Fatalf("lookup in a git-backed home succeeded:\n%s", out)
 	}
-	if !strings.Contains(string(out), "home directory") {
-		t.Fatalf("lookup refusal did not identify the home directory:\n%s", out)
+	// The home directory's repository is not a project, so the folder in it
+	// is not one either.
+	if !strings.Contains(string(out), "does not look like an Elixir project") {
+		t.Fatalf("lookup refusal did not say that the folder is not a project:\n%s", out)
 	}
 	if _, err := os.Stat(filepath.Join(home, ".dexter")); !os.IsNotExist(err) {
 		t.Fatalf("refused lookup left an index behind: %v", err)
@@ -897,12 +933,13 @@ func TestIntegration_FindsProjectInsideGitBackedHome(t *testing.T) {
 	}
 }
 
-func TestIntegration_GitBackedHomeYesIsSticky(t *testing.T) {
+func TestIntegration_GitBackedHomeYesIsForOneCommand(t *testing.T) {
 	binary := buildDexter(t)
 	home := t.TempDir()
 	if err := os.Mkdir(filepath.Join(home, ".git"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	stopDaemonAtCleanup(t, binary, home)
 	run := func(args ...string) (string, error) {
 		cmd := exec.Command(binary, args...)
 		cmd.Dir = home
@@ -914,10 +951,9 @@ func TestIntegration_GitBackedHomeYesIsSticky(t *testing.T) {
 		t.Fatalf("lookup -y in home failed: %v\n%s", err, out)
 	}
 	_, _ = run("stop")
-	if out, err := run("lookup", "MyApp.Repo"); err != nil {
-		t.Fatalf("lookup after home opt-in was refused: %v\n%s", err, out)
+	if out, err := run("lookup", "MyApp.Repo"); err == nil || !strings.Contains(out, "home directory") {
+		t.Fatalf("lookup without -y in home was not refused (%v):\n%s", err, out)
 	}
-	_, _ = run("stop")
 }
 
 // TestIntegration_LegacyMigration simulates an upgrade path: a project with
@@ -964,6 +1000,7 @@ func TestIntegration_LegacyMigration(t *testing.T) {
 // MCP client session.
 func mcpConnect(t *testing.T, binary, root string) *sdkmcp.ClientSession {
 	t.Helper()
+	stopDaemonAtCleanup(t, binary, root)
 	cmd := exec.Command(binary, "mcp", root)
 	cmd.Dir = root
 	cmd.Stderr = os.Stderr
@@ -1008,7 +1045,7 @@ func TestIntegration_MCPStdio(t *testing.T) {
 	for _, tool := range tools.Tools {
 		names[tool.Name] = true
 	}
-	for _, want := range []string{"dexter_workspace", "dexter_search", "dexter_definition", "dexter_references", "dexter_module_api", "dexter_file_outline", "dexter_implementations", "dexter_call_hierarchy", "dexter_reindex", "dexter_rename_symbol"} {
+	for _, want := range []string{"dexter_workspace", "dexter_search", "dexter_definition", "dexter_references", "dexter_module_api", "dexter_file_outline", "dexter_implementations", "dexter_reindex", "dexter_rename_symbol"} {
 		if !names[want] {
 			t.Errorf("tool %s not advertised; got %v", want, names)
 		}

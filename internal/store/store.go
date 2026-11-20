@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	sqlite3 "github.com/mattn/go-sqlite3"
 	"github.com/remoteoss/dexter/internal/parser"
@@ -46,8 +48,26 @@ func registerDriver() {
 }
 
 type Store struct {
-	db *sql.DB
+	db    *sql.DB
+	path  string
+	inode uint64 // of the database file at open; see SameDatabaseFile
+
+	// gen counts the write transactions that ended, committed or not. A
+	// cache that read the index records it before the read, and reads the
+	// index again only when it moved. See WriteGeneration.
+	gen atomic.Uint64
 }
+
+// Path returns the database file this store opened.
+func (s *Store) Path() string { return s.path }
+
+// WriteGeneration returns a number that changes after each write to the
+// files, definitions, or refs tables. It changes after the write ends, so a
+// reader that records it before a read and finds it unchanged later knows
+// that no write landed in between.
+func (s *Store) WriteGeneration() uint64 { return s.gen.Load() }
+
+func (s *Store) wrote() { s.gen.Add(1) }
 
 // DBPath returns the canonical database path for a project root:
 // <root>/.dexter/dexter.db
@@ -65,62 +85,6 @@ func DBDir(projectRoot string) string {
 // .dexter/ folder layout.
 func LegacyDBPath(projectRoot string) string {
 	return filepath.Join(projectRoot, ".dexter.db")
-}
-
-// FindProjectRoot walks up from path looking for known dexter/project
-// markers. The default markers (in priority order) are:
-//
-//  1. .dexter/dexter.db — the current database layout
-//  2. .dexter.db         — the legacy layout (pre-.dexter/ folder)
-//  3. .git               — repository root fallback
-//
-// Additional markers can be passed via extraMarkers; they are tried after
-// the defaults, in the order given. The CLI passes "mix.exs" to fall back
-// to the nearest Mix project when no dexter/git marker is found.
-//
-// The search never climbs above a linked git worktree: one checked out inside
-// another checkout (e.g. .claude/worktrees/<name>) is its own project, and
-// finding the enclosing checkout's database first would serve the wrong files.
-//
-// Returns the original path if no marker is found.
-func FindProjectRoot(path string, extraMarkers ...string) string {
-	markers := append([]string{
-		filepath.Join(".dexter", "dexter.db"),
-		".dexter.db",
-		".git",
-	}, extraMarkers...)
-
-	for _, marker := range markers {
-		dir := path
-		for {
-			if validProjectMarker(filepath.Join(dir, marker), marker) {
-				return dir
-			}
-			if parser.IsLinkedWorktree(dir) {
-				break
-			}
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
-			}
-			dir = parent
-		}
-	}
-	return path
-}
-
-func validProjectMarker(path, marker string) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	switch marker {
-	case ".git":
-		// Linked worktrees and submodules use a regular .git file.
-		return info.IsDir() || info.Mode().IsRegular()
-	default:
-		return info.Mode().IsRegular()
-	}
 }
 
 func Open(projectRoot string) (*Store, error) {
@@ -142,14 +106,22 @@ func Open(projectRoot string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(2)
-
+	// One connection while the schema is made, so that the auto_vacuum mode
+	// and the first table are on the same connection.
+	db.SetMaxOpenConns(1)
+	if err := setIncrementalVacuum(db); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if err := migrate(db); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	db.SetMaxOpenConns(2)
 
-	return &Store{db: db}, nil
+	s := &Store{db: db, path: dbPath}
+	s.recordInode()
+	return s, nil
 }
 
 // migrateLegacyLayout deletes any pre-.dexter/ folder artifacts so that a
@@ -190,6 +162,159 @@ func (s *Store) Checkpoint() error {
 	return err
 }
 
+// Reclaim thresholds: see ReclaimFreePages. Variables so that tests can use
+// a small database.
+var (
+	reclaimStepPages int64 = 4096     // 16 MiB at the 4 KiB page size: about 0.2 s of writes
+	reclaimMinShare  int64 = 4        // free pages are at least 1/reclaimMinShare of the file
+	reclaimMinBytes  int64 = 64 << 20 // and at least this many bytes
+)
+
+// ReclaimFreePages gives the free pages of the index file back to the file
+// system, and returns how many bytes it freed.
+//
+// A rebuild (BeginRebuild) copies the symbol tables into new ones and drops
+// the old ones, and a prune of many files deletes their rows. SQLite keeps the
+// freed pages in the file for later writes, so after a rebuild the file can be
+// twice the size of the data: 2.0 GB for 0.86 GB of data on a large
+// monorepo. A VACUUM would take 12 s there, all of it under the write lock,
+// longer than the 5 s that a writer waits for it. So the pages go back in steps
+// of reclaimStepPages, each in its own write transaction (at most about 0.2
+// s), and readers are never blocked (WAL). It does nothing when the free pages
+// are less than 1/reclaimMinShare of the file or less than reclaimMinBytes, or
+// when the database does not have incremental vacuum (an index that an older
+// Dexter made).
+//
+// Moving pages changes no row, so the write generation does not move and no
+// cache is dropped. A step that cannot get the write lock in 0.2 s waits a
+// second for the writer and tries again; after 30 tries in a row the reclaim
+// stops, and the next call goes on.
+func (s *Store) ReclaimFreePages(ctx context.Context) (int64, error) {
+	// Every query runs on a connection of its own, outside the pool, with a
+	// short busy timeout: a step that waits for a writer must not hold one
+	// of the pool's two connections from the readers, and must not wait 5 s.
+	// The check of the thresholds runs there too, so that a reclaim that has
+	// nothing to do does not use the pool either.
+	//
+	// The free pages are in the database file, so a file below the minimum
+	// cannot reach it: one stat, and no connection, for most indexes.
+	if info, err := os.Stat(s.path); err != nil || info.Size() < reclaimMinBytes {
+		return 0, nil
+	}
+	db, err := sql.Open(driverName, s.path+fmt.Sprintf("?_busy_timeout=%d", reclaimBusyMs))
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+
+	var mode, pageSize, pages, free int64
+	if err := db.QueryRowContext(ctx, "PRAGMA auto_vacuum").Scan(&mode); err != nil {
+		return 0, err
+	}
+	if mode != 2 { // 2 is INCREMENTAL
+		return 0, nil
+	}
+	if err := db.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
+		return 0, err
+	}
+	if err := db.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pages); err != nil {
+		return 0, err
+	}
+	if err := db.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&free); err != nil {
+		return 0, err
+	}
+	if free*reclaimMinShare < pages || free*pageSize < reclaimMinBytes {
+		return 0, nil
+	}
+
+	start := free
+	busy := 0
+	for free > 0 {
+		if err := ctx.Err(); err != nil {
+			return (start - free) * pageSize, err
+		}
+		if err := reclaimStep(ctx, db, min(free, reclaimStepPages)); err != nil {
+			if !isBusy(err) || busy >= reclaimBusyRetries {
+				return (start - free) * pageSize, err
+			}
+			// A writer holds the lock: let it finish, then go on.
+			busy++
+			select {
+			case <-ctx.Done():
+				return (start - free) * pageSize, ctx.Err()
+			case <-time.After(reclaimBusyPause):
+			}
+			continue
+		}
+		busy = 0
+		before := free
+		if err := db.QueryRowContext(ctx, "PRAGMA freelist_count").Scan(&free); err != nil {
+			return (start - before) * pageSize, err
+		}
+		if free >= before {
+			break // a write in between used the pages, or nothing moved
+		}
+	}
+	// In WAL mode the file is cut at the checkpoint.
+	_, err = db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+	return (start - free) * pageSize, err
+}
+
+// A reclaim step waits reclaimBusyMs for a writer, then pauses
+// reclaimBusyPause, at most reclaimBusyRetries times in a row.
+const (
+	reclaimBusyMs      = 200
+	reclaimBusyRetries = 30
+)
+
+var reclaimBusyPause = time.Second // a variable for tests
+
+func isBusy(err error) bool {
+	var se sqlite3.Error
+	return errors.As(err, &se) && (se.Code == sqlite3.ErrBusy || se.Code == sqlite3.ErrLocked)
+}
+
+// reclaimStep frees pages free pages, in one write transaction.
+func reclaimStep(ctx context.Context, db *sql.DB, pages int64) (err error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+	// incremental_vacuum frees one page for each step of the statement, and
+	// Exec steps a statement once. Its rows have no columns, which the
+	// driver cannot read (go-sqlite3 indexes decltype[len(dest)-1]), so one
+	// prepared statement runs once for each page, all in this transaction.
+	stmt, err := conn.PrepareContext(ctx, "PRAGMA incremental_vacuum(1)")
+	if err != nil {
+		return err
+	}
+	for k := int64(0); k < pages; k++ {
+		if _, err = stmt.ExecContext(ctx); err != nil {
+			_ = stmt.Close()
+			return err
+		}
+	}
+	if err = stmt.Close(); err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, "COMMIT")
+	return err
+}
+
+// SetMaxIdleConns sets how many idle connections the pool keeps. Tests use
+// it to make the next query open a new connection.
+func (s *Store) SetMaxIdleConns(n int) { s.db.SetMaxIdleConns(n) }
+
 // SetBulkPragmas configures SQLite for maximum write throughput. Safe only
 // when the database is fresh and throwaway-on-crash (e.g. a forced full
 // rebuild): synchronous=OFF skips all fsyncs, journal_mode=MEMORY keeps the
@@ -218,6 +343,32 @@ func (s *Store) SetBulkPragmas() error {
 	return nil
 }
 
+// setIncrementalVacuum gives a new database incremental vacuum (see
+// ReclaimFreePages). The mode can only be set before the first table, so an
+// index from an older Dexter keeps its mode; a change of IndexVersion deletes
+// such an index, and the new one has incremental vacuum.
+//
+// It is not a DSN option (_auto_vacuum): that runs the PRAGMA on each new
+// connection of the pool, and on an existing database the PRAGMA waits for
+// the write lock, so a read that needed a new connection while a write ran
+// waited the whole busy timeout and then failed.
+func setIncrementalVacuum(db *sql.DB) error {
+	var tables int
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_master").Scan(&tables); err != nil {
+		return err
+	}
+	if tables > 0 {
+		return nil
+	}
+	// The connection already wrote the header (journal_mode=WAL), so the new
+	// mode needs a VACUUM, which is instant on an empty database.
+	if _, err := db.Exec("PRAGMA auto_vacuum = INCREMENTAL"); err != nil {
+		return err
+	}
+	_, err := db.Exec("VACUUM")
+	return err
+}
+
 // dropPreFileIDSchema removes the pre-file_id tables so migrate can recreate
 // them. Definitions and refs used to carry the full absolute file_path on every
 // row: 122 characters repeated across 3.9M refs on a large monorepo, plus a
@@ -237,7 +388,7 @@ func dropPreFileIDSchema(db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	if !sqlText.Valid || strings.Contains(sqlText.String, "file_id") {
+	if !sqlText.Valid || (strings.Contains(sqlText.String, "file_id") && strings.Contains(sqlText.String, "arity")) {
 		return nil // already migrated
 	}
 	_, err = db.Exec(`
@@ -306,7 +457,9 @@ func createRefsTable(name string) string {
 			function TEXT NOT NULL DEFAULT '',
 			line INTEGER NOT NULL,
 			file_id INTEGER NOT NULL,
-			kind TEXT NOT NULL DEFAULT 'call'
+			kind TEXT NOT NULL DEFAULT 'call',
+			-- The arity of a call, or -1: not read, or not a function ref.
+			arity INTEGER NOT NULL DEFAULT -1
 			-- No FOREIGN KEY here on purpose. With _foreign_keys=ON every insert
 			-- costs a parent-key lookup, and refs is the table the cold index
 			-- spends most of its writer time on (3.9M rows on a large monorepo).
@@ -333,7 +486,7 @@ func createIndexes(db dbExecer) error {
 const createIndexesSQL = `
 		CREATE INDEX IF NOT EXISTS idx_definitions_module_function ON definitions(module, function);
 		CREATE INDEX IF NOT EXISTS idx_definitions_file_id_line ON definitions(file_id, line);
-		CREATE INDEX IF NOT EXISTS idx_refs_module_function ON refs(module, function, file_id, line, kind);
+		CREATE INDEX IF NOT EXISTS idx_refs_module_function ON refs(module, function, file_id, line, kind, arity);
 		CREATE INDEX IF NOT EXISTS idx_refs_file_id ON refs(file_id);
 		CREATE INDEX IF NOT EXISTS idx_definitions_delegate_to ON definitions(delegate_to);
 		-- LookupUsingModules runs on the References slow path. Without this it
@@ -344,8 +497,9 @@ const createIndexesSQL = `
 		CREATE INDEX IF NOT EXISTS idx_definitions_using ON definitions(module, file_id) WHERE function = '__using__';
 	`
 
-func (s *Store) DropIndexes() error {
-	_, err := s.db.Exec(`
+// dropIndexesSQL removes every index the symbol tables have had, current and
+// retired, so that a bulk load writes to tables with no index to update.
+const dropIndexesSQL = `
 		DROP INDEX IF EXISTS idx_definitions_module;
 		DROP INDEX IF EXISTS idx_definitions_module_function;
 		DROP INDEX IF EXISTS idx_definitions_file_path;
@@ -357,17 +511,16 @@ func (s *Store) DropIndexes() error {
 		DROP INDEX IF EXISTS idx_refs_function_kind;
 		DROP INDEX IF EXISTS idx_definitions_delegate_to;
 		DROP INDEX IF EXISTS idx_definitions_using;
-	`)
-	return err
-}
+	`
 
 func (s *Store) CreateIndexes() error {
 	return createIndexes(s.db)
 }
 
 // IndexNames returns the names of dexter's own indexes, as the database
-// currently has them. The bulk load drops them before writing and recreates
-// them after, so tests use this to check that they came back.
+// currently has them. The bulk load drops them in its transaction and builds
+// them again before it commits, so tests use this to check that readers always
+// see them.
 func (s *Store) IndexNames() ([]string, error) {
 	rows, err := s.db.Query("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%' ORDER BY name")
 	if err != nil {
@@ -445,6 +598,38 @@ func (s *Store) GetFileMtime(path string) (int64, bool) {
 	return mtime, true
 }
 
+// FileMtimes returns the stored mtime of each of paths that the index has, in
+// a few queries rather than one for each path.
+func (s *Store) FileMtimes(paths []string) (map[string]int64, error) {
+	out := make(map[string]int64, len(paths))
+	for start := 0; start < len(paths); start += maxBindVars {
+		chunk := paths[start:min(start+maxBindVars, len(paths))]
+		args := make([]interface{}, len(chunk))
+		for i, p := range chunk {
+			args[i] = p
+		}
+		rows, err := s.db.Query("SELECT path, mtime FROM files WHERE path IN ("+placeholders(len(chunk))+")", args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var p string
+			var m int64
+			if err := rows.Scan(&p, &m); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[p] = m
+		}
+		err = rows.Err()
+		_ = rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 func (s *Store) IndexFile(path string, defs []parser.Definition) error {
 	return s.IndexFileWithRefs(path, defs, nil)
 }
@@ -454,14 +639,41 @@ func (s *Store) IndexFileWithRefs(path string, defs []parser.Definition, refs []
 	if err != nil {
 		return err
 	}
+	return s.IndexFileWithRefsAt(path, info.ModTime().UnixNano(), defs, refs)
+}
 
+// IndexFileWithRefsAt is IndexFileWithRefs with the mtime that the caller
+// read before it parsed the file. A save between that stat and the parse then
+// leaves the row older than the disk, and the next pass reads it again; a stat
+// after the parse would give the old text the new mtime.
+func (s *Store) IndexFileWithRefsAt(path string, mtimeNano int64, defs []parser.Definition, refs []parser.Reference) error {
+	defer s.wrote()
+	return s.indexFileWithMtime(path, mtimeNano, defs, refs)
+}
+
+// BufferMtime is the mtime stored for a file indexed from an editor buffer
+// rather than from disk. No file on disk has it, so the next reconciliation
+// that looks at the file reads it from disk again. A buffer row that carried
+// the disk file's mtime would look current forever: if the editor then threw
+// the buffer away (undo, reload, close without saving), the index would keep
+// text that is on no disk.
+const BufferMtime int64 = -1
+
+// IndexBufferWithRefs indexes text that is not on disk, an editor buffer, for
+// path. The row gets BufferMtime. The file does not have to exist yet.
+func (s *Store) IndexBufferWithRefs(path string, defs []parser.Definition, refs []parser.Reference) error {
+	defer s.wrote()
+	return s.indexFileWithMtime(path, BufferMtime, defs, refs)
+}
+
+func (s *Store) indexFileWithMtime(path string, mtimeNano int64, defs []parser.Definition, refs []parser.Reference) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	fileID, err := upsertFileID(tx, path, info.ModTime().UnixNano())
+	fileID, err := upsertFileID(tx, path, mtimeNano)
 	if err != nil {
 		return err
 	}
@@ -486,14 +698,14 @@ func (s *Store) IndexFileWithRefs(path string, defs []parser.Definition, refs []
 	}
 
 	if len(refs) > 0 {
-		refStmt, err := tx.Prepare("INSERT INTO refs (module, function, line, file_id, kind) VALUES (?, ?, ?, ?, ?)")
+		refStmt, err := tx.Prepare("INSERT INTO refs (" + refInsertColumns + ") VALUES (?, ?, ?, ?, ?, ?)")
 		if err != nil {
 			return err
 		}
 		defer func() { _ = refStmt.Close() }()
 
 		for _, r := range refs {
-			if _, err := refStmt.Exec(r.Module, r.Function, r.Line, fileID, r.Kind); err != nil {
+			if _, err := refStmt.Exec(r.Module, r.Function, r.Line, fileID, r.Kind, refArity(r)); err != nil {
 				return err
 			}
 		}
@@ -526,10 +738,10 @@ func upsertFileID(tx txExecQuerier, path string, mtimeNano int64) (int64, error)
 // the driver's SQLite was compiled.
 const (
 	defColumns   = 9
-	refColumns   = 5
+	refColumns   = 6
 	maxBindVars  = 900
 	defChunkRows = maxBindVars / defColumns // 100
-	refChunkRows = maxBindVars / refColumns // 180
+	refChunkRows = maxBindVars / refColumns // 150
 )
 
 // batchMode selects how a Batch writes.
@@ -539,7 +751,8 @@ const (
 	// batchIncremental replaces each file's rows in the live tables: an upsert
 	// of the files row, a DELETE by file id, and buffered INSERTs.
 	batchIncremental batchMode = iota
-	// batchInsertOnly fills empty tables whose indexes the caller has dropped.
+	// batchInsertOnly fills empty tables with their indexes dropped, and
+	// builds the indexes at Commit. See BeginBulkInsert.
 	batchInsertOnly
 	// batchRebuild writes into new, unindexed copies of the symbol tables and
 	// swaps them in at Commit. See BeginRebuild.
@@ -549,6 +762,7 @@ const (
 // Batch wraps multiple IndexFile operations in a single SQLite transaction
 // with shared prepared statements.
 type Batch struct {
+	store      *Store
 	ctx        context.Context
 	tx         *sql.Tx
 	mode       batchMode
@@ -583,6 +797,10 @@ type Batch struct {
 	// counter and writes files rows with an explicit id, so a cold index never
 	// pays a round trip per file to learn what id it just wrote.
 	nextFileID int64
+
+	// indexBuild is how long Commit took to build the indexes, in
+	// insert-only mode.
+	indexBuild time.Duration
 }
 
 // multiRowInsert builds "INSERT INTO <table> (<cols>) VALUES (?,..),(?,..)" for
@@ -615,9 +833,16 @@ func (s *Store) BeginBatchContext(ctx context.Context) (*Batch, error) {
 	return s.beginBatch(ctx, batchIncremental)
 }
 
-// BeginBulkInsert starts a batch optimized for inserting into an empty table.
-// It skips DELETE statements before each insert. Callers should drop indexes
-// before calling this and recreate them after Commit.
+// BeginBulkInsert starts a batch optimized for inserting into empty tables.
+// It skips DELETE statements before each insert, and drops the indexes of the
+// symbol tables in its transaction, so that no insert updates an index.
+//
+// Commit builds the indexes again, each with one sort, before it commits. The
+// rows and their indexes become visible to readers together: until the
+// commit, a reader sees the database as it was, with its indexes. A reader
+// that saw the rows without the indexes would scan the full table on each
+// lookup, which takes seconds on a large project. A rollback restores the
+// dropped indexes.
 func (s *Store) BeginBulkInsert() (*Batch, error) {
 	return s.beginBatch(context.Background(), batchInsertOnly)
 }
@@ -640,7 +865,7 @@ func (s *Store) BeginRebuild(ctx context.Context) (*Batch, error) {
 
 const (
 	defInsertColumns = "module, function, arity, kind, line, file_id, delegate_to, delegate_as, params"
-	refInsertColumns = "module, function, line, file_id, kind"
+	refInsertColumns = "module, function, line, file_id, kind, arity"
 )
 
 func (s *Store) beginBatch(ctx context.Context, mode batchMode) (_ *Batch, err error) {
@@ -648,7 +873,7 @@ func (s *Store) beginBatch(ctx context.Context, mode batchMode) (_ *Batch, err e
 	if err != nil {
 		return nil, err
 	}
-	b := &Batch{ctx: ctx, tx: tx, mode: mode}
+	b := &Batch{store: s, ctx: ctx, tx: tx, mode: mode}
 	defer func() {
 		if err != nil {
 			b.closeStmts()
@@ -657,18 +882,25 @@ func (s *Store) beginBatch(ctx context.Context, mode batchMode) (_ *Batch, err e
 	}()
 
 	defTable, refTable := "definitions", "refs"
-	if mode == batchRebuild {
-		defTable, refTable = "definitions_rebuild", "refs_rebuild"
-		// Take the write lock first. The transaction is deferred, so the
-		// DROP below would open it as a read, and the CREATE after it would
-		// have to upgrade that read to a write. SQLite does not call the busy
-		// handler for that upgrade: with another writer active, the rebuild
-		// would fail at once with "database is locked" instead of waiting
-		// for busy_timeout. A write statement as the first statement waits
-		// like every other writer.
+	if mode != batchIncremental {
+		// Take the write lock first. The transaction is deferred, so a DROP
+		// ... IF EXISTS of an object that is not there would open it as a
+		// read, and the next write would have to upgrade that read to a
+		// write. SQLite does not call the busy handler for that upgrade: with
+		// another writer active, the batch would fail at once with "database
+		// is locked" instead of waiting for busy_timeout. A write statement
+		// as the first statement waits like every other writer.
 		if _, err = tx.ExecContext(ctx, "DELETE FROM metadata WHERE key = 'rebuild_lock'"); err != nil {
 			return nil, err
 		}
+	}
+	if mode == batchInsertOnly {
+		if _, err = tx.ExecContext(ctx, dropIndexesSQL); err != nil {
+			return nil, err
+		}
+	}
+	if mode == batchRebuild {
+		defTable, refTable = "definitions_rebuild", "refs_rebuild"
 		// A rolled-back rebuild leaves nothing behind, but a copy from a
 		// process that died mid-way would make CREATE ... IF NOT EXISTS keep
 		// its rows.
@@ -688,7 +920,7 @@ func (s *Store) beginBatch(ctx context.Context, mode batchMode) (_ *Batch, err e
 	if b.defStmt, err = tx.Prepare("INSERT INTO " + defTable + " (" + defInsertColumns + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"); err != nil {
 		return nil, err
 	}
-	if b.refStmt, err = tx.Prepare("INSERT INTO " + refTable + " (" + refInsertColumns + ") VALUES (?, ?, ?, ?, ?)"); err != nil {
+	if b.refStmt, err = tx.Prepare("INSERT INTO " + refTable + " (" + refInsertColumns + ") VALUES (?, ?, ?, ?, ?, ?)"); err != nil {
 		return nil, err
 	}
 	fileSQL := "INSERT INTO files (path, mtime) VALUES (?, ?) ON CONFLICT(path) DO UPDATE SET mtime = excluded.mtime RETURNING id"
@@ -788,7 +1020,7 @@ func (b *Batch) indexFile(path string, mtimeNano int64, defs []parser.Definition
 		}
 	}
 	for _, r := range refs {
-		b.refArgs = append(b.refArgs, r.Module, r.Function, r.Line, fileID, r.Kind)
+		b.refArgs = append(b.refArgs, r.Module, r.Function, r.Line, fileID, r.Kind, refArity(r))
 		if len(b.refArgs) == refColumns*refChunkRows {
 			_, err := b.refChunkStmt.Exec(b.refArgs...)
 			b.refArgs = b.refArgs[:0]
@@ -860,16 +1092,30 @@ func (b *Batch) flushPending() error {
 }
 
 func (b *Batch) Commit() error {
+	defer b.store.wrote()
 	err := b.flushPending()
 	b.closeStmts()
-	if err == nil && b.mode == batchRebuild {
-		err = b.finishRebuild()
+	if err == nil {
+		switch b.mode {
+		case batchRebuild:
+			err = b.finishRebuild()
+		case batchInsertOnly:
+			start := time.Now()
+			_, err = b.tx.ExecContext(b.ctx, createIndexesSQL)
+			b.indexBuild = time.Since(start)
+		}
 	}
 	if err != nil {
 		_ = b.tx.Rollback()
 		return err
 	}
 	return b.tx.Commit()
+}
+
+// IndexBuildTime returns how long Commit took to build the indexes of a bulk
+// insert batch. The commit time includes it.
+func (b *Batch) IndexBuildTime() time.Duration {
+	return b.indexBuild
 }
 
 // finishRebuild copies the rows of every file the rebuild did not write or
@@ -989,6 +1235,7 @@ func (s *Store) RemoveFilesContext(ctx context.Context, paths []string) error {
 	if len(paths) == 0 {
 		return nil
 	}
+	defer s.wrote()
 	ids := make([]int64, 0, len(paths))
 	for start := 0; start < len(paths); start += maxBindVars {
 		chunk := paths[min(start, len(paths)):min(start+maxBindVars, len(paths))]
@@ -1086,6 +1333,7 @@ func (s *Store) RemoveFileIDs(ctx context.Context, ids []int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
+	defer s.wrote()
 	if len(ids) >= rebuildMinFiles {
 		var total int
 		if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM files").Scan(&total); err != nil {
@@ -1149,6 +1397,7 @@ func (s *Store) rebuildWithout(ctx context.Context, ids []int64) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = b.Rollback() }() // after Commit it does nothing
 	if err := b.RemoveIDs(ids); err != nil {
 		_ = b.Rollback()
 		return err
@@ -1174,6 +1423,30 @@ type CompletionResult struct {
 // SearchModulesBySuffix returns modules whose name ends with the given suffix.
 // For example, "Accounts" matches "MyApp.Accounts" and "RandomAPI.Client"
 // matches "MyApp.RandomAPI.Client".
+// ModuleNamesBySuffix returns up to limit names of modules, protocols, and
+// impls that are segment or end in "."+segment, in order. With no kind
+// filter the scan reads idx_definitions_module_function alone, which is
+// faster than SearchModulesBySuffix on a large index.
+func (s *Store) ModuleNamesBySuffix(segment string, limit int) ([]string, error) {
+	rows, err := s.db.Query(
+		"SELECT DISTINCT module FROM definitions WHERE function = '' AND (module = ? OR module LIKE ?) ORDER BY module LIMIT ?",
+		segment, "%."+segment, limit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var m string
+		if err := rows.Scan(&m); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) SearchModulesBySuffix(segment string) ([]CompletionResult, error) {
 	rows, err := s.db.Query(
 		"SELECT DISTINCT module FROM definitions WHERE (module = ? OR module LIKE ?) AND function = '' AND kind IN ('module', 'defprotocol') ORDER BY module LIMIT 20",
@@ -1261,7 +1534,7 @@ func (s *Store) SearchSubmoduleSegments(parentModule string, segmentPrefix strin
 func (s *Store) ListModuleFunctions(module string, publicOnly bool) ([]CompletionResult, error) {
 	query := "SELECT d.module, d.function, d.arity, d.kind, f.path, d.line, d.params FROM definitions d JOIN files f ON f.id = d.file_id WHERE d.module = ? AND d.function != '' AND d.kind NOT IN ('callback', 'macrocallback')"
 	if publicOnly {
-		query += " AND kind IN ('def', 'defmacro', 'defguard', 'defdelegate', 'type', 'opaque')"
+		query += " AND kind IN ('def', 'defmacro', 'defguard', 'defdelegate', 'defstruct', 'defexception', 'type', 'opaque')"
 	}
 	query += " GROUP BY function, arity ORDER BY function, arity LIMIT 100"
 
@@ -1351,7 +1624,7 @@ type FunctionKey struct {
 // idx_definitions_module_function.
 func (s *Store) ModuleFunctionKeys(module string) ([]FunctionKey, error) {
 	rows, err := s.db.Query(
-		"SELECT DISTINCT function, arity FROM definitions WHERE module = ? AND function != '' AND kind IN ('def', 'defmacro', 'defguard', 'defdelegate', 'type', 'opaque')",
+		"SELECT DISTINCT function, arity FROM definitions WHERE module = ? AND function != '' AND kind IN ('def', 'defmacro', 'defguard', 'defdelegate', 'defstruct', 'defexception', 'type', 'opaque')",
 		module,
 	)
 	if err != nil {
@@ -1385,6 +1658,19 @@ func (s *Store) LookupModule(module string) ([]LookupResult, error) {
 		"SELECT f.path, d.line, d.kind, d.arity, d.delegate_to, d.delegate_as FROM definitions d JOIN files f ON f.id = d.file_id WHERE d.module = ? AND d.function = '' AND d.kind IN ('module', 'defprotocol', 'defimpl')",
 		module,
 	)
+}
+
+// ModuleFile returns the file of module's first definition (the one
+// LookupModule lists first) and its indexed mtime. ok is false when the
+// index has no such module.
+func (s *Store) ModuleFile(module string) (path string, mtime int64, ok bool) {
+	err := s.db.QueryRow(
+		"SELECT f.path, f.mtime FROM definitions d JOIN files f ON f.id = d.file_id WHERE d.module = ? AND d.function = '' AND d.kind IN ('module', 'defprotocol', 'defimpl') LIMIT 1",
+		module).Scan(&path, &mtime)
+	if err != nil {
+		return "", 0, false
+	}
+	return path, mtime, true
 }
 
 // LookupModulesInFile returns all module names defined in the given file, in line order.
@@ -1451,23 +1737,8 @@ func (s *Store) LookupFunction(module, function string) ([]LookupResult, error) 
 // not silently become visible through imports, use chains, or Kernel fallback.
 func (s *Store) LookupPublicFunction(module, function string) ([]LookupResult, error) {
 	return s.queryLookup(
-		"SELECT f.path, d.line, d.kind, d.arity, d.delegate_to, d.delegate_as FROM definitions d JOIN files f ON f.id = d.file_id WHERE d.module = ? AND d.function = ? AND d.kind IN ('def', 'defmacro', 'defguard', 'defdelegate', 'type', 'opaque') ORDER BY CASE WHEN d.kind IN ('type', 'opaque') THEN 1 ELSE 0 END, d.line",
+		"SELECT f.path, d.line, d.kind, d.arity, d.delegate_to, d.delegate_as FROM definitions d JOIN files f ON f.id = d.file_id WHERE d.module = ? AND d.function = ? AND d.kind IN ('def', 'defmacro', 'defguard', 'defdelegate', 'defstruct', 'defexception', 'type', 'opaque') ORDER BY CASE WHEN d.kind IN ('type', 'opaque') THEN 1 ELSE 0 END, d.line",
 		module, function,
-	)
-}
-
-// LookupFunctionByArity returns definitions for a function name, optionally
-// filtered by arity. When arity < 0, behavior matches LookupFunction (all
-// arities returned). When arity >= 0, results are filtered to exact matches,
-// preventing callers from getting e.g. `foo/1` and `foo/2` rows for a call
-// that only uses one of them.
-func (s *Store) LookupFunctionByArity(module, function string, arity int) ([]LookupResult, error) {
-	if arity < 0 {
-		return s.LookupFunction(module, function)
-	}
-	return s.queryLookup(
-		"SELECT f.path, d.line, d.kind, d.arity, d.delegate_to, d.delegate_as FROM definitions d JOIN files f ON f.id = d.file_id WHERE d.module = ? AND d.function = ? AND d.arity = ? AND d.kind NOT IN ('module', 'defprotocol', 'defimpl', 'callback', 'macrocallback') ORDER BY CASE WHEN d.kind IN ('type', 'opaque') THEN 1 ELSE 0 END, d.line",
-		module, function, arity,
 	)
 }
 
@@ -1605,6 +1876,87 @@ func (s *Store) LookupBehaviourImplementors(behaviourModule string) ([]Behaviour
 	return results, rows.Err()
 }
 
+// DeriveResult is an `@derive` of a protocol: the module that derives it and
+// the line of the attribute.
+type DeriveResult struct {
+	Module   string
+	FilePath string
+	Line     int
+}
+
+// LookupDerives returns the modules whose source derives protocol with
+// `@derive`. The parser stores each as a "derive" reference to the protocol
+// with the deriving module in the function column. Covered by
+// idx_refs_module_function.
+func (s *Store) LookupDerives(protocol string) ([]DeriveResult, error) {
+	rows, err := s.db.Query(
+		"SELECT r.function, f.path, r.line FROM refs r JOIN files f ON f.id = r.file_id WHERE r.module = ? AND r.function != '' AND r.kind = 'derive' ORDER BY r.function, f.path, r.line",
+		protocol)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []DeriveResult
+	for rows.Next() {
+		var r DeriveResult
+		if err := rows.Scan(&r.Module, &r.FilePath, &r.Line); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// UseLines returns the lines of the `use` calls in a file (every module of
+// it, and uses inside quotes too). Covered by idx_refs_file_id.
+func (s *Store) UseLines(filePath string) (map[int]bool, error) {
+	rows, err := s.db.Query("SELECT line FROM refs WHERE file_id = "+fileIDSubquery+" AND kind = 'use'", filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	lines := make(map[int]bool)
+	for rows.Next() {
+		var line int
+		if err := rows.Scan(&line); err != nil {
+			return nil, err
+		}
+		lines[line] = true
+	}
+	return lines, rows.Err()
+}
+
+// LookupUseSites returns the `use Module` lines and the module that each is
+// in. It is LookupBehaviourImplementors without @behaviour, and with the line.
+func (s *Store) LookupUseSites(module string) ([]DeriveResult, error) {
+	rows, err := s.db.Query(`
+		SELECT d.module, f.path, r.line
+		FROM refs r
+		JOIN files f ON f.id = r.file_id
+		JOIN definitions d ON d.file_id = r.file_id AND d.function = '' AND d.kind IN ('module', 'defprotocol')
+			AND d.line = (
+				SELECT MAX(d2.line) FROM definitions d2
+				WHERE d2.file_id = r.file_id AND d2.function = '' AND d2.kind IN ('module', 'defprotocol') AND d2.line <= r.line
+			)
+		WHERE r.module = ? AND r.function = '' AND r.kind = 'use'
+		ORDER BY d.module, f.path, r.line`,
+		module,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []DeriveResult
+	for rows.Next() {
+		var r DeriveResult
+		if err := rows.Scan(&r.Module, &r.FilePath, &r.Line); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 // LookupFunctionInModules returns definitions of a function across multiple modules in a single query.
 // If arity >= 0, filters by exact arity match.
 func (s *Store) LookupFunctionInModules(modules []string, function string, arity int) ([]LookupResult, error) {
@@ -1654,6 +2006,117 @@ type ReferenceResult struct {
 	FilePath string
 	Line     int
 	Kind     string
+	Function string // set by LookupReferencesInModules only
+	// Arity is the call's arity, or -1 when it is not known (set by
+	// LookupReferences and LookupReferencesInModules).
+	Arity int
+}
+
+// refArity is the arity the store keeps for r: -1 for a ref without a
+// function, such as an alias or a use.
+func refArity(r parser.Reference) int {
+	if r.Function == "" {
+		return -1
+	}
+	return r.Arity
+}
+
+// LookupReferencesInModules returns the references to function in any of
+// modules, in one query.
+func (s *Store) LookupReferencesInModules(modules []string, function string) ([]ReferenceResult, error) {
+	if len(modules) == 0 {
+		return nil, nil
+	}
+	var results []ReferenceResult
+	// SQLite limits the number of parameters of one statement.
+	for start := 0; start < len(modules); start += 500 {
+		end := min(start+500, len(modules))
+		args := make([]any, 0, end-start+1)
+		args = append(args, function)
+		for _, m := range modules[start:end] {
+			args = append(args, m)
+		}
+		rows, err := s.db.Query(
+			"SELECT f.path, r.line, r.kind, r.function, r.arity FROM refs r JOIN files f ON f.id = r.file_id WHERE r.function = ? AND r.module IN (?"+strings.Repeat(",?", end-start-1)+")",
+			args...)
+		if err != nil {
+			return nil, err
+		}
+		part, err := scanSortedReferences(rows, true)
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, part...)
+	}
+	return results, nil
+}
+
+// ModuleArities returns, for each of modules that defines a function (or a
+// macro, a guard, a delegate; not a callback or a type) named function, the
+// arities it defines, in one query for each 500 modules.
+func (s *Store) ModuleArities(function string, modules []string) (map[string]map[int]bool, error) {
+	out := make(map[string]map[int]bool)
+	for start := 0; start < len(modules); start += 500 {
+		end := min(start+500, len(modules))
+		args := make([]any, 0, end-start+1)
+		args = append(args, function)
+		for _, m := range modules[start:end] {
+			args = append(args, m)
+		}
+		rows, err := s.db.Query(
+			"SELECT DISTINCT module, arity FROM definitions WHERE function = ? AND kind IN ('def', 'defp', 'defmacro', 'defmacrop', 'defguard', 'defguardp', 'defdelegate') AND module IN (?"+strings.Repeat(",?", end-start-1)+")",
+			args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var m string
+			var arity int
+			if err := rows.Scan(&m, &arity); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if out[m] == nil {
+				out[m] = make(map[int]bool)
+			}
+			out[m][arity] = true
+		}
+		err = rows.Err()
+		_ = rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func scanSortedReferences(rows *sql.Rows, withFunction bool) ([]ReferenceResult, error) {
+	defer func() { _ = rows.Close() }()
+	var results []ReferenceResult
+	for rows.Next() {
+		var r ReferenceResult
+		var err error
+		if withFunction {
+			err = rows.Scan(&r.FilePath, &r.Line, &r.Kind, &r.Function, &r.Arity)
+		} else {
+			err = rows.Scan(&r.FilePath, &r.Line, &r.Kind)
+			r.Arity = -1
+		}
+		if err != nil {
+			return nil, err
+		}
+		results = append(results, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].FilePath != results[j].FilePath {
+			return results[i].FilePath < results[j].FilePath
+		}
+		return results[i].Line < results[j].Line
+	})
+	return results, nil
 }
 
 func (s *Store) LookupReferences(module, function string) ([]ReferenceResult, error) {
@@ -1677,7 +2140,48 @@ func (s *Store) LookupReferences(module, function string) ([]ReferenceResult, er
 	var results []ReferenceResult
 	for rows.Next() {
 		var r ReferenceResult
+		r.Arity = -1
 		if err := rows.Scan(&r.FilePath, &r.Line, &r.Kind); err != nil {
+			return nil, err
+		}
+		results = append(results, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].FilePath != results[j].FilePath {
+			return results[i].FilePath < results[j].FilePath
+		}
+		return results[i].Line < results[j].Line
+	})
+	return results, nil
+}
+
+// LookupReferencesWithArity is LookupReferences for the calls of the arities
+// given, and the references whose arity is not known. The arity is checked
+// in the covering index, so the rows of another arity cost no join.
+func (s *Store) LookupReferencesWithArity(module, function string, arities []int) ([]ReferenceResult, error) {
+	if len(arities) == 0 {
+		return s.LookupReferences(module, function)
+	}
+	args := make([]any, 0, len(arities)+2)
+	args = append(args, module, function)
+	for _, a := range arities {
+		args = append(args, a)
+	}
+	rows, err := s.db.Query(
+		"SELECT f.path, r.line, r.kind, r.arity FROM refs r JOIN files f ON f.id = r.file_id WHERE r.module = ? AND r.function = ? AND (r.arity = -1 OR r.arity IN (?"+strings.Repeat(",?", len(arities)-1)+"))",
+		args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var results []ReferenceResult
+	for rows.Next() {
+		var r ReferenceResult
+		if err := rows.Scan(&r.FilePath, &r.Line, &r.Kind, &r.Arity); err != nil {
 			return nil, err
 		}
 		results = append(results, r)
@@ -1764,6 +2268,7 @@ type DelegateEntry struct {
 	DelegateAs string // the target function name (empty if same as Function)
 	FilePath   string
 	Line       int
+	Arity      int // the facade arity; a head with defaults has a row for each
 }
 
 // LookupDelegatesTo returns all defdelegate definitions that forward the given
@@ -1771,10 +2276,10 @@ type DelegateEntry struct {
 // equals target) and the as: case (delegate_as equals target function name).
 func (s *Store) LookupDelegatesTo(targetModule, targetFunction string) ([]DelegateEntry, error) {
 	rows, err := s.db.Query(
-		`SELECT d.module, d.function, d.delegate_as, f.path, d.line FROM definitions d JOIN files f ON f.id = d.file_id
+		`SELECT d.module, d.function, d.delegate_as, f.path, d.line, d.arity FROM definitions d JOIN files f ON f.id = d.file_id
 		 WHERE d.kind = 'defdelegate' AND d.delegate_to = ? AND d.delegate_as = '' AND d.function = ?
 		 UNION ALL
-		 SELECT d.module, d.function, d.delegate_as, f.path, d.line FROM definitions d JOIN files f ON f.id = d.file_id
+		 SELECT d.module, d.function, d.delegate_as, f.path, d.line, d.arity FROM definitions d JOIN files f ON f.id = d.file_id
 		 WHERE d.kind = 'defdelegate' AND d.delegate_to = ? AND d.delegate_as = ?`,
 		targetModule, targetFunction, targetModule, targetFunction,
 	)
@@ -1786,7 +2291,7 @@ func (s *Store) LookupDelegatesTo(targetModule, targetFunction string) ([]Delega
 	var results []DelegateEntry
 	for rows.Next() {
 		var r DelegateEntry
-		if err := rows.Scan(&r.Module, &r.Function, &r.DelegateAs, &r.FilePath, &r.Line); err != nil {
+		if err := rows.Scan(&r.Module, &r.Function, &r.DelegateAs, &r.FilePath, &r.Line, &r.Arity); err != nil {
 			return nil, err
 		}
 		results = append(results, r)
@@ -1795,6 +2300,10 @@ func (s *Store) LookupDelegatesTo(targetModule, targetFunction string) ([]Delega
 }
 
 func (s *Store) SearchSymbols(query string, excludePathPrefix ...string) ([]CompletionResult, error) {
+	return s.searchSymbols(query, 50, excludePathPrefix...)
+}
+
+func (s *Store) searchSymbols(query string, limit int, excludePathPrefix ...string) ([]CompletionResult, error) {
 	var (
 		rows *sql.Rows
 		err  error
@@ -1820,19 +2329,19 @@ func (s *Store) SearchSymbols(query string, excludePathPrefix ...string) ([]Comp
 		modulePart := "%" + query[:dotIndex] + "%"
 		suffixPart := "%" + query[dotIndex+1:] + "%"
 		args := append([]interface{}{modulePart, suffixPart, suffixPart}, extraArgs...)
-		args = append(args, query, query)
+		args = append(args, query, query, limit)
 		rows, err = s.db.Query(
 			"SELECT d.module, d.function, d.arity, d.kind, f.path, d.line FROM definitions d JOIN files f ON f.id = d.file_id WHERE d.module LIKE ? AND (d.function LIKE ? OR d.module LIKE ?)"+pathFilter+
-				" ORDER BY CASE WHEN d.module = ? THEN 0 WHEN INSTR(d.module || '.' || d.function, ?) > 0 THEN 1 ELSE 2 END, d.module, d.function LIMIT 50",
+				" ORDER BY CASE WHEN d.module = ? THEN 0 WHEN INSTR(d.module || '.' || d.function, ?) > 0 THEN 1 ELSE 2 END, d.module, d.function, d.arity LIMIT ?",
 			args...,
 		)
 	} else {
 		pattern := "%" + query + "%"
 		args := append([]interface{}{pattern, pattern}, extraArgs...)
-		args = append(args, query, query, query)
+		args = append(args, query, query, query, limit)
 		rows, err = s.db.Query(
 			"SELECT d.module, d.function, d.arity, d.kind, f.path, d.line FROM definitions d JOIN files f ON f.id = d.file_id WHERE (d.module LIKE ? OR d.function LIKE ?)"+pathFilter+
-				" ORDER BY CASE WHEN d.module = ? THEN 0 WHEN INSTR(d.module, ?) > 0 OR INSTR(d.function, ?) > 0 THEN 1 ELSE 2 END, d.module, d.function LIMIT 50",
+				" ORDER BY CASE WHEN d.module = ? THEN 0 WHEN INSTR(d.module, ?) > 0 OR INSTR(d.function, ?) > 0 THEN 1 ELSE 2 END, d.module, d.function, d.arity LIMIT ?",
 			args...,
 		)
 	}
@@ -1853,12 +2362,79 @@ func (s *Store) SearchSymbols(query string, excludePathPrefix ...string) ([]Comp
 	return results, rows.Err()
 }
 
+// SymbolMatch is one function (module, name, arity) in one file that a symbol
+// search matched, with its first line and its number of clauses.
+type SymbolMatch struct {
+	CompletionResult
+	Clauses int
+}
+
+// SearchSymbolsGrouped is SearchSymbols with one row per module, function,
+// arity, and file instead of one per clause; more reports that there are
+// further matches. It reads the same limit rows as SearchSymbols (one more,
+// to know whether there are more), groups them here, and counts the clauses
+// of the functions it shows with one indexed query. A GROUP BY in the search
+// itself, or reading more rows, made a common query on a large index slower.
+func (s *Store) SearchSymbolsGrouped(query string, limit int, excludePathPrefix ...string) (results []SymbolMatch, more bool, err error) {
+	rows, err := s.searchSymbols(query, limit+1, excludePathPrefix...)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(rows) > limit {
+		rows, more = rows[:limit], true
+	}
+	type groupKey struct {
+		module, function string
+		arity            int
+		path             string
+	}
+	index := make(map[groupKey]int)
+	for _, r := range rows {
+		key := groupKey{r.Module, r.Function, r.Arity, r.FilePath}
+		if at, ok := index[key]; ok {
+			results[at].Clauses++
+			if r.Line < results[at].Line {
+				results[at].Line = r.Line
+			}
+			continue
+		}
+		index[key] = len(results)
+		results = append(results, SymbolMatch{CompletionResult: r, Clauses: 1})
+	}
+	// The rows are ordered by module, function, and arity, so every function
+	// but the last one read has all its clauses here. The last one's clauses
+	// can reach past the rows read, so they are counted.
+	for i := range results {
+		r := &results[i]
+		if r.Function == "" {
+			continue
+		}
+		last := rows[len(rows)-1]
+		if r.Module != last.Module || r.Function != last.Function || r.Arity != last.Arity {
+			continue
+		}
+		if !more {
+			continue
+		}
+		var n int
+		if err := s.db.QueryRow(
+			"SELECT COUNT(*) FROM definitions d JOIN files f ON f.id = d.file_id WHERE d.module = ? AND d.function = ? AND d.arity = ? AND f.path = ?",
+			r.Module, r.Function, r.Arity, r.FilePath,
+		).Scan(&n); err == nil && n > 0 {
+			r.Clauses = n
+		}
+	}
+	return results, more, nil
+}
+
 // ListSubmodules returns all modules whose name starts with prefix + ".".
 // Used for cascading module renames (e.g. renaming MyApp.Accounts also catches MyApp.Accounts.User).
 func (s *Store) ListSubmodules(prefix string) ([]string, error) {
+	// A range, not LIKE: LIKE ignores case and takes `_` as a wildcard, so
+	// MyApp.Api_V1 would match MyApp.ApiXV1.Sub.
 	rows, err := s.db.Query(
-		"SELECT DISTINCT module FROM definitions WHERE module LIKE ? AND function = '' ORDER BY module",
-		prefix+".%",
+		"SELECT DISTINCT module FROM definitions WHERE module >= ? AND module < ? AND function = '' ORDER BY module",
+		prefix+".", prefix+"/",
 	)
 	if err != nil {
 		return nil, err
@@ -2029,92 +2605,42 @@ func (s *Store) NextFunctionLine(filePath string, startLine int) int {
 }
 
 func (s *Store) LookupFollowDelegate(module, function string) ([]LookupResult, error) {
-	return s.LookupFollowDelegateByArity(module, function, -1)
+	return s.lookupFollowDelegate(module, function, 0)
 }
 
-// LookupFollowDelegateByArity is like LookupFollowDelegate but filters by
-// arity when arity >= 0. Delegate-following is partitioned per arity, so a
-// module that mixes `defdelegate foo/1, to: X` with `def foo/2` still follows
-// the /1 delegate for a /1 call without being blocked by the non-delegate /2
-// row.
-func (s *Store) LookupFollowDelegateByArity(module, function string, arity int) ([]LookupResult, error) {
-	return s.lookupFollowDelegate(module, function, arity, 0)
-}
-
-// declaredDelegateArity is the full arity of the declaration delegate belongs
-// to. Default arguments index one row per arity, but each calls the target
-// with every argument.
-func declaredDelegateArity(rows []LookupResult, delegate LookupResult) int {
-	arity := delegate.Arity
-	for _, r := range rows {
-		if r.Kind == "defdelegate" && r.FilePath == delegate.FilePath && r.Line == delegate.Line && r.Arity > arity {
-			arity = r.Arity
-		}
-	}
-	return arity
-}
-
-func (s *Store) lookupFollowDelegate(module, function string, arity, depth int) ([]LookupResult, error) {
+func (s *Store) lookupFollowDelegate(module, function string, depth int) ([]LookupResult, error) {
 	if depth > 5 {
 		return nil, nil
 	}
 
-	// Every arity is read so a delegate's declared arity is known: a
-	// `defdelegate run(x, opts \\ [])` row for run/1 still calls run/2.
-	all, err := s.LookupFunction(module, function)
+	results, err := s.LookupFunction(module, function)
 	if err != nil {
 		return nil, err
 	}
-	results := all
-	if arity >= 0 {
-		results = make([]LookupResult, 0, len(all))
-		for _, r := range all {
-			if r.Arity == arity {
-				results = append(results, r)
-			}
-		}
-	}
-	if len(results) == 0 {
-		return nil, nil
-	}
 
-	// Group by arity. Within each arity group, follow if every row is a
-	// delegate. This handles the defdelegate/1 + def/2 mix correctly.
-	byArity := make(map[int][]LookupResult, len(results))
-	order := make([]int, 0, len(results))
+	// If all results are defdelegates, follow them to the target
+	allDelegates := len(results) > 0
 	for _, r := range results {
-		if _, seen := byArity[r.Arity]; !seen {
-			order = append(order, r.Arity)
+		if r.Kind != "defdelegate" || r.DelegateTo == "" {
+			allDelegates = false
+			break
 		}
-		byArity[r.Arity] = append(byArity[r.Arity], r)
 	}
 
-	var out []LookupResult
-	for _, a := range order {
-		group := byArity[a]
-		allDelegates := true
-		for _, r := range group {
-			if r.Kind != "defdelegate" || r.DelegateTo == "" {
-				allDelegates = false
-				break
-			}
+	if allDelegates {
+		targetModule := results[0].DelegateTo
+		targetFunc := function
+		if results[0].DelegateAs != "" {
+			targetFunc = results[0].DelegateAs
 		}
-		if allDelegates {
-			targetModule := group[0].DelegateTo
-			targetFunc := function
-			if group[0].DelegateAs != "" {
-				targetFunc = group[0].DelegateAs
-			}
-			targetResults, err := s.lookupFollowDelegate(targetModule, targetFunc, declaredDelegateArity(all, group[0]), depth+1)
-			if err != nil {
-				return nil, err
-			}
-			if len(targetResults) > 0 {
-				out = append(out, targetResults...)
-				continue
-			}
+		targetResults, err := s.lookupFollowDelegate(targetModule, targetFunc, depth+1)
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, group...)
+		if len(targetResults) > 0 {
+			return targetResults, nil
+		}
 	}
-	return out, nil
+
+	return results, nil
 }

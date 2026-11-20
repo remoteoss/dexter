@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"go.lsp.dev/protocol"
 
 	"github.com/remoteoss/dexter/internal/lsp"
@@ -30,6 +31,7 @@ func quietReportEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("SHELL", "/bin/false")
+	t.Setenv("HOME", t.TempDir())
 }
 
 // writeStaleIndex leaves an index with one file in it, stamped with another
@@ -148,11 +150,128 @@ func TestIndexMessagesSayWhatHappened(t *testing.T) {
 	if strings.Contains(other, "deleted it") || !strings.Contains(other, "did not delete it") {
 		t.Errorf("a failure that is not damage claims a delete: %q", other)
 	}
-	if older := versionMismatchMessage(3, 4); !strings.Contains(older, "older Dexter build (index version 3; this build uses 4)") {
+	if older := versionMismatchMessage(3, 4, false); !strings.Contains(older, "older Dexter build (index version 3; this build uses 4)") {
 		t.Errorf("older-build message = %q", older)
 	}
-	if none := versionMismatchMessage(0, 4); !strings.Contains(none, "did not finish") {
+	if none := versionMismatchMessage(0, 4, false); !strings.Contains(none, "did not finish") {
 		t.Errorf("no-version message = %q", none)
+	}
+}
+
+// An older build that rebuilds the index after this build upgraded it is two
+// Dexter versions on one project: the next upgrade says so, and how to stop
+// it. The first upgrade, and one by a later build, do not.
+func TestRepeatedUpgradeSaysAnOlderBuildRebuiltTheIndex(t *testing.T) {
+	quietReportEnv(t)
+	root := t.TempDir()
+	open := func() *notify.Reporter {
+		t.Helper()
+		r := notify.New()
+		r.SetLogf(func(string, ...any) {})
+		s, err := openStore(root, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = s.Close()
+		return r
+	}
+	message := func(r *notify.Reporter) string {
+		for _, c := range r.Conditions() {
+			if c.Key == lsp.CondIndexRebuild {
+				return c.Message
+			}
+		}
+		return ""
+	}
+
+	writeStaleIndex(t, root, version.IndexVersion-1)
+	if m := message(open()); !strings.Contains(m, "This occurs one time after an upgrade") {
+		t.Fatalf("first upgrade: %q", m)
+	}
+	if got := store.UpgradedBy(root); got != version.IndexVersion {
+		t.Fatalf("UpgradedBy = %d, want %d", got, version.IndexVersion)
+	}
+
+	// The older build rebuilds the index: it deletes the database files only.
+	for _, f := range []string{store.DBPath(root), store.DBPath(root) + "-wal", store.DBPath(root) + "-shm"} {
+		_ = os.Remove(f)
+	}
+	writeStaleIndex(t, root, version.IndexVersion-1)
+	if m := message(open()); !strings.Contains(m, "rebuilt this project's index again") || !strings.Contains(m, "mise upgrade dexter") {
+		t.Fatalf("second upgrade: %q", m)
+	}
+
+	// A marker of another build (an earlier upgrade by an older Dexter) is not
+	// this build's.
+	if err := store.MarkUpgraded(root, version.IndexVersion-1); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{store.DBPath(root), store.DBPath(root) + "-wal", store.DBPath(root) + "-shm"} {
+		_ = os.Remove(f)
+	}
+	writeStaleIndex(t, root, version.IndexVersion-1)
+	if m := message(open()); strings.Contains(m, "again") {
+		t.Fatalf("an upgrade after another build's marker says again: %q", m)
+	}
+}
+
+// An index of Dexter 0.7.x has refs without an arity column, so opening it
+// drops its tables. It was still an upgrade: the user is told so, not that
+// the index is built for the first time.
+func TestUpgradeOfAnOlderSchemaIsReportedAsAnUpgrade(t *testing.T) {
+	quietReportEnv(t)
+	root := t.TempDir()
+	if err := os.MkdirAll(store.DBDir(root), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite3", store.DBPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		"CREATE TABLE files (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, mtime INTEGER NOT NULL)",
+		"CREATE TABLE refs (module TEXT NOT NULL, function TEXT NOT NULL DEFAULT '', line INTEGER NOT NULL, file_id INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'call')",
+		"CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+		"INSERT INTO files (path, mtime) VALUES ('" + filepath.Join(root, "lib", "a.ex") + "', 1)",
+		"INSERT INTO metadata (key, value) VALUES ('index_version', '14')",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	_ = db.Close()
+
+	r := notify.New()
+	r.SetLogf(func(string, ...any) {})
+	s, err := openStore(root, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	var msg string
+	for _, c := range r.Conditions() {
+		if c.Key == lsp.CondIndexRebuild {
+			msg = c.Message
+		}
+	}
+	if !strings.Contains(msg, "older Dexter build (index version 14") {
+		t.Fatalf("an upgrade from the 0.7 schema is not reported as one: %q", msg)
+	}
+	if store.UpgradedBy(root) != version.IndexVersion {
+		t.Error("the upgrade is not recorded")
+	}
+	// A new file, with the auto_vacuum mode of a new index.
+	check, err := sql.Open("sqlite3", store.DBPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = check.Close() }()
+	var mode int
+	if err := check.QueryRow("PRAGMA auto_vacuum").Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != 2 {
+		t.Errorf("auto_vacuum of the upgraded index = %d, want 2 (incremental): the old file was kept", mode)
 	}
 }
 
@@ -267,7 +386,7 @@ func TestRootThatIsNotAProjectIsShown(t *testing.T) {
 	r := notify.New()
 	r.SetLogf(func(string, ...any) {})
 	reportRoot(t.TempDir(), r)
-	if c := r.Conditions(); len(c) != 1 || !strings.Contains(c[0].Message, "does not look like an Elixir project") {
+	if c := r.Conditions(); len(c) != 1 || !strings.Contains(c[0].Message, "is probably not an Elixir project") {
 		t.Fatalf("conditions = %+v", c)
 	}
 
@@ -286,6 +405,34 @@ func TestRootThatIsNotAProjectIsShown(t *testing.T) {
 	r.SetLogf(func(string, ...any) {})
 	reportRoot(home, r)
 	if c := r.Conditions(); len(c) != 1 || !strings.Contains(c[0].Message, "is your home directory, not a project") {
+		t.Fatalf("conditions = %+v", c)
+	}
+}
+
+// An old index in a folder above the project (a parent of several projects,
+// where an earlier Dexter made one) is shown with its size, so the user can
+// free the space.
+func TestStrayIndexAboveTheProjectIsShown(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	ws := filepath.Join(home, "ws")
+	project := filepath.Join(ws, "shop")
+	writeTestModule(t, project, "mix.exs", "SharedLib.MixProject")
+	if err := os.MkdirAll(filepath.Join(project, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(store.DBDir(ws), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(store.DBPath(ws), make([]byte, 2<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := notify.New()
+	r.SetLogf(func(string, ...any) {})
+	reportRoot(project, r)
+	c := r.Conditions()
+	if len(c) != 1 || c[0].Key != condStrayIndex || c[0].Severity != notify.Warning ||
+		!strings.Contains(c[0].Message, store.DBDir(ws)+" (2 MB)") || !strings.Contains(c[0].Message, "dexter prune --delete") {
 		t.Fatalf("conditions = %+v", c)
 	}
 }
@@ -412,11 +559,47 @@ func TestCoverageRestoredDuringStartIsNotLeftDegraded(t *testing.T) {
 	w := &Watcher{backend: backend, kind: "fsnotify"}
 	rt.watcher = w
 	rt.reportWatcherStarted(w)
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for rt.Reporter().Active(condWatchCoverage) {
 		if time.Now().After(deadline) {
 			t.Fatal("the coverage warning stayed after coverage came back")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+// The coverage warning names how many directories cannot be watched. Only the
+// first failure is an edge; the count must still be current when a second
+// directory fails, because a later editor and the CLI see the kept message.
+func TestCoverageCountStaysCurrent(t *testing.T) {
+	root := t.TempDir()
+	rt := &Runtime{root: root, index: lsp.NewIndexCoordinator()}
+	rt.Reporter().SetLogf(func(string, ...any) {})
+	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
+	for _, dir := range []string{a, b} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stub := &watchAddStub{failing: map[string]bool{a: true, b: true}}
+	backend := newTestWatcher(stub.add, func(bool) { rt.reportCoverage() })
+	backend.root = root
+	backend.onChange = func(string) {}
+	backend.onCoverageCount = rt.reportCoverage
+	rt.watcher = &Watcher{backend: backend, kind: "fsnotify"}
+
+	// As the watcher loop does: handle an event, then refresh the count.
+	for _, dir := range []string{a, b} {
+		backend.handle(fsnotify.Event{Name: dir, Op: fsnotify.Create})
+		backend.reportCountChange()
+	}
+	for _, c := range rt.Reporter().Conditions() {
+		if c.Key == condWatchCoverage {
+			if !strings.Contains(c.Message, "2 directories") {
+				t.Fatalf("coverage message = %q, want the count of 2 directories", c.Message)
+			}
+			return
+		}
+	}
+	t.Fatal("no coverage condition")
 }
