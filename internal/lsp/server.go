@@ -546,6 +546,7 @@ type Server struct {
 	client          protocol.Client
 	clientLog       *clientLog // forwards this session's log lines to its editor
 	followDelegates bool
+	definitionFirst bool // definitionStyle "first": Definition answers one location
 	debug           bool
 	mixBin          string // resolved path to the mix binary
 
@@ -1748,6 +1749,16 @@ func (s *Server) Initialize(ctx context.Context, params *protocol.InitializePara
 		if v, ok := opts["maxTransientDocuments"].(float64); ok {
 			s.docs.SetMaxTransient(int(v))
 		}
+		if v, ok := opts["definitionStyle"].(string); ok {
+			switch v {
+			case "all":
+				s.definitionFirst = false
+			case "first":
+				s.definitionFirst = true
+			default:
+				log.Printf("Initialize: unknown definitionStyle %q; using \"all\"", v)
+			}
+		}
 	}
 	if os.Getenv("DEXTER_DEBUG") == "true" {
 		s.debug = true
@@ -2119,7 +2130,19 @@ func (s *Server) mixCommand(ctx context.Context, dir string, args ...string) *ex
 
 // === Definition ===
 
+// Definition answers go-to-definition. With definitionStyle "first" it
+// answers only the first location, so that an editor which shows a picker
+// for several locations (Zed) jumps at once: a function with several heads
+// of one arity has a location for each head.
 func (s *Server) Definition(ctx context.Context, params *protocol.DefinitionParams) ([]protocol.Location, error) {
+	locations, err := s.definition(ctx, params)
+	if s.definitionFirst && len(locations) > 1 {
+		locations = locations[:1]
+	}
+	return locations, err
+}
+
+func (s *Server) definition(ctx context.Context, params *protocol.DefinitionParams) ([]protocol.Location, error) {
 	docURI := string(params.TextDocument.URI)
 	if s.debug {
 		t0 := time.Now()
