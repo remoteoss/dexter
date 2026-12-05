@@ -423,12 +423,13 @@ Measured on Remote's Elixir monorepo, when it had 57k files and again now that i
 | References                    | ~2.7M                 | ~9.6M                |
 | Machine                       | M1 MacBook Pro, 32 GB | Apple M5 Pro, 48 GB  |
 | Cold first-time index         | ~11s                  | ~16s                 |
-| Lookup (LSP or CLI)           | ~10ms                 | —                    |
-| Single file reindex (on save) | ~10ms                 | —                    |
-| Full reindex (no changes)     | ~2s                   | —                    |
-| Format on save                | <1ms                  | —                    |
+| Go-to-definition              | ~10ms                 | ~0.5ms               |
+| Find references               | —                     | ~6ms                 |
+| Single file reindex (on save) | ~10ms                 | ~11ms                |
+| Full reindex (no changes)     | ~2s                   | ~0.8s                |
+| Format on save                | <1ms                  | ~0.7ms               |
 
-The codebase grew to almost twice its size, and the cold index takes about 5 seconds more. The new numbers are from `dexter init --force --profile`. A dash is a number that we did not measure again.
+The codebase grew to almost twice its size, and the cold index takes about 5 seconds more. The new cold index is from `dexter init --force --profile`. Go-to-definition and find references were timed in an editor; at 57k files, go-to-definition was measured as a lookup (LSP or CLI). The reindex times are from `dexter reindex`, so they include the start of the CLI process. The single-file reindex and format times are for a file of median size (about 60 lines); the largest file (about 6,400 lines) takes ~28ms to reindex and ~115ms to format. The first format of a project loads its formatter and takes longer. A dash is a number that was not measured.
 
 ## CLI usage
 
