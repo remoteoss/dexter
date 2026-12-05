@@ -25,6 +25,7 @@
 - **Indexing large changes.** Warm starts and branch switches process large sets of modified or deleted files in batches. Readers can keep querying while the index updates. After a large reindex, Dexter gradually returns unused space to disk. Stopping the daemon cancels outstanding index work, and the next start picks up remaining changes.
 - **File watching and tool discovery.** Native watchers keep the index current with every editor closed. Dexter retries directories it could not watch and reconciles when coverage changes. Editors launched with a short `PATH` can find Elixir and Mix installations managed by mise, asdf, or Homebrew.
 - **Messages say what happened and what to do.** CLI, editor, and MCP messages are shorter, name a next step that works, and point to `dexter log` for details. Paths are relative to the project. The CLI uses one style (`error:`, `warning:`, `note:`, `hint:`), and `--quiet` also hides the note about old indexes. `dexter reindex` refuses a path that Dexter does not index (for example in `_build`) instead of reporting success. MCP answers tell the agent which tool or argument to use next, and an explicit `project` works in any session ([#133](https://github.com/remoteoss/dexter/pull/133)).
+- **The Claude Code plugin starts the MCP server.** `dexter-lsp` now also starts `dexter mcp`, so Claude Code gets the Dexter MCP tools in every Elixir project. If you already added `dexter mcp` with `claude mcp add`, Claude Code keeps that server and skips the plugin's copy.
 
 ### Fixed
 
