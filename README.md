@@ -182,6 +182,7 @@ vim.lsp.config('dexter', {
   filetypes = { 'elixir', 'eelixir', 'heex' },
   init_options = {
     followDelegates = true,  -- jump through defdelegate to the target function
+    -- definitionStyle = "all", -- "first": go to the first head of a function with several
     -- stdlibPath = "",      -- override Elixir stdlib path (auto-detected)
     -- debug = false,        -- verbose logging to the LSP log (view with :LspLog)
   },
@@ -300,6 +301,20 @@ If Zed shows the warning *"could not find the Elixir standard library"*, point D
 ```
 
 You can also set the `DEXTER_ELIXIR_LIB_ROOT` environment variable in `lsp.dexter.binary.env`. Then run `dexter stop` in the project and restart Zed, because a running daemon keeps the standard library that it found.
+
+Zed shows a picker when go-to-definition has more than one location, for example for a function with several heads. To go to the first head at once, set `definitionStyle` (see [LSP options](#lsp-options)):
+
+```json
+{
+  "lsp": {
+    "dexter": {
+      "initialization_options": {
+        "definitionStyle": "first"
+      }
+    }
+  }
+}
+```
 
 ### Emacs
 
@@ -700,6 +715,7 @@ If the persistent process can't start, dexter falls back to running `mix format`
 Dexter reads `initializationOptions` from your editor configuration:
 
 - **`followDelegates`** (boolean, default: `true`): follow `defdelegate` targets on lookup.
+- **`definitionStyle`** (string, default: `"all"`): how many locations go-to-definition gives when there are several, for example one for each head of a function. `"all"` gives every location. `"first"` gives only the first one, so an editor that shows a picker for several locations (Zed) goes to the first head at once. The arity of the call still selects the function first. This option applies to that editor session only.
 - **`stdlibPath`** (string): override the Elixir stdlib directory to index. Defaults to auto-detection; use this if your install is non-standard. All editors of a project share one index, so the first editor that sets `stdlibPath` decides it until the daemon stops; an editor that sets another value is warned.
 - **`debug`** (boolean, default: `false`): enable verbose logging for this editor session. Logs timing and resolution details for every definition, hover, references, and rename request to your editor's LSP log and to the workspace daemon's log (see [Debugging](#debugging)). You can also set the `DEXTER_DEBUG=true` environment variable; the workspace daemon reads it when it starts.
 - **`maxTransientDocuments`** (integer, default: `50`): cap on how many lazily-loaded buffers the server retains in memory. When an LSP client (e.g. Claude Code) queries a file it never opened via `didOpen`, dexter reads it from disk and caches it. Editor-owned buffers are unaffected; only disk-loaded entries are subject to LRU eviction. Set to `0` to disable transient caching.

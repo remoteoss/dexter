@@ -20,6 +20,7 @@
 - **`dexter prune`** lists old indexes that Dexter no longer uses. `--delete` deletes them
 - **`--root`/`-C`** runs any command as if it started in that folder
 - **A function rename lists the calls that name the function with an atom** — Dexter does not rename atoms, so a warning names each `apply(Mod, :name, args)` that keeps the old name
+- **`definitionStyle: "first"`** — go-to-definition gives only the first location (for example the first head of a function), so Zed goes to it without a picker. The default, `"all"`, does not change ([#39](https://github.com/remoteoss/dexter/pull/39))
 
 ### Changed
 
