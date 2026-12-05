@@ -389,26 +389,22 @@ language-servers = ["dexter"]
 
 ### Claude Code
 
-[Claude Code](https://claude.ai/code) supports Dexter as an Elixir LSP via its plugin system, enabling go-to-definition, hover docs, find references, and more when working on `.ex`, `.exs`, and `.heex` files.
-
-**Prerequisites:** The LSP tool must be enabled. Add this to your `~/.claude/settings.json`:
-
-```json
-{
-  "env": {
-    "ENABLE_LSP_TOOL": "1"
-  }
-}
-```
-
-**Install:**
+In [Claude Code](https://claude.ai/code), Dexter works best through its [MCP server](#mcp-server). Claude then finds definitions, references, implementations, and module APIs from the index, and renames modules and functions in the whole project, instead of searching with grep. Install the Dexter plugin:
 
 ```sh
 claude plugin marketplace add remoteoss/dexter
 claude plugin install dexter-lsp@dexter
 ```
 
-That's it. Open an Elixir project in Claude Code and Dexter will handle go-to-definition, hover documentation, find references, and more.
+The plugin starts `dexter mcp` in each session, so the [MCP tools](#mcp-server) are ready in every Elixir project. It also starts `dexter lsp` for Claude Code's LSP tool. Both use the same [workspace daemon](#workspace-daemon) as your editor, so the project is not indexed twice.
+
+If you do not want the plugin, add only the MCP server, for all your projects:
+
+```sh
+claude mcp add --scope user dexter -- dexter mcp
+```
+
+If you have both, Claude Code uses the server that you added with `claude mcp add` and skips the plugin's copy, so the tools do not show twice.
 
 ## Why build another LSP?
 
@@ -561,13 +557,22 @@ Dexter includes a built-in [Model Context Protocol](https://modelcontextprotocol
 | `dexter_reindex` | Reindex now (only needed when file watching is not active) |
 | `dexter_rename_symbol` | Rename a module or function in the whole project |
 
-Register the server with your MCP client. For Claude Code:
+For Claude Code, install the Dexter plugin, or add the server with `claude mcp add` (see [Claude Code](#claude-code)).
 
-```sh
-claude mcp add dexter -- dexter mcp
+Any other client that speaks MCP over stdio starts the command `dexter mcp`. Many clients read a configuration like this one:
+
+```json
+{
+  "mcpServers": {
+    "dexter": {
+      "command": "dexter",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
-Any client that speaks MCP over stdio works the same way: point it at `dexter mcp`.
+The server sends its usage guide to the client when it connects, so the agent knows which tool to use for which question.
 
 **Which project the server uses.** The server asks the client for its workspace roots (MCP roots) and finds the project from them the same way the CLI does. So it uses the project that the client works in, not the directory that it was started from. When the client gives several roots, the server uses the first one that is a project. It refuses a root that is not a project, and your home directory. A client that gives no roots gets the directory that the server started in, if that is a project. To fix the project, give it as an argument (`dexter mcp <path>`) or with `--root`. With `--listen`, each client session finds its own project, so clients in different projects can share one server.
 

@@ -24,6 +24,7 @@
 - **References, hover, and call hierarchy distinguish arities.** Looking up `f/2` in the editor accounts for pipes, captures, default arguments, and delegates. References can still include a call whose arity cannot be determined. Name-only CLI and MCP requests include every arity, and function rename still updates all arities.
 - **Indexing large changes.** Warm starts and branch switches process large sets of modified or deleted files in batches. Readers can keep querying while the index updates. After a large reindex, Dexter gradually returns unused space to disk. Stopping the daemon cancels outstanding index work, and the next start picks up remaining changes.
 - **File watching and tool discovery.** Native watchers keep the index current with every editor closed. Dexter retries directories it could not watch and reconciles when coverage changes. Editors launched with a short `PATH` can find Elixir and Mix installations managed by mise, asdf, or Homebrew.
+- **The Claude Code plugin starts the MCP server.** `dexter-lsp` now also starts `dexter mcp`, so Claude Code gets the Dexter MCP tools in every Elixir project. If you already added `dexter mcp` with `claude mcp add`, Claude Code keeps that server and skips the plugin's copy.
 
 ### Fixed
 
