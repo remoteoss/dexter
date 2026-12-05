@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.8.0] - 2026-12-03
+## [0.8.0] - 2026-12-05
 
 ### Upgrading from 0.7.x
 
@@ -15,6 +15,7 @@
 - **Navigation for generated functions and modules.** Completion and hover read exports and docs from compiled BEAM files, including compressed BEAMs and builds in sibling Mix projects. Go-to-definition can jump to the DSL declaration, each generated clause, or the source of a generated module. This works for Phoenix route helpers, Oban workers, and Ash and Spark DSLs. Source-only navigation still works without compiling. [#108](https://github.com/remoteoss/dexter/issues/108)
 - **Workspace commands.** `dexter stop` stops a project daemon (`--force` also stops one with clients attached). `dexter log` prints its log path. In a folder of repositories it prints each available project log. Use `--root` or `-C` to run commands from another directory.
 - **Index status in the editor and CLI.** Editors show build progress and report indexing, watching, toolchain, formatter, and daemon startup failures. An editor that attaches later sees outstanding problems. CLI queries report index conditions on stderr. On a cold index, `lookup` and `references` answer immediately by default. Use `--wait 30s` to wait for indexing or `-q`/`--quiet` (`DEXTER_QUIET=1`) to suppress the cold-build note.
+- **Go-to-definition can answer one location.** Set the `definitionStyle` initialization option to `"first"` to get only the first location, for example the first head of a function with several heads. Editors that show a picker for several locations, such as Zed, then jump at once. The default, `"all"`, does not change ([#39](https://github.com/remoteoss/dexter/pull/39)).
 
 ### Changed
 
