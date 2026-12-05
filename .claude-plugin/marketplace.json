@@ -8,7 +8,7 @@
     {
       "name": "dexter-lsp",
       "source": "./plugins/dexter-lsp",
-      "description": "Dexter language server for Elixir (.ex, .exs, .heex)"
+      "description": "Dexter for Elixir: MCP tools for code navigation and rename, and the Dexter language server"
     }
   ]
 }

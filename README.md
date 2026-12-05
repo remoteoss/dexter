@@ -16,13 +16,13 @@ A fast, full-featured Elixir LSP optimized for large Elixir codebases.
     - [Configuring format on save](#configuring-format-on-save)
   - [Neovim (with nvim-lspconfig — \< 0.11)](#neovim-with-nvim-lspconfig---011)
   - [Zed](#zed)
-  - [Claude Code](#claude-code)
   - [Emacs](#emacs)
     - [Eglot](#eglot)
       - [Emacs version \>= 30](#emacs-version--30)
       - [Emacs version \<= 29](#emacs-version--29)
     - [lsp-mode](#lsp-mode)
   - [Helix](#helix)
+  - [Claude Code](#claude-code)
 - [Why build another LSP?](#why-build-another-lsp)
 - [Performance](#performance)
 - [CLI usage](#cli-usage)
@@ -50,7 +50,7 @@ A fast, full-featured Elixir LSP optimized for large Elixir codebases.
 
 ## Features
 
-- **Fast indexing** — cold index completes in ~11s on a 57k-file Elixir monorepo, ~100ms on Oban, ~300ms on the Elixir standard library (measured on an M1 MacBook Pro). After your first index, incremental indexing makes sure that you never have to reindex the whole codebase again.
+- **Fast indexing** — a cold index of a ~99k-file Elixir monorepo completes in ~16s (~11s when it had 57k files). Oban takes ~100ms, and the Elixir standard library ~300ms. See [Performance](#performance). After your first index, incremental indexing makes sure that you never have to reindex the whole codebase again.
 - **Go-to-definition** — jump to any module, function, type, or variable definition. Resolves aliases, imports, `defdelegate` chains, `use` injections, and the Elixir stdlib. Handles all definition forms: `def`, `defp`, `defmacro`, `defprotocol`, `defimpl`, `defstruct`, and more.
 - **Go-to-references** — find all usages of a function or module across the codebase, including through `import`, `use` chains, and `defdelegate`.
 - **Hover documentation** — `@doc`, `@moduledoc`, `@typedoc`, and `@spec` annotations rendered as Markdown when you hover over a symbol.
@@ -243,6 +243,10 @@ configs.dexter = {
     filetypes = { "elixir", "eelixir", "heex" },
     root_dir = lspconfig.util.root_pattern("mix.exs", ".git"),
   },
+  -- Start Dexter in the project of the file (see the 0.11+ example above).
+  on_new_config = function(config, root_dir)
+    config.cmd = { config.cmd[1], "lsp", root_dir }
+  end,
 }
 
 lspconfig.dexter.setup({})
@@ -385,44 +389,47 @@ language-servers = ["dexter"]
 
 ### Claude Code
 
-[Claude Code](https://claude.ai/code) supports Dexter as an Elixir LSP via its plugin system, enabling go-to-definition, hover docs, find references, and more when working on `.ex`, `.exs`, and `.heex` files.
-
-**Prerequisites:** The LSP tool must be enabled. Add this to your `~/.claude/settings.json`:
-
-```json
-{
-  "env": {
-    "ENABLE_LSP_TOOL": "1"
-  }
-}
-```
-
-**Install:**
+In [Claude Code](https://claude.ai/code), Dexter works best through its [MCP server](#mcp-server). Claude then finds definitions, references, implementations, and module APIs from the index, and renames modules and functions in the whole project, instead of searching with grep. Install the Dexter plugin:
 
 ```sh
 claude plugin marketplace add remoteoss/dexter
 claude plugin install dexter-lsp@dexter
 ```
 
-That's it. Open an Elixir project in Claude Code and Dexter will handle go-to-definition, hover documentation, find references, and more.
+The plugin starts `dexter mcp` in each session, so the [MCP tools](#mcp-server) are ready in every Elixir project. It also starts `dexter lsp` for Claude Code's LSP tool. Both use the same [workspace daemon](#workspace-daemon) as your editor, so the project is not indexed twice.
+
+If you do not want the plugin, add only the MCP server, for all your projects:
+
+```sh
+claude mcp add --scope user dexter -- dexter mcp
+```
+
+If you have both, Claude Code uses the server that you added with `claude mcp add` and skips the plugin's copy, so the tools do not show twice.
 
 ## Why build another LSP?
 
-Remote has one of the largest Elixir codebases in existence (at least that we're aware of), now around 57k files. As our codebase has grown, we've had more and more struggles with language servers. We had found that they simply couldn't keep up with such a large codebase. On large codebases like ours, existing LSPs take hours to index, and even after indexing, operations like go-to-definition and go-to-references are still slow. On top of that, changing branches means a whole new round of indexing. The result has been frustration. Many of us on the engineering team had all but given up on the idea of ever having a working LSP.
+Remote has one of the largest Elixir codebases in existence (at least that we're aware of), now around 99k files. As our codebase has grown, we've had more and more struggles with language servers. We had found that they simply couldn't keep up with such a large codebase. On large codebases like ours, existing LSPs take hours to index, and even after indexing, operations like go-to-definition and go-to-references are still slow. On top of that, changing branches means a whole new round of indexing. The result has been frustration. Many of us on the engineering team had all but given up on the idea of ever having a working LSP.
 
 Dexter is designed with speed and efficiency as core guiding principles. It takes a different approach from other Elixir LSPs, parsing source files directly as text and storing everything in SQLite so lookups are fast. The speed difference is noticeable on codebases of all sizes. Although Dexter isn't fully aware of the compiled state of the code like compilation-based LSPs, some clever parsing and deferring complex macro following to runtime allow it to get very close. In fact, you probably wouldn't even notice this limitation if you weren't reading this.
 
 ## Performance
 
-Measured on a 57k-file Elixir monorepo (330k definitions, 2.7M references) on a 32GB M1 MacBook Pro:
+Measured on Remote's Elixir monorepo, when it had 57k files and again now that it has about 99k:
 
-| Operation                     | Time  |
-| ----------------------------- | ----- |
-| Cold first-time index         | ~11s  |
-| Lookup (LSP or CLI)           | ~10ms |
-| Single file reindex (on save) | ~10ms |
-| Full reindex (no changes)     | ~2s   |
-| Format on save                | <1ms  |
+|                               | At 57k files          | Now                  |
+| ----------------------------- | --------------------- | -------------------- |
+| Files                         | ~57k                  | ~99k                 |
+| Definitions                   | ~330k                 | ~730k                |
+| References                    | ~2.7M                 | ~9.6M                |
+| Machine                       | M1 MacBook Pro, 32 GB | Apple M5 Pro, 48 GB  |
+| Cold first-time index         | ~11s                  | ~16s                 |
+| Go-to-definition              | ~10ms                 | ~0.5ms               |
+| Find references               | —                     | ~6ms                 |
+| Single file reindex (on save) | ~10ms                 | ~11ms                |
+| Full reindex (no changes)     | ~2s                   | ~0.8s                |
+| Format on save                | <1ms                  | ~0.7ms               |
+
+The codebase grew to almost twice its size, and the cold index takes about 5 seconds more. The new cold index is from `dexter init --force --profile`. Go-to-definition and find references were timed in an editor; at 57k files, go-to-definition was measured as a lookup (LSP or CLI). The reindex times are from `dexter reindex`, so they include the start of the CLI process. The single-file reindex and format times are for a file of median size (about 60 lines); the largest file (about 6,400 lines) takes ~28ms to reindex and ~115ms to format. The first format of a project loads its formatter and takes longer. A dash is a number that was not measured.
 
 ## CLI usage
 
@@ -551,13 +558,22 @@ Dexter includes a built-in [Model Context Protocol](https://modelcontextprotocol
 | `dexter_reindex` | Reindex now (only needed when file watching is not active) |
 | `dexter_rename_symbol` | Rename a module or function in the whole project |
 
-Register the server with your MCP client. For Claude Code:
+For Claude Code, install the Dexter plugin, or add the server with `claude mcp add` (see [Claude Code](#claude-code)).
 
-```sh
-claude mcp add dexter -- dexter mcp
+Any other client that speaks MCP over stdio starts the command `dexter mcp`. Many clients read a configuration like this one:
+
+```json
+{
+  "mcpServers": {
+    "dexter": {
+      "command": "dexter",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
-Any client that speaks MCP over stdio works the same way: point it at `dexter mcp`.
+The server sends its usage guide to the client when it connects, so the agent knows which tool to use for which question.
 
 **Which project the server uses.** The server asks the client for its workspace roots (MCP roots) and finds the project from them the same way the CLI does. So it uses the project that the client works in, not the directory that it was started from. When the client gives several roots, the server uses the first one that is a project. It refuses a root that is not a project, and your home directory. A client that gives no roots gets the directory that the server started in, if that is a project. To fix the project, give it as an argument (`dexter mcp <path>`) or with `--root`. With `--listen`, each client session finds its own project, so clients in different projects can share one server.
 
@@ -897,7 +913,7 @@ This updates the version in `internal/version/version.go` on a release branch. A
 mise upgrade aqua:remoteoss/dexter
 ```
 
-If the release changes how Elixir files are parsed or what gets stored in the index (e.g. a new definition kind, a change to delegate resolution), also bump `IndexVersion` in `internal/version/version.go`. Dexter will automatically rebuild the index when users upgrade to a binary with a higher `IndexVersion` — no manual `dexter init --force` required.
+If the release changes how Elixir files are parsed or what gets stored in the index (e.g. a new definition kind, a change to delegate resolution), also bump `IndexVersion` in `internal/version/version.go`. Dexter will automatically rebuild the index when users start a binary with a different `IndexVersion` — no manual `dexter init --force` required.
 
 ## Contributing
 

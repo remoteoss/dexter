@@ -1,8 +1,8 @@
 {
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "dexter-lsp",
-  "description": "Dexter language server for Elixir (.ex, .exs, .heex)",
-  "version": "0.1.0",
+  "description": "Dexter for Elixir: MCP tools for code navigation and rename, and the Dexter language server (.ex, .exs, .heex)",
+  "version": "0.2.0",
   "author": {
     "name": "remoteoss",
     "url": "https://github.com/remoteoss"
@@ -10,7 +10,13 @@
   "homepage": "https://github.com/remoteoss/dexter",
   "repository": "https://github.com/remoteoss/dexter",
   "license": "MIT",
-  "keywords": ["elixir", "lsp", "dexter", "phoenix", "heex"],
+  "keywords": ["elixir", "lsp", "mcp", "dexter", "phoenix", "heex"],
+  "mcpServers": {
+    "dexter": {
+      "command": "dexter",
+      "args": ["mcp"]
+    }
+  },
   "lspServers": {
     "dexter": {
       "command": "dexter",
