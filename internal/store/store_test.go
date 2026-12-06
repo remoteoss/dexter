@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/remoteoss/dexter/internal/parser"
 )
@@ -2123,5 +2124,60 @@ func TestDisplayPath(t *testing.T) {
 	}
 	if got := DisplayPath("", "/x/y"); got != "/x/y" {
 		t.Errorf("DisplayPath without a root = %q", got)
+	}
+}
+
+// Close returns only when SQLite has closed every connection: a query that
+// is still open at Close keeps its connection until it ends, and the close of
+// that last connection deletes the -wal and -shm files. Before, Close
+// returned at once, and those files changed after it (a test's directory
+// removal failed with "directory not empty").
+func TestCloseWaitsForConnectionsInUse(t *testing.T) {
+	s, dir := setupTestStore(t)
+	rows, err := s.db.Query("SELECT path FROM files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while a query still used a connection")
+	case <-time.After(100 * time.Millisecond):
+	}
+	_ = rows.Close()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after the query ended")
+	}
+	if n := s.db.Stats().OpenConnections; n != 0 {
+		t.Errorf("%d connections open after Close", n)
+	}
+	for _, name := range []string{"dexter.db-wal", "dexter.db-shm"} {
+		if _, err := os.Stat(filepath.Join(DBDir(dir), name)); err == nil {
+			t.Errorf("%s is still there after Close", name)
+		}
+	}
+}
+
+// A connection that stays in use does not hold Close for ever.
+func TestCloseWaitIsBounded(t *testing.T) {
+	s, _ := setupTestStore(t)
+	old := closeWait
+	closeWait = 50 * time.Millisecond
+	t.Cleanup(func() { closeWait = old })
+	rows, err := s.db.Query("SELECT path FROM files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	start := time.Now()
+	_ = s.Close()
+	if el := time.Since(start); el > 2*time.Second {
+		t.Errorf("Close waited %s for a connection in use", el)
 	}
 }

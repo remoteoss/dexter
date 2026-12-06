@@ -1977,6 +1977,10 @@ func (s *Server) Exit(ctx context.Context) error {
 
 // === Document Sync ===
 
+// prewarmDocument is the index part of the warm-up for an opened document. A
+// test replaces it to hold the warm-up at a known point.
+var prewarmDocument = (*Server).prewarmGeneratedFunctions
+
 func (s *Server) DidOpen(ctx context.Context, params *protocol.DidOpenTextDocumentParams) error {
 	docURI := string(params.TextDocument.URI)
 	s.index.renameMu.RLock() // see IndexCoordinator.renameMu
@@ -1986,15 +1990,28 @@ func (s *Server) DidOpen(ctx context.Context, params *protocol.DidOpenTextDocume
 
 	// Eagerly start the persistent BEAM process so the first format is instant.
 	// Skip deps and stdlib files — we don't format those.
-	if path != "" && isFormattableFile(path) && s.isProjectFile(path) && !s.isDepsFile(path) {
+	//
+	// The part that reads the index is background work that the workspace
+	// waits for when it closes: it is accepted here, before the goroutine
+	// starts, so that a close that already waited cannot be followed by a
+	// query on a closed store (whose connection would then close, and touch
+	// the index files, after the close returned). The BEAM start that follows
+	// is not waited for, so that closing a workspace does not wait for it.
+	if path != "" && isFormattableFile(path) && s.isProjectFile(path) && !s.isDepsFile(path) && s.index.backgroundWork.start() {
 		buildRoot := s.findBuildRoot(filepath.Dir(path))
 		text := params.TextDocument.Text
 		go func(path, buildRoot, text string) {
 			defer s.index.reporter.Recover("request", "the warm-up for an opened document")
+			func() {
+				defer s.index.backgroundWork.done()
+				if s.sessionClosed.Load() {
+					return // the session closed before the warm-up started
+				}
+				prewarmDocument(s, path, text)
+			}()
 			if s.sessionClosed.Load() {
-				return // the session closed before the warm-up started
+				return // the session closed during the warm-up
 			}
-			s.prewarmGeneratedFunctions(path, text)
 			_ = s.getBeamProcess(context.Background(), buildRoot)
 			s.startErlangModuleLoad(path)
 		}(path, buildRoot, text)
@@ -2038,7 +2055,12 @@ func (s *Server) reconcileFromDisk(path string) {
 		s.workspaceEvents.ReconcileFile(path)
 		return
 	}
+	// Index work that the workspace waits for when it closes (see DidOpen).
+	if !s.index.backgroundWork.start() {
+		return
+	}
 	go func() {
+		defer s.index.backgroundWork.done()
 		if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
 			s.RemoveFile(path)
 			return
@@ -2096,7 +2118,12 @@ func (s *Server) DidSave(ctx context.Context, params *protocol.DidSaveTextDocume
 	// batches for SQLite's write lock and could fail after busy_timeout, and
 	// then stay unindexed until the next pass. A failed write is logged, and
 	// the file keeps its old mtime for the next pass.
+	// Index work that the workspace waits for when it closes (see DidOpen).
+	if !s.index.backgroundWork.start() {
+		return nil
+	}
 	go func() {
+		defer s.index.backgroundWork.done()
 		defer s.index.reporter.Recover("index", "a single-file index update")
 		if disk, renamed := pathcase.SpellingBelow(s.projectRoot, path); renamed {
 			s.RemoveFile(path)
@@ -5692,10 +5719,13 @@ func (s *Server) DidChangeWatchedFiles(ctx context.Context, params *protocol.Did
 			if s.workspaceEvents != nil {
 				s.workspaceEvents.ReconcileFile(path)
 			} else {
-				go func() { // see DidSave
-					defer s.index.reporter.Recover("index", "a single-file index update")
-					_ = s.ReconcileFile(path)
-				}()
+				if s.index.backgroundWork.start() {
+					go func() { // see DidSave
+						defer s.index.backgroundWork.done()
+						defer s.index.reporter.Recover("index", "a single-file index update")
+						_ = s.ReconcileFile(path)
+					}()
+				}
 			}
 		case protocol.FileChangeTypeDeleted:
 			if s.workspaceEvents != nil {
