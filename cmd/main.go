@@ -500,14 +500,15 @@ func relToRoot(root, path string) string {
 	return store.DisplayPath(root, path)
 }
 
-// formatElapsed prints a duration with the precision that fits its size: a
+// formatElapsed prints a duration with the precision that fits its size (µs
+// under 1 ms, 0.1 ms under 100 ms, then ms): a
 // single-file reindex can take less than a millisecond, and "412µs" says more
 // than "0s" or "<1ms".
 func formatElapsed(d time.Duration) string {
 	switch {
 	case d < time.Millisecond:
 		return d.Round(time.Microsecond).String()
-	case d < time.Second:
+	case d < 100*time.Millisecond:
 		return d.Round(100 * time.Microsecond).String()
 	}
 	return d.Round(time.Millisecond).String()
