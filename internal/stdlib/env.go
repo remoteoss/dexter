@@ -13,42 +13,87 @@ import (
 // findMise locates mise. A variable so tests can hide the real one.
 var findMise = func() (string, bool) { return FindExecutable("mise") }
 
-// findErl locates erl when the tool environment has none on its PATH. A
-// variable so tests can hide the real one.
-var findErl = func() (string, bool) {
-	if erl, ok := FindExecutable("erl"); ok {
-		return erl, true
-	}
-	return FindViaLoginShell("erl")
-}
+// homebrewBinDirs are where Homebrew links its tools: Apple silicon, then
+// Intel. A variable so tests can replace them.
+var homebrewBinDirs = []string{"/opt/homebrew/bin", "/usr/local/bin"}
+
+// findAsdf locates the asdf command, which asdf shims can call from the PATH.
+// A variable so tests can hide the real one.
+var findAsdf = func() (string, bool) { return FindExecutable("asdf") }
+
+// findErlViaLoginShell is the last place to look for erl. A variable so tests
+// can hide the real one.
+var findErlViaLoginShell = func() (string, bool) { return FindViaLoginShell("erl") }
 
 // ToolEnv returns the environment in which to run the Elixir tools of dir:
 // mix, elixir and the BEAM.
 //
 // The daemon keeps the environment of the frontend that started it, often an
 // editor that was opened in another directory, so its PATH can lack the
-// project's Erlang even when Dexter found the project's Elixir. mise gives the
-// project's own environment: its tools and its [env] section, such as Erlang
-// flags. elixirBinDir, the directory of the mix that Dexter found, goes on the
-// PATH because mix starts with `#!/usr/bin/env elixir`. When erl is still not
-// on the PATH, it is searched for as mix is.
+// project's Erlang even when Dexter found the project's Elixir. elixirBinDir,
+// the directory of the mix that Dexter found, goes on the PATH because mix
+// starts with `#!/usr/bin/env elixir`. Erlang comes from the first of:
+//
+//  1. mise: the project's `mise env`, which also carries the [env] section of
+//     its mise.toml, such as Erlang flags.
+//  2. asdf: its erl shim, which picks the Erlang of the project's
+//     .tool-versions when it runs in dir. Found on disk, so the asdf command
+//     need not be on the PATH.
+//  3. The erl already on the PATH, which the user chose.
+//  4. Homebrew, which has one Erlang for the machine.
+//  5. The login shell.
 func ToolEnv(dir, elixirBinDir string) []string {
 	env := os.Environ()
-	if vars, ok := miseEnv(dir); ok {
-		for name, value := range vars {
-			env = setEnv(env, name, value)
-		}
+	vars, miseOK := miseEnv(dir)
+	for name, value := range vars {
+		env = setEnv(env, name, value)
 	}
 	path := envValue(env, "PATH")
+	// mise reads .tool-versions too, so an erl in its environment is the
+	// project's Erlang for asdf-style projects as well.
+	miseGaveErl := miseOK && onPath("erl", path)
 	if elixirBinDir != "" {
 		path = prependPath(path, elixirBinDir)
 	}
-	if !onPath("erl", path) {
-		if erl, ok := findErl(); ok {
-			path = prependPath(path, filepath.Dir(erl))
-		}
+	if !miseGaveErl {
+		path = withProjectErl(path)
 	}
 	return setEnv(env, "PATH", path)
+}
+
+// withProjectErl puts the Erlang that steps 2 to 5 of ToolEnv choose on path.
+func withProjectErl(path string) string {
+	if shims := asdfShimsDir(); onPath("erl", shims) {
+		if asdf, ok := findAsdf(); ok {
+			path = putFirst(path, filepath.Dir(asdf))
+		}
+		return putFirst(path, shims)
+	}
+	if onPath("erl", path) {
+		return path
+	}
+	for _, d := range homebrewBinDirs {
+		if onPath("erl", d) {
+			return prependPath(path, d)
+		}
+	}
+	if erl, ok := findErlViaLoginShell(); ok {
+		return prependPath(path, filepath.Dir(erl))
+	}
+	return path
+}
+
+// asdfShimsDir is where asdf keeps its shims: $ASDF_DATA_DIR/shims, else
+// ~/.asdf/shims. It is "" when the home directory is unknown.
+func asdfShimsDir() string {
+	if d := os.Getenv("ASDF_DATA_DIR"); d != "" {
+		return filepath.Join(d, "shims")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".asdf", "shims")
 }
 
 // miseEnv asks mise for the environment of dir.
@@ -94,6 +139,12 @@ func prependPath(path, dir string) string {
 		return dir
 	}
 	return dir + string(filepath.ListSeparator) + path
+}
+
+// putFirst puts dir first on path, and takes it from where it was.
+func putFirst(path, dir string) string {
+	rest := slices.DeleteFunc(filepath.SplitList(path), func(d string) bool { return d == dir })
+	return strings.Join(append([]string{dir}, rest...), string(filepath.ListSeparator))
 }
 
 // onPath reports whether path holds an executable file named name.
