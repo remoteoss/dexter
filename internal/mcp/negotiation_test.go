@@ -19,13 +19,23 @@ import (
 // fakeBackend stands in for a workspace daemon connection. It answers every
 // tool call with the root it was opened for.
 type fakeBackend struct {
-	root   string
-	mu     sync.Mutex
-	closed bool
+	root     string
+	mu       sync.Mutex
+	closed   bool
+	lastArgs json.RawMessage
 }
 
 func (b *fakeBackend) CallTool(ctx context.Context, name string, args json.RawMessage) (string, error) {
+	b.mu.Lock()
+	b.lastArgs = args
+	b.mu.Unlock()
 	return "root=" + b.root, nil
+}
+
+func (b *fakeBackend) args() json.RawMessage {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.lastArgs
 }
 
 func (b *fakeBackend) Close() error {

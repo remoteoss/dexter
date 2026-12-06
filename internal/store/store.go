@@ -589,6 +589,17 @@ func (s *Store) IsEmpty() bool {
 	return err == nil && count == 0
 }
 
+// CountFilesUnder counts the indexed files below dir. It is a range scan on
+// the unique path index (paths from prefix up to, not including, prefix with
+// its separator incremented), so it reads no file rows.
+func (s *Store) CountFilesUnder(dir string) (int, error) {
+	prefix := filepath.Clean(dir) + string(filepath.Separator)
+	upper := prefix[:len(prefix)-1] + string(filepath.Separator+1)
+	var n int
+	err := s.db.QueryRow("SELECT COUNT(*) FROM files WHERE path >= ? AND path < ?", prefix, upper).Scan(&n)
+	return n, err
+}
+
 func (s *Store) GetFileMtime(path string) (int64, bool) {
 	var mtime int64
 	err := s.db.QueryRow("SELECT mtime FROM files WHERE path = ?", path).Scan(&mtime)

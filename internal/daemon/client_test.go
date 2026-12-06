@@ -485,3 +485,24 @@ func TestEnsureWaitsForADaemonThatLostItsSocketFile(t *testing.T) {
 		t.Fatalf("spawns = %d, want 1 after the lock was free", spawns)
 	}
 }
+
+// Regression: an older dexter against a newer daemon said to upgrade Dexter,
+// with contract numbers, and the CLI added a contradicting hint. One message
+// says what to do in each direction.
+func TestIncompatibleDaemonErrorText(t *testing.T) {
+	older := (&IncompatibleDaemonError{Reason: "daemon contract 99, client contract 1", DaemonPID: 42}).Error()
+	for _, want := range []string{"a newer Dexter daemon (pid 42) serves this project", "which dexter", "dexter stop --force"} {
+		if !strings.Contains(older, want) {
+			t.Errorf("older client text %q does not contain %q", older, want)
+		}
+	}
+	newer := (&IncompatibleDaemonError{Reason: "daemon contract 1", DaemonPID: 42, ClientNewer: true}).Error()
+	if !strings.Contains(newer, "an older Dexter daemon (pid 42)") {
+		t.Errorf("newer client text = %q", newer)
+	}
+	for _, text := range []string{older, newer} {
+		if strings.Contains(text, "contract") || strings.Contains(text, "frontend") {
+			t.Errorf("text %q uses internal words", text)
+		}
+	}
+}

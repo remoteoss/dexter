@@ -75,7 +75,7 @@ func TestDefinitionTool_CapsClauses(t *testing.T) {
 	if got := strings.Count(out, "MyApp.Big.code/1 (def)"); got != 20 {
 		t.Errorf("answer shows %d clauses, want 20:\n%s", got, out)
 	}
-	wantContains(t, out, "… and 280 more clause(s) not shown.")
+	wantContains(t, out, "… and 280 more clauses not shown.")
 }
 
 // MCP answers from what the user sees: a buffer that an attached editor holds
@@ -236,7 +236,7 @@ func TestTools_DirtyBufferOlderThanDiskReadsDiskWithNote(t *testing.T) {
 	writeLater(t, filepath.Join(e.root, "lib/my_app/worker.ex"), agentWorkerSource)
 
 	out := e.callTool("dexter_file_outline", map[string]any{"file": "lib/my_app/worker.ex"})
-	wantContains(t, out, "defmodule MyApp.AgentAdded", "an editor also has unsaved changes", "may conflict")
+	wantContains(t, out, "defmodule MyApp.AgentAdded", "an editor also has older unsaved changes", "may conflict", "Ask the user to save or revert")
 	wantNotContains(t, out, "MyApp.Typed", "read from unsaved editor buffers")
 }
 

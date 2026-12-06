@@ -271,8 +271,9 @@ func TestEnsureFailsFastWhenTheOwnerServesNoSocket(t *testing.T) {
 	if elapsed := time.Since(start); elapsed > 10*time.Second {
 		t.Errorf("Ensure took %s, want it to fail once the owner is known", elapsed)
 	}
-	if !strings.Contains(err.Error(), "not serving its daemon socket") {
-		t.Errorf("error = %q, want it to name the owner that serves no socket", err)
+	var held *ProjectHeldError
+	if !errors.As(err, &held) || !strings.Contains(err.Error(), "probably `dexter init`") {
+		t.Errorf("error = %q, want it to name the process that holds the project", err)
 	}
 }
 
@@ -966,5 +967,71 @@ func TestDaemonExitsWithIndexIntactWhenRootIsMoved(t *testing.T) {
 	defer func() { _ = s.Close() }()
 	if paths, _ := s.ListFilePathsUnder(root); len(paths) != 2 {
 		t.Fatalf("the moved index holds %d files, want 2", len(paths))
+	}
+}
+
+// Regression: `dexter reindex _build/dev/x.ex` reported success but indexed
+// nothing, because the walk skips _build. A path that the walk skips is
+// refused with the reason.
+func TestReindexRefusesSkippedPath(t *testing.T) {
+	socketTestEnv(t)
+	root := t.TempDir()
+	writeModule(t, root, "lib/present.ex", "Present")
+	built := writeModule(t, root, "_build/dev/built.ex", "MyApp.Built")
+	vendored := writeModule(t, root, "assets/node_modules/pkg/x.ex", "MyApp.Vendored")
+	client := startDaemon(t, root, time.Minute)
+	assertLookup(t, client, "Present", true)
+
+	for target, shown := range map[string]string{
+		built:                         filepath.Join("_build", "dev", "built.ex"),
+		vendored:                      filepath.Join("assets", "node_modules", "pkg", "x.ex"),
+		filepath.Join(root, "_build"): "_build",
+	} {
+		var result ReindexResult
+		err := client.Call(context.Background(), MethodReindex, ReindexParams{Target: target}, &result)
+		if err == nil || !strings.Contains(err.Error(), shown+" is not indexed: Dexter skips _build") {
+			t.Errorf("reindex %s = %v, want a refusal that names the skipped path", target, err)
+		}
+	}
+	assertLookup(t, client, "MyApp.Built", false)
+	var result ReindexResult
+	if err := client.Call(context.Background(), MethodReindex, ReindexParams{Target: filepath.Join(root, "lib", "present.ex")}, &result); err != nil {
+		t.Errorf("reindex of an indexed file: %v", err)
+	}
+}
+
+// Regression: `dexter init` with an editor attached printed only the daemon's
+// refusal ("workspace has 1 other attached clients"), because the refusal did
+// not wrap ErrWorkspaceOwned and the CLI's explanation never ran.
+func TestMaintenanceRefusalIsWorkspaceOwned(t *testing.T) {
+	socketTestEnv(t)
+	root := t.TempDir()
+	writeModule(t, root, "lib/one.ex", "SharedLib.One")
+	runDaemon(t, root)
+	conn, _, _, err := OpenLSP(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	ownership, _, err := AcquireMaintenance(context.Background(), root)
+	if err == nil {
+		_ = ownership.Release()
+		t.Fatal("maintenance ran while an editor was attached")
+	}
+	if !errors.Is(err, ErrWorkspaceOwned) {
+		t.Errorf("AcquireMaintenance = %v, want ErrWorkspaceOwned", err)
+	}
+	// The test's own control client and the editor use the daemon.
+	if !strings.Contains(err.Error(), "2 other clients (editors, MCP sessions, or CLI commands) use this project's daemon") {
+		t.Errorf("refusal = %q", err)
+	}
+}
+
+func TestOtherClientsMessagePlural(t *testing.T) {
+	if got := otherClientsMessage(1); !strings.HasPrefix(got, "another client ") {
+		t.Errorf("1 other client = %q", got)
+	}
+	if got := otherClientsMessage(2); !strings.HasPrefix(got, "2 other clients ") || !strings.Contains(got, " use ") {
+		t.Errorf("2 other clients = %q", got)
 	}
 }

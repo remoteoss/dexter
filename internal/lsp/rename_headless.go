@@ -21,15 +21,15 @@ func (s *Server) RenameFunctionHeadless(ctx context.Context, module, function, n
 
 func (s *Server) renameFunctionHeadless(ctx context.Context, module, function, newName string, report *RenameSummary) (indexed <-chan struct{}, err error) {
 	if !isValidFunctionName(newName) {
-		return nil, fmt.Errorf("invalid function name %q: must match [a-z_][a-z0-9_?!]*", newName)
+		return nil, fmt.Errorf("invalid function name %q: must match [a-z_][a-z0-9_?!]*. No file was changed", newName)
 	}
 	defs, err := s.store.LookupFunction(module, function)
 	if err != nil {
-		return nil, fmt.Errorf("cannot rename %s.%s: the index query failed (%v); nothing was renamed", module, function, err)
+		return nil, fmt.Errorf("cannot rename %s.%s: the index query failed (%v). No file was changed", module, function, err)
 	}
 	if len(defs) == 0 {
 		if cbs, _ := s.store.LookupCallbackDef(module, function); len(cbs) == 0 {
-			return nil, fmt.Errorf("function %s.%s not found in the index", module, function)
+			return nil, fmt.Errorf("%s.%s is not in the index. Use dexter_search to find the right name. No file was changed", module, function)
 		}
 	}
 	edit, err := s.renameFunctionEdits(ctx, module, function, newName, requesterHeadless, report)
@@ -46,14 +46,14 @@ func (s *Server) RenameModuleHeadless(ctx context.Context, oldModule, newModule 
 
 func (s *Server) renameModuleHeadless(ctx context.Context, oldModule, newModule string, report *RenameSummary) (indexed <-chan struct{}, err error) {
 	if !isValidModuleName(newModule) {
-		return nil, fmt.Errorf("invalid module name %q: must be CamelCase segments separated by dots", newModule)
+		return nil, fmt.Errorf("invalid module name %q: must be CamelCase segments separated by dots. No file was changed", newModule)
 	}
 	defs, err := s.store.LookupModule(oldModule)
 	if err != nil {
-		return nil, fmt.Errorf("cannot rename %s: the index query failed (%v); nothing was renamed", oldModule, err)
+		return nil, fmt.Errorf("cannot rename %s: the index query failed (%v). No file was changed", oldModule, err)
 	}
 	if len(defs) == 0 {
-		return nil, fmt.Errorf("module %s not found in the index", oldModule)
+		return nil, fmt.Errorf("%s is not in the index. Use dexter_search to find the right name. No file was changed", oldModule)
 	}
 	edit, err := s.renameModuleEdits(ctx, oldModule, newModule, requesterHeadless, report)
 	return headlessResult(edit, err)

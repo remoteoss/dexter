@@ -425,7 +425,7 @@ func (s *Server) beginRename(ctx context.Context) (end func(), err error) {
 			case <-last:
 				timer.Stop()
 			case <-timer.C:
-				err = errors.New("the rename was not applied, because the index is still being updated after the last rename. No file was changed; try the rename again in a moment")
+				err = errors.New("cannot rename: the index is still being updated after the last rename. Wait a few seconds, then rename again")
 			case <-ctx.Done():
 				timer.Stop()
 				err = ctx.Err()
@@ -1281,7 +1281,7 @@ func (s *Server) indexOneFile(path string) error {
 		return nil
 	}
 	err := s.indexOneFileLocked(path)
-	s.index.reportFileFailures()
+	s.index.reportFileFailures(s.projectRoot)
 	return err
 }
 
@@ -1589,13 +1589,13 @@ func (s *Server) RemoveFiles(paths []string) error {
 		for _, path := range paths {
 			s.index.failures.fail(path, err)
 		}
-		s.index.reportFileFailures()
+		s.index.reportFileFailures(s.projectRoot)
 		return fmt.Errorf("%w: removing %d files: %v", ErrIncomplete, len(paths), err)
 	}
 	for _, path := range paths {
 		s.index.failures.removed(path)
 	}
-	s.index.reportFileFailures()
+	s.index.reportFileFailures(s.projectRoot)
 	return nil
 }
 
@@ -7280,8 +7280,8 @@ func (s *Server) planFunctionRename(module, functionName, newName string, reques
 		if cbs, err := s.store.LookupCallbackDef(family.behaviour, newName); err == nil {
 			for _, cb := range cbs {
 				if family.arities[cb.Arity] {
-					return nil, s.renameRefusal(fmt.Sprintf("Dexter: the rename was not applied, because callback %s.%s/%d already exists. No file was changed.",
-						family.behaviour, newName, cb.Arity))
+					return nil, s.renameRefusal(fmt.Sprintf("Dexter: cannot rename %s.%s: callback %s.%s/%d already exists. Choose another name.",
+						family.behaviour, family.name, family.behaviour, newName, cb.Arity))
 				}
 			}
 		}
@@ -7319,7 +7319,7 @@ func (s *Server) planFunctionRename(module, functionName, newName string, reques
 		for _, m := range family.modules {
 			found, err := s.store.LookupDelegatesTo(m, functionName)
 			if err != nil {
-				return nil, fmt.Errorf("cannot rename %s.%s: cannot look up the defdelegate facades that forward to it (%v); nothing was renamed", m, functionName, err)
+				return nil, fmt.Errorf("cannot rename %s.%s: the index query for the defdelegate functions that forward to it failed (%v). Rename again", m, functionName, err)
 			}
 			delegates = append(delegates, found...)
 			// The facades in a __using__ quote, which the index does not
@@ -7690,7 +7690,7 @@ func (mr *moduleRename) checkCollisions() error {
 	// is no way to know whether a destination is taken, and a move to a taken
 	// path overwrites the file that is there.
 	storeErr := func(err error) error {
-		return fmt.Errorf("cannot rename %s: the index query failed (%v); nothing was renamed", mr.oldModule, err)
+		return fmt.Errorf("cannot rename %s: the index query failed (%v). Rename again", mr.oldModule, err)
 	}
 	if mr.err != nil {
 		return storeErr(mr.err)
@@ -7772,7 +7772,7 @@ func (mr *moduleRename) collectSites() error {
 	// leave a project that does not compile.
 	allModuleDefs, err := mr.server.store.LookupModulesByPrefix(mr.oldModule)
 	if err != nil {
-		return fmt.Errorf("cannot rename %s: the index query failed (%v); nothing was renamed", mr.oldModule, err)
+		return fmt.Errorf("cannot rename %s: the index query failed (%v). Rename again", mr.oldModule, err)
 	}
 	for _, r := range allModuleDefs {
 		if _, ok := mr.moduleRenames[r.Module]; ok {
@@ -7784,7 +7784,7 @@ func (mr *moduleRename) collectSites() error {
 	// Reference sites
 	refs, err := mr.server.store.LookupReferencesByPrefix(mr.oldModule)
 	if err != nil {
-		return fmt.Errorf("cannot rename %s: the index query failed (%v); nothing was renamed", mr.oldModule, err)
+		return fmt.Errorf("cannot rename %s: the index query failed (%v). Rename again", mr.oldModule, err)
 	}
 	for _, r := range refs {
 		if _, ok := mr.moduleRenames[r.Module]; !ok {
@@ -8200,7 +8200,7 @@ func (mr *moduleRename) checkNestedDefs() error {
 			}
 			newEnclosing := mr.renamed(enclosing)
 			if !strings.HasPrefix(newMod, newEnclosing+".") {
-				return fmt.Errorf("cannot rename %s to %s: %s is defined inside %s (%s:%d), and a nested defmodule cannot leave the module it is in. Move it out of %s first; nothing was renamed",
+				return fmt.Errorf("cannot rename %s to %s: %s is defined inside %s (%s:%d), and a nested defmodule cannot leave the module it is in. Move it out of %s first",
 					mr.oldModule, mr.newModule, r.Module, enclosing, mr.server.displayPath(r.FilePath), r.Line, enclosing)
 			}
 			// The new defmodule line would get a dotted name
@@ -8208,7 +8208,7 @@ func (mr *moduleRename) checkNestedDefs() error {
 			// the enclosing one too, but the index does not yet: it would
 			// lose the module.
 			if strings.Count(newMod[len(newEnclosing)+1:], ".") != strings.Count(r.Module[len(enclosing)+1:], ".") {
-				return fmt.Errorf("cannot rename %s to %s: %s is defined inside %s (%s:%d), and Dexter can only change the last segment of a nested module. Move it out of %s first; nothing was renamed",
+				return fmt.Errorf("cannot rename %s to %s: %s is defined inside %s (%s:%d), and Dexter can only change the last segment of a nested module. Move it out of %s first",
 					mr.oldModule, mr.newModule, r.Module, enclosing, mr.server.displayPath(r.FilePath), r.Line, enclosing)
 			}
 			break
@@ -8259,7 +8259,7 @@ func (mr *moduleRename) collectImplSites(refs []store.ModuleReferenceResult, add
 		impl := proto + "." + r.Module
 		uses, err := mr.server.store.LookupReferencesByPrefix(impl)
 		if err != nil {
-			return fmt.Errorf("cannot rename %s: the index query failed (%v); nothing was renamed", mr.oldModule, err)
+			return fmt.Errorf("cannot rename %s: the index query failed (%v). Rename again", mr.oldModule, err)
 		}
 		for _, u := range uses {
 			mod := u.Module
@@ -8300,7 +8300,7 @@ func (mr *moduleRename) collectNestedSites() error {
 		enclosing := r.Module[:len(r.Module)-len(written)-1]
 		refs, err := mr.server.store.LookupReferencesByPrefix(written)
 		if err != nil {
-			return fmt.Errorf("cannot rename %s: the index query failed (%v); nothing was renamed", mr.oldModule, err)
+			return fmt.Errorf("cannot rename %s: the index query failed (%v). Rename again", mr.oldModule, err)
 		}
 		for _, ref := range refs {
 			if ref.FilePath != r.FilePath || ref.Line <= r.Line {
@@ -8709,7 +8709,7 @@ func (mr *moduleRename) groupEdits(fp string, line int, lineText, prefix, member
 	if multiLine && !stays {
 		// The members go on over the next lines; Dexter cannot move one out.
 		if mr.refuse == nil {
-			mr.refuse = fmt.Errorf("cannot rename %s to %s: %s is in the alias group at %s:%d, which goes over several lines, and it would have to leave the group. Put the group on one line, or give %s its own alias line, first; nothing was renamed",
+			mr.refuse = fmt.Errorf("cannot rename %s to %s: %s is in the alias group at %s:%d, which goes over several lines, and it would have to leave the group. Put the group on one line, or give %s its own alias line, first",
 				mr.oldModule, mr.newModule, prefix+"."+member, mr.server.displayPath(fp), line, prefix+"."+member)
 		}
 		return nil
@@ -9345,7 +9345,7 @@ func (s *Server) checkRenameWrites(diskPaths []string, deniedWrites map[string]e
 		for i, p := range denied {
 			shown[i] = s.displayPath(p)
 		}
-		msg := fmt.Sprintf("Dexter: the rename was not applied, because Dexter cannot write %d of the files it must change: %s (%s). No file was changed.",
+		msg := fmt.Sprintf("Dexter: cannot rename: Dexter cannot write %d of the files it must change: %s (%s). Make the file (for a move, its directory) writable, then rename again.",
 			len(denied), notify.Summarize(shown), errText(first))
 		s.renameNotify(notify.Error, msg)
 		return errors.New(strings.TrimPrefix(msg, "Dexter: "))
@@ -9505,7 +9505,7 @@ func (s *Server) writeAfterRename(removePaths, diskPaths []string, textPaths []t
 			}
 		}
 	}
-	s.index.reportFileFailures()
+	s.index.reportFileFailures(s.projectRoot)
 	if written+buffers > 0 {
 		log.Printf("Rename: reindexed %d files", written+buffers) // intentionally always logged — useful for user feedback
 	}
@@ -9728,7 +9728,9 @@ func (s *Server) unsavedErr(u *unsavedFiles) error {
 	if len(paths) > 1 {
 		verb = "have"
 	}
-	msg := fmt.Sprintf("%s %s unsaved changes in an editor; save or discard them there, then retry. Nothing was renamed.", notify.Summarize(paths), verb)
+	// No "Dexter: " prefix: this is only an error reply, like the error of
+	// renameRefusal.
+	msg := fmt.Sprintf("cannot rename: %s %s unsaved changes in an editor; save or discard them there, then rename again.", notify.Summarize(paths), verb)
 	log.Printf("Rename: %s", msg)
 	return errors.New(msg)
 }

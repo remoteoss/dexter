@@ -278,7 +278,7 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 	s := c.s
 	defResults, err := s.store.LookupFunction(module, functionName)
 	if err != nil {
-		return fmt.Errorf("cannot rename %s.%s: the index query failed (%v); nothing was renamed", module, functionName, err)
+		return fmt.Errorf("cannot rename %s.%s: the index query failed (%v). Rename again", module, functionName, err)
 	}
 	defFilePaths := make(map[string]bool)
 	ownArities := make(map[int]bool)
@@ -333,7 +333,7 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 	// Direct reference sites (calls, imports — skip alias/use which are module-level)
 	refResults, err := s.store.LookupReferences(module, functionName)
 	if err != nil {
-		return fmt.Errorf("cannot rename %s.%s: the index query failed (%v); nothing was renamed", module, functionName, err)
+		return fmt.Errorf("cannot rename %s.%s: the index query failed (%v). Rename again", module, functionName, err)
 	}
 	for _, r := range refResults {
 		if r.Kind == "alias" || r.Kind == "use" {

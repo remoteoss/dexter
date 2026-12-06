@@ -12,6 +12,8 @@ import (
 
 	"go.lsp.dev/jsonrpc2"
 	"go.lsp.dev/protocol"
+
+	"github.com/remoteoss/dexter/internal/notify"
 )
 
 // clientCallTimeout bounds a request that Dexter sends to an editor, such as
@@ -89,17 +91,59 @@ func (s *Server) recoverHandler(next jsonrpc2.Handler) jsonrpc2.Handler {
 				}
 				return
 			}
-			s.index.reporter.Panicked("request", fmt.Sprintf("the %s handler", req.Method()), value, debug.Stack())
+			what := requestWords(req.Method())
+			s.index.reporter.Panicked(notify.RequestKind, what, value, debug.Stack())
 			err = nil
 			if !replied.Load() {
 				// A notification has no answer on the wire, but the reply
 				// lets the next message run.
 				err = reply(ctx, nil, jsonrpc2.NewError(jsonrpc2.InternalError,
-					fmt.Sprintf("Dexter: internal error in %s: %v", req.Method(), value)))
+					fmt.Sprintf("Dexter: internal error in %s (%v)", what, value)))
 			}
 		}()
 		return next(ctx, guarded, req)
 	}
+}
+
+// requestNames are the words for the user of the LSP methods an editor sends.
+var requestNames = map[string]string{
+	protocol.MethodTextDocumentHover:                "hover",
+	protocol.MethodTextDocumentCompletion:           "completion",
+	protocol.MethodCompletionItemResolve:            "completion",
+	protocol.MethodTextDocumentDefinition:           "go to definition",
+	protocol.MethodTextDocumentDeclaration:          "go to declaration",
+	protocol.MethodTextDocumentTypeDefinition:       "go to type definition",
+	protocol.MethodTextDocumentImplementation:       "go to implementation",
+	protocol.MethodTextDocumentReferences:           "find references",
+	protocol.MethodTextDocumentRename:               "rename",
+	protocol.MethodTextDocumentPrepareRename:        "rename",
+	protocol.MethodTextDocumentFormatting:           "formatting",
+	protocol.MethodTextDocumentSignatureHelp:        "signature help",
+	protocol.MethodTextDocumentDocumentSymbol:       "the document outline",
+	protocol.MethodWorkspaceSymbol:                  "workspace symbol search",
+	protocol.MethodTextDocumentDocumentHighlight:    "highlighting",
+	protocol.MethodTextDocumentCodeAction:           "code actions",
+	protocol.MethodTextDocumentFoldingRange:         "folding",
+	protocol.MethodTextDocumentPrepareCallHierarchy: "the call hierarchy",
+	protocol.MethodCallHierarchyIncomingCalls:       "the call hierarchy",
+	protocol.MethodCallHierarchyOutgoingCalls:       "the call hierarchy",
+	protocol.MethodTextDocumentDidOpen:              "opening a file",
+	protocol.MethodTextDocumentDidChange:            "editing a file",
+	protocol.MethodTextDocumentDidSave:              "saving a file",
+	protocol.MethodTextDocumentDidClose:             "closing a file",
+	protocol.MethodWorkspaceDidChangeWatchedFiles:   "a file change",
+	protocol.MethodWorkspaceDidChangeConfiguration:  "a settings change",
+	protocol.MethodInitialize:                       "the start of the session",
+	protocol.MethodInitialized:                      "the start of the session",
+}
+
+// requestWords names the work of an LSP method for the user: "hover", not
+// "textDocument/hover". A method that has no name gets "a request (method)".
+func requestWords(method string) string {
+	if name, ok := requestNames[method]; ok {
+		return name
+	}
+	return "a request (" + method + ")"
 }
 
 // hookHandler runs requestHook before each handler.

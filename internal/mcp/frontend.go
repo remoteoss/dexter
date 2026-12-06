@@ -75,6 +75,10 @@ type sessionState struct {
 	// container is true when root only holds other projects: the session
 	// has no Backend of its own (see store.IsProjectContainer).
 	container bool
+	// refused is true when the session's root was refused: the session has
+	// no root and no Backend of its own, only the projects that its calls
+	// named. It stays dirty, so each call negotiates the root again.
+	refused bool
 	// projects are the connKeys of the other roots that the session's calls
 	// named with the project argument; each holds one user of its
 	// connection.
@@ -102,7 +106,7 @@ func (f *Frontend) backendFor(ctx context.Context, ss *mcp.ServerSession) (Backe
 		f.mu.Unlock()
 		return nil, errClosed
 	}
-	if st, ok := f.sessions[ss]; ok && !st.dirty {
+	if st, ok := f.sessions[ss]; ok && !st.dirty && !st.refused {
 		if st.container {
 			f.mu.Unlock()
 			return nil, errContainerRoot
@@ -127,7 +131,7 @@ func (f *Frontend) backendFor(ctx context.Context, ss *mcp.ServerSession) (Backe
 		return nil, errClosed
 	}
 	st, bound := f.sessions[ss]
-	if bound && st.key == key {
+	if bound && !st.refused && st.key == key {
 		st.dirty = false
 		if st.container {
 			f.mu.Unlock()
@@ -140,7 +144,7 @@ func (f *Frontend) backendFor(ctx context.Context, ss *mcp.ServerSession) (Backe
 	var orphan Backend
 	var projects map[string]bool
 	if bound {
-		if !st.container {
+		if !st.container && !st.refused {
 			orphan = f.releaseLocked(st.key)
 		}
 		projects = st.projects
@@ -243,7 +247,7 @@ func (f *Frontend) detach(ss *mcp.ServerSession) {
 	var orphans []Backend
 	if st, ok := f.sessions[ss]; ok {
 		delete(f.sessions, ss)
-		if !st.container {
+		if !st.container && !st.refused {
 			orphan = f.releaseLocked(st.key)
 		}
 		for key := range st.projects {
@@ -307,8 +311,8 @@ func (f *Frontend) Close() {
 // the Backend of the session's workspace.
 func addTool[In any](srv *mcp.Server, f *Frontend, t mcp.Tool) {
 	mcp.AddTool(srv, &t, func(ctx context.Context, req *mcp.CallToolRequest, args In) (*mcp.CallToolResult, any, error) {
-		project, inContainer := projectPathOf(args)
-		b, note, err := f.callBackend(ctx, req.Session, project, inContainer)
+		project, file := projectPathOf(args)
+		b, note, absFile, err := f.callBackend(ctx, req.Session, project, file)
 		var ce *containerError
 		if errors.As(err, &ce) && t.Name == workspaceToolName {
 			// The overview of a container is its list of projects.
@@ -317,7 +321,13 @@ func addTool[In any](srv *mcp.Server, f *Frontend, t mcp.Tool) {
 		if err != nil {
 			return nil, nil, err
 		}
-		raw, err := json.Marshal(args)
+		var sent any = args
+		if absFile != "" {
+			if r, ok := sent.(fileRewriter); ok {
+				sent = r.withFile(absFile)
+			}
+		}
+		raw, err := json.Marshal(sent)
 		if err != nil {
 			return nil, nil, err
 		}

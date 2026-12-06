@@ -25,7 +25,10 @@ func (h *Handler) search(ctx context.Context, args SearchParams) (string, error)
 		return "", fmt.Errorf("searching symbols: %w", err)
 	}
 	if len(found.Results) == 0 {
-		return fmt.Sprintf("No symbols matched %q. Matching is fuzzy on module and function names, not file names; a space works as a dot (Module function). Try a shorter query.", query), nil
+		if h.settled(ctx) {
+			return h.search(ctx, args)
+		}
+		return fmt.Sprintf("No symbols matched %q. Matching is fuzzy on module and function names, not file names; a space works as a dot (Module function). Try a shorter query.%s", query, h.notWatchingNote()), nil
 	}
 
 	var b strings.Builder

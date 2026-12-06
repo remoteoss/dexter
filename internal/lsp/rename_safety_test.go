@@ -278,7 +278,7 @@ func TestRenameModule_MoveOfFileOpenElsewhereRefused(t *testing.T) {
 				}
 				_, err = a.RenameEdit(context.Background(), renameParams(string(uri.File(bPath)), 1, 22, "Gamma"))
 			}
-			want := filepath.Join("lib", "alpha.ex") + " is open in another editor; close it there, then rename again"
+			want := filepath.Join("lib", "alpha.ex") + " is open in an editor, and the rename must move it. Close it, then rename again"
 			if c.unsaved {
 				want = filepath.Join("lib", "alpha.ex") + " has unsaved changes in an editor"
 			}

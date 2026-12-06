@@ -73,7 +73,7 @@ func TestBeamStartFailureIsRememberedAndShownOnce(t *testing.T) {
 	if n := beamStarts(t, starts); n != 1 {
 		t.Fatalf("the failing BEAM started %d times for 5 requests, want 1", n)
 	}
-	got := client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "the persistent formatter BEAM for "+server.projectRoot+" cannot start")
+	got := client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "the fast formatter cannot start in this project")
 	if !strings.Contains(got.Message, "could not load the formatter plugin") {
 		t.Errorf("the message does not give the cause: %q", got.Message)
 	}

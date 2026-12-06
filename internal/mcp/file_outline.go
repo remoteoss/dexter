@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -12,7 +11,7 @@ import (
 )
 
 type FileOutlineParams struct {
-	File string `json:"file" jsonschema:"path to a .ex/.exs file, absolute or relative to the project root"`
+	File string `json:"file" jsonschema:"path to a .ex/.exs file, absolute or relative to the project root (in a folder of repositories: relative to that folder)"`
 	ProjectParam
 }
 
@@ -22,14 +21,14 @@ func (h *Handler) fileOutline(ctx context.Context, args FileOutlineParams) (stri
 	}
 	path, err := h.userPath(args.File)
 	if errors.Is(err, errNotFound) {
-		return fmt.Sprintf("File not found: %s", h.relPath(path)), nil
+		return h.fileNotFound(path), nil
 	}
 	if err != nil {
 		return "", err
 	}
 	text, err := h.readSource(path)
 	if errors.Is(err, errNotFound) {
-		return fmt.Sprintf("File not found: %s", h.relPath(path)), nil
+		return h.fileNotFound(path), nil
 	}
 	if err != nil {
 		return "", err
@@ -90,6 +89,11 @@ func (h *Handler) fileOutline(ctx context.Context, args FileOutlineParams) (stri
 	return b.String(), nil
 }
 
+// fileNotFound is the answer for a file that is not there.
+func (h *Handler) fileNotFound(path string) string {
+	return fmt.Sprintf("File not found: %s. A relative path starts at the project root (%s). To find the file of a module, use dexter_search or dexter_definition.", h.relPath(path), h.projectRoot)
+}
+
 func moduleKindLabel(kind string) string {
 	switch kind {
 	case "module":
@@ -119,12 +123,14 @@ func memberLine(d parser.Definition) string {
 	return line
 }
 
-// containerPath is the file, when it is absolute: in a session whose root
-// holds several projects, the file tells which project holds it. In any
-// other session the file must be in the session's project.
-func (p FileOutlineParams) containerPath() string {
-	if file := strings.TrimSpace(p.File); filepath.IsAbs(file) {
-		return file
-	}
-	return ""
+// containerPath is the file: in a session whose root holds several projects,
+// an absolute file, or a relative one below that root, tells which project
+// holds it. In any other session the file is in the session's project (or in
+// the project argument's), and a relative file starts at its root.
+func (p FileOutlineParams) containerPath() string { return strings.TrimSpace(p.File) }
+
+// withFile is the arguments with the file as an absolute path.
+func (p FileOutlineParams) withFile(abs string) any {
+	p.File = abs
+	return p
 }

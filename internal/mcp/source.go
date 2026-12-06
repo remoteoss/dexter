@@ -410,10 +410,10 @@ func (h *Handler) unsavedNote() string {
 		notes = append(notes, "Note: read from unsaved editor buffers (the files on disk differ; line numbers are the buffer's): "+strings.Join(unsaved, ", "))
 	}
 	if len(unordered) > 0 {
-		notes = append(notes, "Note: the files on disk changed at about the same time as the unsaved editor buffers that were read; the two may conflict: "+strings.Join(unordered, ", "))
+		notes = append(notes, "Note: read from unsaved editor buffers, but the files on disk changed at about the same time, so the two may conflict. Ask the user to save or revert: "+strings.Join(unordered, ", "))
 	}
 	if len(conflicts) > 0 {
-		notes = append(notes, "Note: read from disk, but an editor also has unsaved changes to these files, made before the files on disk changed; the two may conflict: "+strings.Join(conflicts, ", "))
+		notes = append(notes, "Note: read from disk, but an editor also has older unsaved changes to these files, so the two may conflict. Ask the user to save or revert: "+strings.Join(conflicts, ", "))
 	}
 	return strings.Join(notes, "\n")
 }

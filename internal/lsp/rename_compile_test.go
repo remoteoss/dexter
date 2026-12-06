@@ -263,7 +263,7 @@ func TestRename_CompilesAfterEachRename(t *testing.T) {
 	compile("with D.ImplCross")
 	for _, from := range []string{"D.Beh", "D.Other", "D.ImplA"} {
 		if _, err := editor.RenameFunctionHeadless(ctx, from, "go", "walk"); err == nil ||
-			!strings.Contains(err.Error(), "belongs to two callback families") {
+			!strings.Contains(err.Error(), "so one definition belongs to two behaviours") {
 			t.Fatalf("rename %s.go: want the two-families refusal, got %v", from, err)
 		}
 	}
@@ -293,7 +293,7 @@ func TestRename_CompilesAfterEachRename(t *testing.T) {
 
 	// An implementation of a behaviour from a dependency is refused.
 	if _, err := editor.RenameFunctionHeadless(ctx, "Shop.Plugin", "handle", "process"); err == nil ||
-		!strings.Contains(err.Error(), "handle/1 implements the DepBehaviour behaviour from a dependency; Dexter cannot rename it") {
+		!strings.Contains(err.Error(), "cannot rename handle/1: it is a callback of DepBehaviour, which is outside the project (a dependency, Elixir, or OTP)") {
 		t.Fatalf("rename Shop.Plugin.handle: want the dependency refusal, got %v", err)
 	}
 	after("refused dependency callback", nil)

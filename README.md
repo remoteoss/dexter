@@ -663,23 +663,25 @@ When a file that another editor has open is edited in your editor, Dexter tells 
 
 A buffer counts as having no unsaved changes when its text equals the file on disk, or differs only by one final newline or by CRLF against LF line endings (editors such as Neovim add the final newline on load).
 
-When you save a file and rename at once, before Dexter has indexed the save (or right after a `git mv`, a `git checkout`, or a move in your editor), Dexter brings the index up to date itself before it renames. A refused rename changes no file. The messages (the paths are relative to the project), and what to do:
+When you save a file and rename at once, before Dexter has indexed the save (or right after a `git mv`, a `git checkout`, or a move in your editor), Dexter brings the index up to date itself before it renames. A refused rename changes no file. Each message says what to do next; the paths are relative to the project:
 
-- `lib/my_app/beta.ex is open in another editor; close it there, then rename again.` — the rename must move that file. Close it in the other editor and rename again.
-- `lib/my_app/beta.ex has unsaved changes in an editor; save or discard them there, then retry.` — save or discard the changes in that editor, then rename again.
-- `the rename was not applied, because another editor opened lib/my_app/beta.ex while the rename ran.` — rename again.
-- `the rename was not applied, because lib/my_app/beta.ex changed on disk while the rename ran.` — another program (for example `git checkout` or a formatter) changed the file. Rename again.
-- `the rename was not applied, because lib/my_app/beta.ex changed in this editor since it was saved, and the index has the saved lines.` — save the file, then rename again.
-- `the rename was not applied, because the index is behind the files: lib/my_app/beta.ex changed since Dexter indexed it, or is gone.` — Dexter could not index the file again (for example, it cannot read it). Make the file readable, then rename again.
-- `the rename was not applied, because 250 files changed since Dexter indexed them; Dexter is probably still indexing a large change, such as a branch switch.` — wait until Dexter has indexed the change, then rename again.
-- `the rename was not applied, because the index is still being updated after the last rename.` or `the rename was not applied, because Dexter is still indexing a change.` — wait a moment, then rename again.
-- `the rename was not applied, because Dexter cannot write 1 of the files it must change: lib/my_app/beta.ex (permission denied).` — make the file (or, for a move, its directory) writable, then rename again.
-- `the rename was not applied, because Dexter cannot create a temporary file in lib/my_app (permission denied), and it writes no file in place.` — make the directory writable, then rename again.
-- `the rename was not applied, because lib/my_app/beta.ex is gone, and the file watcher has not reported it.` — if the file was moved, rename again in a moment; Dexter has removed it from the index.
-- `the rename was not applied, because lib/my_app/gamma.ex appeared while the rename ran, and the rename must move a file there.` — another program made the file. Remove or rename it, then rename again.
-- `the rename was not applied, because Dexter could not replace lib/my_app/beta.ex (input/output error). The files it had already replaced were restored; no file was changed.` — fix the cause, then rename again.
-- `the rename was not applied, because handle_call/3 implements the GenServer behaviour from a dependency; Dexter cannot rename it.` — the behaviour is not in your project (a dependency, Elixir, or OTP), so its callback names are fixed.
-- `the rename was not applied, because MyApp.Plugin, which implements MyApp.Worker.perform, is outside the project (in a dependency); Dexter cannot rename it.` — an implementation of your behaviour is in a dependency, which Dexter does not change.
+- `cannot rename: lib/my_app/beta.ex is open in an editor, and the rename must move it. Close it, then rename again.`
+- `cannot rename: lib/my_app/beta.ex has unsaved changes in an editor; save or discard them there, then rename again.`
+- `cannot rename: an editor opened lib/my_app/beta.ex while the rename ran. Rename again.`
+- `cannot rename: lib/my_app/beta.ex changed on disk while the rename ran. Rename again.` — another program (for example `git checkout` or a formatter) changed the file.
+- `cannot rename: lib/my_app/beta.ex changed in this editor since it was saved, and the index has the saved lines. Save it, then rename again.`
+- `cannot rename: the index is behind the files (lib/my_app/beta.ex changed since Dexter indexed it, or is gone). Make sure that Dexter can read it, then rename again.`
+- `cannot rename: 250 files changed since Dexter indexed them, probably in a large change such as a branch switch. Wait until Dexter has indexed them, then rename again.`
+- `cannot rename: Dexter is still indexing a change. Wait a few seconds, then rename again.` (also after the last rename)
+- `cannot rename: Dexter cannot write 1 of the files it must change: lib/my_app/beta.ex (permission denied). Make the file (for a move, its directory) writable, then rename again.`
+- `cannot rename: Dexter cannot create a temporary file in lib/my_app (permission denied), and it writes no file in place. Make the directory writable, then rename again.`
+- `cannot rename: lib/my_app/beta.ex is gone, and the file watcher has not reported it. If it was moved, wait a few seconds, then rename again.` — Dexter has removed it from the index.
+- `cannot rename: lib/my_app/gamma.ex appeared while the rename ran, and the rename must move a file there. Remove or rename it, then rename again.`
+- `cannot rename: Dexter could not replace lib/my_app/beta.ex (input/output error). It restored the files it had already replaced, so no file was changed. Fix the cause, then rename again.`
+- `cannot rename handle_call/3: it is a callback of GenServer, which is outside the project (a dependency, Elixir, or OTP).` — its callback names are fixed.
+- `cannot rename MyApp.Worker.perform: MyApp.Plugin implements it and is outside the project (in a dependency).` — Dexter does not change dependencies.
+
+In an editor, these messages start with `Dexter: `.
 
 Dexter cannot see a call whose function name is computed at run time or built by a macro in another module (for example `apply(module, :fetch, args)`, or a macro that generates `module.fetch(...)`). Such a call keeps the old name.
 

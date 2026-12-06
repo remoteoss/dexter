@@ -63,7 +63,10 @@ func (h *Handler) implementations(ctx context.Context, args ImplementationsParam
 			return b.String(), nil
 		}
 		if len(defimpls) == 0 && len(derives) == 0 {
-			fmt.Fprintf(&b, "No defimpl or @derive implementations found in the index.\n")
+			if h.settled(ctx) {
+				return h.implementations(ctx, args)
+			}
+			fmt.Fprintf(&b, "No defimpl or @derive implementations found in the index.%s\n", h.notWatchingNote())
 			return b.String(), nil
 		}
 		if len(defimpls) > 0 {
@@ -87,10 +90,13 @@ func (h *Handler) implementations(ctx context.Context, args ImplementationsParam
 		return "", fmt.Errorf("looking up implementors: %w", err)
 	}
 	if len(implementors) == 0 {
-		if len(modResults) == 0 {
-			return fmt.Sprintf("Module %s is not in the index. Use dexter_search to find the right name.", module), nil
+		if h.settled(ctx) {
+			return h.implementations(ctx, args)
 		}
-		return fmt.Sprintf("No modules declare @behaviour %s (or use it) in the index.", module), nil
+		if len(modResults) == 0 {
+			return fmt.Sprintf("%s is not in the index. Use dexter_search to find the right name.%s", module, h.notWatchingNote()), nil
+		}
+		return fmt.Sprintf("No modules declare @behaviour %s (or use it) in the index.%s", module, h.notWatchingNote()), nil
 	}
 
 	var b strings.Builder
@@ -125,7 +131,7 @@ func (h *Handler) implementations(ctx context.Context, args ImplementationsParam
 			}
 		}
 		if found == 0 {
-			fmt.Fprintf(&b, "  (none of the %d implementor(s) define %s; they may rely on a default implementation injected via use)\n", len(implementors), function)
+			fmt.Fprintf(&b, "  (none of the %s define %s; they may rely on a default implementation injected via use)\n", plural(len(implementors), "implementor", "implementors"), function)
 		}
 		return b.String(), nil
 	}

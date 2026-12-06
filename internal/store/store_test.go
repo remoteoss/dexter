@@ -2078,3 +2078,31 @@ end
 		t.Fatalf("ListSubmodules = %v, want [MyApp.Api_V1.Sub]", got)
 	}
 }
+
+// CountFilesUnder counts only paths below the directory: not the directory's
+// siblings that share its name as a prefix (lib vs lib2), and not files above.
+func TestCountFilesUnder(t *testing.T) {
+	s, dir := setupTestStore(t)
+	defer func() { _ = s.Close() }()
+
+	for _, rel := range []string{"stdlib/a.ex", "stdlib/sub/b.ex", "stdlib2/c.ex", "lib/d.ex"} {
+		if err := s.IndexFile(writeElixirFile(t, dir, rel, "defmodule X do\nend\n"), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for root, want := range map[string]int{
+		filepath.Join(dir, "stdlib"):       2,
+		filepath.Join(dir, "stdlib") + "/": 2,
+		filepath.Join(dir, "stdlib2"):      1,
+		filepath.Join(dir, "missing"):      0,
+		dir:                                4,
+	} {
+		got, err := s.CountFilesUnder(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("CountFilesUnder(%s) = %d, want %d", root, got, want)
+		}
+	}
+}

@@ -180,7 +180,8 @@ func TestContainerRootError(t *testing.T) {
 	root := t.TempDir()
 	writeRootTree(t, root, ".git/", "shop/.git/", "shop/mix.exs", "web/.git/", "web/mix.exs")
 	err := ContainerRootError(root)
-	if err == nil || !strings.Contains(err.Error(), "holds 2 projects") || !strings.Contains(err.Error(), "for example shop") {
+	var container *ContainerError
+	if !errors.As(err, &container) || err.Error() != root+" holds 2 projects, not one" || container.Example() != "shop" {
 		t.Errorf("ContainerRootError = %v", err)
 	}
 	mono := t.TempDir()

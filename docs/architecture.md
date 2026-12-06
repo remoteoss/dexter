@@ -311,7 +311,7 @@ A language server that fails silently looks broken: an editor writes the server'
 - **Conditions, not events.** `Set(key, severity, message)` makes a condition active: Error when Dexter does not work, Warning when it works with less, Info for a normal state change such as a first build. Setting an active key again with the same severity only updates its text, so a count that changes does not send a message each time. `Clear(key, message)` says that the condition stopped. `Notify` is for an event that does not continue.
 - **Replay on attach.** The daemon serves several editors. An editor that attaches while a rebuild runs, or while the watcher is degraded, receives the active conditions in the order they started, and the work in progress as a new progress begin.
 - **Progress for long work.** A cold build and a rebuild show work-done progress where the client capability `window.workDoneProgress` allows it; their start and end are also conditions, so a client without progress support still sees them. An incremental pass shows progress only after 1,000 changed files, with a message at the start and the end as the fallback.
-- **Aggregate, never per file.** Files that cannot be read, parsed, or written go into one set on the coordinator; the user sees one message ("3 files could not be indexed: <first path> and 2 more") and one more when the set is empty again. Recording a success costs one atomic load when no file has failed, so the walk and the watchers pay nothing in the usual case.
+- **Aggregate, never per file.** Files that cannot be read, parsed, or written go into one set on the coordinator; the user sees one message ("3 files cannot be indexed (<first path> and 2 more: <cause>)") and one more when the set is empty again. Recording a success costs one atomic load when no file has failed, so the walk and the watchers pay nothing in the usual case.
 - **Delivery never blocks.** Each attached editor has its own queue and goroutine. A slow editor loses progress reports first, and nothing on a request path or in the mutation loop waits for an editor.
 - **A frontend that cannot start still speaks LSP.** When `dexter lsp` cannot reach a daemon (a contract mismatch in either direction, a root spelling mismatch, a workspace held by `dexter init`, a daemon that does not start), it reads the editor's `initialize` request, sends `window/showMessage` with the explanation and the fix, answers `initialize` with a JSON-RPC error (-32603) that carries the same text, and exits.
 - **A frontend that loses its daemon carries the session over.** When the daemon stops during a session, `dexter lsp` answers the open requests with ContentModified, starts or reaches a daemon again, and replays `initialize`, `initialized`, the configuration, and the open documents with their unsaved text. When it cannot, it sends `window/showMessage` (Error) with the reason and the fix and exits non-zero. See "Lifecycle" in `docs/daemon.md`.
@@ -322,7 +322,7 @@ What is reported, and what stays in the log only:
 
 | Condition | Key | Severity | Clears with a message |
 |---|---|---|---|
-| First build of an empty index (once for each workspace: an index with no Elixir files stays empty, and each full pass over it would be "cold") | `index.build` | Info, with progress | yes ("index built") |
+| First build of an empty index (once for each workspace: an index with no Elixir files stays empty, and each full pass over it would be "cold") | `index.build` | Info, with progress; the start and end popups go only to editors without work-done progress (`ProgressFallback`) | yes ("index built") |
 | Index written by another index version, or damaged (`SQLITE_CORRUPT`, `SQLITE_NOTADB`): deleted and rebuilt | `index.rebuild` | Warning, with progress | yes ("rebuild is complete") |
 | Index locked by another process (`SQLITE_BUSY`, `SQLITE_LOCKED`): never deleted; the daemon waits up to 30 s, then fails to start, and the editor shows the end of the daemon log | `index.unavailable` | Error | yes, when the lock goes during the wait |
 | Index that cannot be opened for another cause (permissions, full disk, open-file limit): not deleted, because a rebuild does not fix it | `index.unavailable` | Error | no (the daemon does not start) |
@@ -331,7 +331,7 @@ What is reported, and what stays in the log only:
 | Files that could not be indexed | `index.files` | Warning | yes |
 | Root is the home directory, or does not look like a project | `root` | Warning | no |
 | Native file watching cannot start | `watcher` | Warning | yes |
-| macOS FSEvents unavailable, so fsnotify runs | `watcher.fallback` | Warning | no |
+| macOS FSEvents unavailable, so fsnotify runs | `watcher.fallback` | Info, not replayed to later editors (`NoReplay`); the cause goes to the log | no |
 | Directories that cannot be watched | `watcher.coverage` | Warning | yes |
 | The workspace has no Elixir standard library (read from the root that all sessions share, not from what one session found) | `stdlib` | Warning | yes |
 | `mix` not found for one session | (this editor only) | Warning | — |
@@ -346,7 +346,7 @@ What is reported, and what stays in the log only:
 | A full pass could not walk or prune twice in a row | `index.stale` | Warning | yes, after the next complete pass ("the index is up to date again") |
 | The project root is gone (moved, deleted, unmounted); the daemon exits | `root.gone` | Error | no |
 | No private directory can hold the formatter script (another user created the temp one, and the cache one cannot be used): formatting uses `mix format` | `formatter.script` | Warning | yes, when the script can be written again |
-| A panic that was recovered, for each kind of work (`request`, `index`, `watch`, `cache`, `beam`) | `internal.<kind>` | Error | no (until the daemon restarts) |
+| A panic that was recovered, for each kind of work (`request`, `index`, `watch`, `cache`, `beam`) | `internal.<kind>` | Error; a `request` panic is not replayed to later editors (`NoReplay`), because the request that failed is over | no (until the daemon restarts) |
 | The index file was replaced or removed by another process; the runtime restarted on the file that is there now | `index.replaced` | Warning | silently, a minute after the new index is ready |
 | The index file was replaced again within 10 minutes; no second restart | `index.replaced` | Error | no |
 

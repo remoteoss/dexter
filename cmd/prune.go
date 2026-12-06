@@ -14,9 +14,11 @@ import (
 // directories above the project of start, and the own index of a folder that
 // only holds other projects. With del, it deletes each one that no daemon
 // owns (store.RemoveIndex). It returns an error when an index could not be
-// deleted.
-func cmdPrune(start string, del bool, out io.Writer) error {
+// deleted. The list and what was deleted go to out; an index it could not
+// delete goes to warn, as a warning.
+func cmdPrune(start string, del bool, out, warn io.Writer) error {
 	say := func(format string, args ...any) { _, _ = fmt.Fprintf(out, format, args...) }
+	warning := func(format string, args ...any) { _, _ = fmt.Fprintf(warn, "warning: "+format+"\n", args...) }
 	root := store.ResolveRoot(start)
 	var stray []store.StrayIndex
 	if root.Kind == store.Container {
@@ -48,12 +50,12 @@ func cmdPrune(start string, del bool, out io.Writer) error {
 		// can open the index while it goes.
 		ownership, _, err := daemon.AcquireOwnership(s.Dir)
 		if errors.Is(err, daemon.ErrWorkspaceOwned) {
-			say("Skipped %s: a Dexter daemon uses it. Close the editor that has %s open, or run `dexter stop --root %s`, then run this again.\n", store.DBDir(s.Dir), s.Dir, s.Dir)
+			warning("skipped %s: a Dexter daemon uses it; run `dexter stop --root %s`, then run prune again", store.DBDir(s.Dir), s.Dir)
 			failed++
 			continue
 		}
 		if err != nil {
-			say("Skipped %s: %v\n", store.DBDir(s.Dir), err)
+			warning("skipped %s: %v", store.DBDir(s.Dir), err)
 			failed++
 			continue
 		}
@@ -66,7 +68,7 @@ func cmdPrune(start string, del bool, out io.Writer) error {
 			continue
 		}
 		if err != nil {
-			say("%s: %v\n", store.DBDir(s.Dir), err)
+			warning("could not delete %s: %v", store.DBDir(s.Dir), err)
 			failed++
 			continue
 		}

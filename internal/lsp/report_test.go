@@ -50,18 +50,26 @@ func TestColdBuildShowsProgressAndResult(t *testing.T) {
 	defer cleanup()
 	writeTestFile(t, server.projectRoot, "lib/accounts.ex", "defmodule MyApp.Accounts do\n  def get, do: :ok\nend\n")
 	client := attachFakeEditor(t, server, true)
+	plain := notifytest.New() // a second editor, without work-done progress
+	t.Cleanup(server.index.reporter.Attach(plain, false))
 
 	server.backgroundReindex()
 	server.index.backgroundWork.Wait()
 
-	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: building the index for the first time")
 	client.WaitFor(t, reportWait, "progress begin", func(e notifytest.Event) bool {
 		return e.Method == protocol.MethodProgress && e.Kind == "begin" && e.Title == "Dexter: building the index"
 	})
 	client.WaitFor(t, reportWait, "progress end", func(e notifytest.Event) bool {
-		return e.Method == protocol.MethodProgress && e.Kind == "end" && strings.HasPrefix(e.Message, "Dexter: index built (1 files in ")
+		return e.Method == protocol.MethodProgress && e.Kind == "end" && strings.HasPrefix(e.Message, "Dexter: index built (1 file in ")
 	})
-	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: index built (1 files in ")
+	// An editor without work-done progress gets the start and the end as
+	// messages instead.
+	plain.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: building the index for the first time")
+	plain.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: index built (1 file in ")
+	// An editor with progress gets no messages too: the progress shows it.
+	if n := len(client.Messages()); n != 0 {
+		t.Errorf("an editor with work-done progress also got %d messages:\n%s", n, client.Dump())
+	}
 	for _, c := range server.index.reporter.Conditions() {
 		if strings.HasPrefix(c.Key, IndexConditionPrefix) {
 			t.Errorf("index condition %q is still active after the build", c.Key)
@@ -76,11 +84,13 @@ func TestEmptyWorkspaceReportsTheFirstBuildOnce(t *testing.T) {
 	server, cleanup := setupTestServer(t)
 	defer cleanup()
 	client := attachFakeEditor(t, server, true)
+	plain := notifytest.New() // a second editor, without work-done progress
+	t.Cleanup(server.index.reporter.Attach(plain, false))
 	for i := 0; i < 3; i++ {
 		server.backgroundReindex()
 		server.index.backgroundWork.Wait()
 	}
-	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: index built (0 files in ")
+	plain.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: index built (0 files in ")
 	time.Sleep(50 * time.Millisecond)
 	begins := 0
 	for _, e := range client.Events() {
@@ -88,7 +98,7 @@ func TestEmptyWorkspaceReportsTheFirstBuildOnce(t *testing.T) {
 			begins++
 		}
 	}
-	if n := countMessages(client, "building the index for the first time"); n != 1 || begins != 1 || countMessages(client, "index built") != 1 {
+	if n := countMessages(plain, "building the index for the first time"); n != 1 || begins != 1 || countMessages(plain, "index built") != 1 {
 		t.Fatalf("three passes over an empty workspace sent %d first-build messages and %d progress begins:\n%s", n, begins, client.Dump())
 	}
 }
@@ -105,7 +115,7 @@ func TestRebuildEndsWithItsOwnMessage(t *testing.T) {
 	server.backgroundReindex()
 	server.index.backgroundWork.Wait()
 
-	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: the index rebuild is complete (1 files in ")
+	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: the index rebuild is complete (1 file in ")
 	if n := countMessages(client, "building the index for the first time"); n != 0 {
 		t.Errorf("a rebuild was also told as a first build:\n%s", client.Dump())
 	}
@@ -164,9 +174,10 @@ func TestFileFailuresAreAggregated(t *testing.T) {
 	server.backgroundReindex()
 	server.index.backgroundWork.Wait()
 
-	got := client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Dexter: 3 files could not be indexed: "+bad[0]+" and 2 more (")
-	if !strings.Contains(got.Message, "see the log") {
-		t.Errorf("message does not point to the log: %q", got.Message)
+	rel, _ := filepath.Rel(server.projectRoot, bad[0])
+	got := client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Dexter: 3 files cannot be indexed ("+rel+" and 2 more: permission denied)")
+	if !strings.Contains(got.Message, "`dexter log`") || strings.Contains(got.Message, server.projectRoot) {
+		t.Errorf("message does not point to the log, or has an absolute path: %q", got.Message)
 	}
 
 	for i, path := range bad {
@@ -180,8 +191,8 @@ func TestFileFailuresAreAggregated(t *testing.T) {
 			t.Fatal("condition cleared while files still fail")
 		}
 	}
-	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "all files that could not be indexed are indexed now")
-	if n := countMessages(client, "could not be indexed:"); n != 1 {
+	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "the files that could not be indexed are indexed now")
+	if n := countMessages(client, "cannot be indexed ("); n != 1 {
 		t.Errorf("got %d failure messages, want 1:\n%s", n, client.Dump())
 	}
 }
@@ -203,7 +214,7 @@ func TestRemovedDirectoryEndsItsFileFailures(t *testing.T) {
 	client := attachFakeEditor(t, server, false)
 	server.backgroundReindex()
 	server.index.backgroundWork.Wait()
-	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "1 file could not be indexed: "+bad)
+	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "1 file cannot be indexed ("+filepath.Join("lib", "gen", "bad.ex")+":")
 
 	gen := filepath.Join(server.projectRoot, "lib", "gen")
 	moved := filepath.Join(t.TempDir(), "gen")
@@ -219,7 +230,7 @@ func TestRemovedDirectoryEndsItsFileFailures(t *testing.T) {
 	if err := server.RemoveFiles(append(under, gen)); err != nil {
 		t.Fatal(err)
 	}
-	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "all files that could not be indexed are indexed now")
+	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "the files that could not be indexed are indexed now")
 }
 
 // A full build sees every file, so after it the failures are exactly its own.
@@ -242,7 +253,7 @@ func TestFullBuildReplacesFileFailures(t *testing.T) {
 			client := attachFakeEditor(t, server, false)
 			server.backgroundReindex()
 			server.index.backgroundWork.Wait()
-			client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "1 file could not be indexed: "+path)
+			client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "1 file cannot be indexed ("+filepath.Join("lib", "only.ex")+":")
 			if !server.store.IsEmpty() {
 				t.Fatal("the index is not empty, so the next pass is not a full build")
 			}
@@ -256,7 +267,7 @@ func TestFullBuildReplacesFileFailures(t *testing.T) {
 			}
 			server.backgroundReindex()
 			server.index.backgroundWork.Wait()
-			client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "all files that could not be indexed are indexed now")
+			client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "the files that could not be indexed are indexed now")
 			if server.index.reporter.Active(CondIndexFiles) {
 				t.Error("the warning is still active")
 			}
@@ -292,8 +303,13 @@ func TestMissingStdlibAndMixAreShown(t *testing.T) {
 		t.Error("the workDoneProgress capability was not read")
 	}
 	client := attachFakeEditor(t, server, true)
-	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "could not find the Elixir standard library")
-	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "could not find the `mix` binary, so formatting does not work in this editor")
+	stdlib := client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "cannot find the Elixir standard library")
+	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "cannot find `mix`, so formatting does not work in this editor")
+	// A plain `dexter stop` refuses while an editor is attached, so the
+	// editors must close before it.
+	if !strings.Contains(stdlib.Message, "close your editors, run `dexter stop` in the project, and open them again") {
+		t.Errorf("stdlib message does not order the steps: %q", stdlib.Message)
+	}
 
 	server.SetStdlibRoot("/opt/elixir/lib")
 	server.ReportStdlib()
@@ -321,7 +337,7 @@ func TestStdlibIsReportedFromTheSharedRootAndMixPerEditor(t *testing.T) {
 		t.Fatal(err)
 	}
 	secondClient := attachFakeEditor(t, second, false)
-	secondClient.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "could not find the `mix` binary")
+	secondClient.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "cannot find `mix`")
 
 	time.Sleep(50 * time.Millisecond)
 	if first.index.reporter.Active(condStdlib) {
@@ -383,7 +399,7 @@ func TestFormatterFailuresAreKeptForEachProject(t *testing.T) {
 	if err := format(typo); err == nil {
 		t.Fatal("the project with a syntax error formatted")
 	}
-	got := client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "formatting does not work in "+broken+": `mix format` failed (** (Mix) Formatter plugin Styler cannot be found)")
+	got := client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "formatting does not work in "+filepath.Join("apps", "broken")+": `mix format` failed (** (Mix) Formatter plugin Styler cannot be found)")
 	if !strings.Contains(got.Message, "mix deps.get") {
 		t.Errorf("message does not say what to do: %q", got.Message)
 	}
@@ -397,11 +413,11 @@ func TestFormatterFailuresAreKeptForEachProject(t *testing.T) {
 
 	// A later success in the broken project is what clears its report.
 	server.reportMixFormatWorks(broken)
-	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: formatting works again in "+broken+".")
+	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: formatting works again in "+filepath.Join("apps", "broken")+".")
 
 	server.rememberOTPMismatch(good)
 	server.reportBeamOTP(good, good, nil)
-	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Elixir/OTP version mismatch in "+good)
+	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Elixir in "+filepath.Join("apps", "good")+" needs a newer Erlang/OTP")
 	other := filepath.Join(server.projectRoot, "apps", "other")
 	if err := os.MkdirAll(other, 0o755); err != nil {
 		t.Fatal(err)
@@ -419,8 +435,16 @@ func TestRenameFailuresMessage(t *testing.T) {
 	failures.add("/p/lib/b.ex", errors.New("permission denied"))
 	failures.add("/p/lib/a.ex", errors.New("read-only file system"))
 	got := failures.message()
-	if !strings.Contains(got, "the rename could not change 2 files: /p/lib/a.ex and 1 more (permission denied)") || !strings.Contains(got, "still use the old name") {
+	if !strings.Contains(got, "the rename could not change 2 files: /p/lib/a.ex and 1 more (permission denied)") || !strings.Contains(got, "They still use the old name") {
 		t.Errorf("message = %q, want the files and what is left", got)
+	}
+	var one renameFailures
+	one.add("lib/a.ex", &os.PathError{Op: "open", Path: "/p/lib/a.ex", Err: errors.New("permission denied")})
+	one.changed = 1
+	got = one.message()
+	want := "Dexter: the rename could not change 1 file: lib/a.ex (permission denied). It still uses the old name; the other file has the new name. Fix it by hand or undo the rename; run `dexter log` for details."
+	if got != want {
+		t.Errorf("message = %q\nwant      %q", got, want)
 	}
 	if msg := (&renameFailures{}).message(); msg != "" {
 		t.Errorf("a rename without failures has a message: %q", msg)
@@ -482,7 +506,8 @@ func TestReconcilePathsReportFailuresAndProgress(t *testing.T) {
 			t.Cleanup(restore)
 			reindexOnce(t, server)
 
-			client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Dexter: 1 file could not be indexed: "+failing)
+			rel, _ := filepath.Rel(server.projectRoot, failing)
+			client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Dexter: 1 file cannot be indexed ("+rel+": disk I/O error)")
 			client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: updating the index")
 			client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: index updated (5 changed files")
 			if r, _ := server.store.LookupFunction("MyApp.Gen2", "run_v0"); len(r) != 0 {
@@ -499,11 +524,11 @@ func TestReconcilePathsReportFailuresAndProgress(t *testing.T) {
 				}
 			}
 			reindexOnce(t, server)
-			client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "all files that could not be indexed are indexed now")
+			client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "the files that could not be indexed are indexed now")
 			if r, _ := server.store.LookupFunction("MyApp.Gen2", "run_v0"); len(r) != 1 {
 				t.Errorf("the file is not indexed after its write works: %d rows", len(r))
 			}
-			if n := countMessages(client, "could not be indexed:"); n != 1 {
+			if n := countMessages(client, "cannot be indexed ("); n != 1 {
 				t.Errorf("got %d failure messages, want 1:\n%s", n, client.Dump())
 			}
 		})
@@ -540,7 +565,7 @@ func TestColdBuildFallbackShowsOneProgress(t *testing.T) {
 
 // A prune that fails keeps its files in the index. They stayed listed as
 // failures before the pass, and the pass must not drop them: before, it did,
-// and the editor heard "all files that could not be indexed are indexed now"
+// and the editor heard "the files that could not be indexed are indexed now"
 // while the stale rows stayed. The failed prune is also reported.
 func TestReport_FailedPruneKeepsFailures(t *testing.T) {
 	server, cleanup := setupTestServer(t)
@@ -557,7 +582,7 @@ func TestReport_FailedPruneKeepsFailures(t *testing.T) {
 	if err := server.RemoveFiles([]string{path}); !errors.Is(err, ErrIncomplete) {
 		t.Fatalf("removal on a full disk = %v, want ErrIncomplete", err)
 	}
-	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "could not be indexed")
+	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "cannot be indexed")
 
 	// The stale warning comes with the second failed pass in a row.
 	for i := 0; i < 2; i++ {
@@ -599,7 +624,7 @@ func TestReport_RebuildWithFailedWritesIsNotCalledComplete(t *testing.T) {
 		t.Fatalf("pass = %v, want ErrIncomplete", err)
 	}
 	got := client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "the index rebuild is complete")
-	if strings.Contains(got.Message, "works fully again") || !strings.Contains(got.Message, "1 files could not be written") {
+	if strings.Contains(got.Message, "works fully again") || !strings.Contains(got.Message, "1 file could not be written") {
 		t.Fatalf("rebuild clear message = %q", got.Message)
 	}
 }

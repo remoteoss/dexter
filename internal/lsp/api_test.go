@@ -164,9 +164,9 @@ end
 			_, err := server.RenameFunction("MyApp.Accounts", "fetch_user", "list_users")
 			return err
 		}, "already exists"},
-		{"missing function", func() error { _, err := server.RenameFunction("MyApp.Accounts", "missing", "other"); return err }, "not found"},
+		{"missing function", func() error { _, err := server.RenameFunction("MyApp.Accounts", "missing", "other"); return err }, "is not in the index"},
 		{"invalid module name", func() error { _, err := server.RenameModule("MyApp.Accounts", "my_app"); return err }, "invalid module name"},
-		{"missing module", func() error { _, err := server.RenameModule("MyApp.Missing", "MyApp.Other"); return err }, "not found"},
+		{"missing module", func() error { _, err := server.RenameModule("MyApp.Missing", "MyApp.Other"); return err }, "is not in the index"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

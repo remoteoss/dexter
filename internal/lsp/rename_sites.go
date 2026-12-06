@@ -66,7 +66,7 @@ func (s *Server) checkIndexCurrent(st *indexStaleness) error {
 		}
 		stored, err := s.store.FileMtimes(paths)
 		if err != nil {
-			return fmt.Errorf("cannot rename: the index query failed (%v); nothing was renamed", err)
+			return fmt.Errorf("cannot rename: the index query failed (%v). Rename again", err)
 		}
 		for _, p := range paths {
 			if m, ok := stored[p]; !ok || m != st.disk[p].mtime {
@@ -111,7 +111,7 @@ func (s *Server) retryWithFreshIndex(ctx context.Context, plan func() (*Workspac
 	paths := behind.paths()
 	if len(paths) > renameStaleLimit {
 		return nil, s.renameRefusal(fmt.Sprintf(
-			"Dexter: the rename was not applied, because %d files changed since Dexter indexed them; Dexter is probably still indexing a large change, such as a branch switch. No file was changed; wait for the index, then rename again.",
+			"Dexter: cannot rename: %d files changed since Dexter indexed them, probably in a large change such as a branch switch. Wait until Dexter has indexed them, then rename again.",
 			len(paths)))
 	}
 	unexplained, err := s.goneFiles(behind.disk)
@@ -127,8 +127,8 @@ func (s *Server) retryWithFreshIndex(ctx context.Context, plan func() (*Workspac
 		// rename stops once; the index no longer has them, so the next
 		// try plans from the updated index.
 		return nil, s.renameRefusal(fmt.Sprintf(
-			"Dexter: the rename was not applied, because %s is gone, and the file watcher has not reported it. No file was changed; if it was moved, rename again in a moment.",
-			s.summarize(unexplained)))
+			"Dexter: cannot rename: %s %s gone, and the file watcher has not reported it. If it was moved, wait a few seconds, then rename again.",
+			s.summarize(unexplained), isAre(len(unexplained))))
 	}
 	edit, err = plan()
 	if !errors.As(err, &behind) {
@@ -136,11 +136,11 @@ func (s *Server) retryWithFreshIndex(ctx context.Context, plan func() (*Workspac
 	}
 	if len(behind.buffers) > 0 {
 		return nil, s.renameRefusal(fmt.Sprintf(
-			"Dexter: the rename was not applied, because %s changed in this editor since it was saved, and the index has the saved lines. No file was changed; save it, then rename again.",
+			"Dexter: cannot rename: %s changed in this editor since it was saved, and the index has the saved lines. Save it, then rename again.",
 			s.summarize(behind.buffers)))
 	}
 	return nil, s.renameRefusal(fmt.Sprintf(
-		"Dexter: the rename was not applied, because the index is behind the files: %s changed since Dexter indexed it, or is gone. No file was changed; try the rename again in a moment.",
+		"Dexter: cannot rename: the index is behind the files (%s changed since Dexter indexed it, or is gone). Make sure that Dexter can read it, then rename again.",
 		s.summarize(behind.disk)))
 }
 
@@ -157,7 +157,7 @@ func (s *Server) flushForRename(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, renameFlushWait)
 	defer cancel()
 	if err := s.index.flushEvents(ctx); err != nil {
-		return s.renameRefusal("Dexter: the rename was not applied, because Dexter is still indexing a change. No file was changed; wait for the index, then rename again.")
+		return s.renameRefusal("Dexter: cannot rename: Dexter is still indexing a change. Wait a few seconds, then rename again.")
 	}
 	return nil
 }
@@ -188,8 +188,18 @@ func (s *Server) goneFiles(paths []string) ([]string, error) {
 	return unexplained, nil
 }
 
+// isAre is the verb for n subjects.
+func isAre(n int) string {
+	if n == 1 {
+		return "is"
+	}
+	return "are"
+}
+
 // renameRefusal queues msg for the requesting editor and returns it as the
-// error of the rename.
+// error of the rename. Each refusal reads "Dexter: cannot rename <what>:
+// <reason>. <next step>." The error has no "Dexter: " prefix, because an
+// error reply (also the MCP rename tool's) needs none.
 func (s *Server) renameRefusal(msg string) error {
 	s.renameNotify(notify.Error, msg)
 	return errors.New(strings.TrimPrefix(msg, "Dexter: "))
@@ -219,7 +229,7 @@ func (s *Server) reindexForRename(paths []string) error {
 	deadline := time.Now().Add(renameIndexWait)
 	for !s.index.reindexing.TryLock() {
 		if time.Now().After(deadline) {
-			return s.renameRefusal("Dexter: the rename was not applied, because Dexter is still indexing a change. No file was changed; wait for the index, then rename again.")
+			return s.renameRefusal("Dexter: cannot rename: Dexter is still indexing a change. Wait a few seconds, then rename again.")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
@@ -227,7 +237,7 @@ func (s *Server) reindexForRename(paths []string) error {
 	s.index.writes.RLock()
 	defer s.index.writes.RUnlock()
 	if s.index.unavailable {
-		return s.renameRefusal("Dexter: the rename was not applied, because the index cannot be used. No file was changed.")
+		return s.renameRefusal("Dexter: cannot rename: the index cannot be used. Run `dexter log` for details.")
 	}
 	var gone []string
 	reindex := func(p string) {
@@ -247,13 +257,13 @@ func (s *Server) reindexForRename(paths []string) error {
 	}
 	if len(gone) > 0 {
 		if err := s.store.RemoveFilesContext(s.index.work, gone); err != nil {
-			return fmt.Errorf("cannot rename: the index could not be updated (%v); nothing was renamed", err)
+			return fmt.Errorf("cannot rename: the index could not be updated (%v). Rename again", err)
 		}
 		for _, p := range gone {
 			s.index.failures.removed(p)
 		}
 	}
-	s.index.reportFileFailures()
+	s.index.reportFileFailures(s.projectRoot)
 	return nil
 }
 

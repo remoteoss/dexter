@@ -641,7 +641,7 @@ func (u *upstream) reconnect(first bool) (net.Conn, <-chan struct{}, error) {
 			u.failures = 0
 			u.connMu.Unlock()
 			if again {
-				p.showMessage(3, fmt.Sprintf("Dexter reaches the workspace daemon of %s again; the files of this project get answers again.", u.root))
+				p.showMessage(3, fmt.Sprintf("Dexter: connected to the daemon of %s again.", u.root))
 			}
 		} else {
 			log.Printf("Dexter: reconnected to the daemon of %s (log: %s)", u.root, daemonLog(u.root))

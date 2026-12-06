@@ -74,7 +74,7 @@ func TestFirstExplicitStdlibPathWinsAndOthersAreWarned(t *testing.T) {
 		t.Fatalf("the shared root changed to %v, want only [%s]", roots, firstPath)
 	}
 	got := secondClient.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "this editor sets stdlibPath to "+secondPath)
-	if !strings.Contains(got.Message, "Dexter uses "+firstPath) {
+	if !strings.Contains(got.Message, "another editor set "+firstPath+" first, and Dexter uses that one") {
 		t.Errorf("the warning does not name the root in use: %q", got.Message)
 	}
 	time.Sleep(50 * time.Millisecond)

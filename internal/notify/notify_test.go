@@ -225,3 +225,84 @@ func TestFlushWaitsForDelivery(t *testing.T) {
 		t.Fatalf("Flush returned before delivery:\n%s", client.Dump())
 	}
 }
+
+func TestCount(t *testing.T) {
+	for _, tc := range []struct {
+		n    int
+		want string
+	}{{0, "0 files"}, {1, "1 file"}, {2, "2 files"}} {
+		if got := notify.Count(tc.n, "file", "files"); got != tc.want {
+			t.Errorf("Count(%d) = %q, want %q", tc.n, got, tc.want)
+		}
+	}
+	if got := notify.Duration(time.Minute); got != "1 minute" {
+		t.Errorf("Duration(1m) = %q", got)
+	}
+	if got := notify.Duration(30 * time.Second); got != "30 seconds" {
+		t.Errorf("Duration(30s) = %q", got)
+	}
+}
+
+// A panic in one request ends with the request. The editors that are attached
+// see it once; an editor that attaches later, perhaps hours later, must not
+// get a red popup for it. A panic in background work stays and is replayed,
+// because that work can be incomplete after it.
+func TestRequestPanicIsNotReplayedToLaterEditors(t *testing.T) {
+	r := quiet(notify.New())
+	now := notifytest.New()
+	defer r.Attach(now, false)()
+	r.Panicked(notify.RequestKind, "hover", "boom", nil)
+	got := now.WaitMessage(t, wait, protocol.MessageTypeError, "Dexter: internal error in hover (boom). Dexter continues.")
+	if !strings.Contains(got.Message, "`dexter log`") || strings.Contains(got.Message, "incomplete") {
+		t.Errorf("request panic message = %q", got.Message)
+	}
+	r.Panicked("index", "the background index pass", "bad", nil)
+	now.WaitMessage(t, wait, protocol.MessageTypeError, "the background index pass (bad)")
+
+	later := notifytest.New()
+	defer r.Attach(later, false)()
+	later.WaitMessage(t, wait, protocol.MessageTypeError, "the background index pass (bad)")
+	time.Sleep(20 * time.Millisecond)
+	for _, m := range later.Messages() {
+		if strings.Contains(m.Message, "hover") {
+			t.Errorf("a later editor got the request panic: %q", m.Message)
+		}
+	}
+	if !r.Active(notify.InternalPrefix + notify.RequestKind) {
+		t.Error("the request panic is not in the status")
+	}
+}
+
+// The start and the end of work that a Task shows go as messages only to
+// editors without work-done progress; the others see the progress.
+func TestProgressFallbackConditionSkipsProgressEditors(t *testing.T) {
+	r := quiet(notify.New())
+	progress := notifytest.New()
+	defer r.Attach(progress, true)()
+	plain := notifytest.New()
+	defer r.Attach(plain, false)()
+
+	r.SetWith("index.build", notify.Info, "Dexter: building", notify.SetOptions{ProgressFallback: true})
+	task := r.Begin("index.build", "Dexter: building the index", "", false)
+	task.End("Dexter: built")
+	r.Clear("index.build", "Dexter: built")
+
+	plain.WaitMessage(t, wait, protocol.MessageTypeInfo, "Dexter: built")
+	progress.WaitFor(t, wait, "progress end", func(e notifytest.Event) bool {
+		return e.Method == protocol.MethodProgress && e.Kind == "end"
+	})
+	if n := len(plain.Messages()); n != 2 {
+		t.Errorf("an editor without progress got %d messages, want 2:\n%s", n, plain.Dump())
+	}
+	if n := len(progress.Messages()); n != 0 {
+		t.Errorf("an editor with progress got %d messages, want 0:\n%s", n, progress.Dump())
+	}
+
+	r.SetWith("index.build", notify.Info, "Dexter: building again", notify.SetOptions{ProgressFallback: true})
+	late := notifytest.New()
+	defer r.Attach(late, true)()
+	time.Sleep(20 * time.Millisecond)
+	if n := len(late.Messages()); n != 0 {
+		t.Errorf("a progress editor that attached later got %d messages:\n%s", n, late.Dump())
+	}
+}

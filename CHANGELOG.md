@@ -32,6 +32,7 @@
 - **Navigation agrees across the editor, the CLI, and MCP** — a definition inside a `quote` is no longer part of the module that holds the quote, `@derive` is an implementation, incoming calls use the same sites as references, and workspace symbols show the functions that `use` injects
 - **The index gives free space back** — after a large reindex, the daemon returns free pages to the disk in small steps. Before, an index could stay at twice the size of its data
 - **File watching recovers without full reindexes** — a folder that the system does not let Dexter watch is tracked and tried again, and Dexter does not scan the full tree on a timer. Dexter also finds Elixir and `mix` from mise, asdf, and Homebrew when an editor starts it with a short `PATH`
+- **Messages say what happened and what to do** — CLI, editor, and MCP messages are shorter, name a next step that works, and point to `dexter log` for details. Paths are relative to the project. The CLI uses one style (`error:`, `warning:`, `note:`, `hint:`), and `--quiet` also hides the note about old indexes. `dexter reindex` refuses a path that Dexter does not index (for example in `_build`) instead of reporting success. MCP answers tell the agent which tool or argument to use next, and an explicit `project` works in any session
 
 ### Fixed
 

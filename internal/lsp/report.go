@@ -84,7 +84,7 @@ func (f *fileFailures) fail(path string, err error) {
 	if _, ok := f.paths[path]; !ok {
 		f.changed.Store(true)
 	}
-	f.paths[path] = err.Error()
+	f.paths[path] = pathlessError(path, err)
 	f.count.Store(int32(len(f.paths)))
 }
 
@@ -160,7 +160,37 @@ func (b *buildFailures) add(path string, err error) {
 	if b.paths == nil {
 		b.paths = make(map[string]string)
 	}
-	b.paths[path] = err.Error()
+	b.paths[path] = pathlessError(path, err)
+}
+
+// pathlessError is the text of err without path, which the message names
+// already: "permission denied", not "open /p/lib/a.ex: permission denied".
+func pathlessError(path string, err error) string {
+	var pe *fs.PathError
+	if errors.As(err, &pe) {
+		return pe.Err.Error()
+	}
+	text := strings.ReplaceAll(err.Error(), path+": ", "")
+	return strings.ReplaceAll(text, path, filepath.Base(path))
+}
+
+// relPaths returns paths relative to root when they are below it.
+func relPaths(root string, paths []string) []string {
+	out := make([]string, len(paths))
+	for i, p := range paths {
+		out[i] = relPath(root, p)
+	}
+	return out
+}
+
+// relPath is path relative to root when it is below root.
+func relPath(root, path string) string {
+	if root != "" {
+		if rel, err := filepath.Rel(root, path); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			return rel
+		}
+	}
+	return path
 }
 
 // retain drops failures for files that a full walk did not see: they are gone
@@ -183,7 +213,7 @@ func (f *fileFailures) retain(seen map[string]struct{}) {
 // reportFileFailures tells the user when the set of failed files changed since
 // the last report. When it did not change, which is the usual case, it costs
 // one atomic load.
-func (c *IndexCoordinator) reportFileFailures() {
+func (c *IndexCoordinator) reportFileFailures(root string) {
 	f := &c.failures
 	if !f.changed.Load() {
 		return
@@ -205,16 +235,16 @@ func (c *IndexCoordinator) reportFileFailures() {
 	f.mu.Unlock()
 
 	if len(paths) == 0 {
-		c.reporter.Clear(CondIndexFiles, "Dexter: all files that could not be indexed are indexed now.")
+		c.reporter.Clear(CondIndexFiles, "Dexter: the files that could not be indexed are indexed now.")
 		return
 	}
-	noun := "files"
+	their, they := "their", "they change"
 	if len(paths) == 1 {
-		noun = "file"
+		their, they = "its", "it changes"
 	}
 	c.reporter.Set(CondIndexFiles, notify.Warning, fmt.Sprintf(
-		"Dexter: %d %s could not be indexed: %s (%s); see the log. Navigation does not find their definitions until Dexter can index them. Dexter tries again when they change.",
-		len(paths), noun, notify.Summarize(paths), firstErr))
+		"Dexter: %s cannot be indexed (%s: %s). Navigation does not find %s definitions. Dexter tries again when %s; run `dexter log` for details.",
+		notify.Count(len(paths), "file", "files"), notify.Summarize(relPaths(root, paths)), firstErr, their, they))
 }
 
 // beginIndexBuild tells the user that an empty index is being built. A rebuild
@@ -231,7 +261,10 @@ func (s *Server) beginIndexBuild() *notify.Task {
 	if !first {
 		return nil
 	}
-	r.Set(CondIndexBuild, notify.Info, "Dexter: building the index for the first time; go-to-definition will be available shortly.")
+	// The progress shows the build in an editor that supports it; the
+	// condition, and its clear, are for the others and for the CLI.
+	r.SetWith(CondIndexBuild, notify.Info, "Dexter: building the index for the first time; go-to-definition will be available shortly.",
+		notify.SetOptions{ProgressFallback: true})
 	return r.Begin(CondIndexBuild, "Dexter: building the index", "parsing every Elixir file in the project", false)
 }
 
@@ -243,14 +276,14 @@ func (s *Server) indexBuildFailedUnindexed(task *notify.Task, err error) {
 	r.Clear(CondIndexBuild, "")
 	r.Clear(CondIndexRebuild, "")
 	r.Set(CondIndexUnavailable, notify.Error, fmt.Sprintf(
-		"Dexter: the index could not be completed (%v), so navigation, references, and completion from the index do not work. Close the editors on this project, run `dexter init --force` in the project root, then open the editor again. If it happens again, please report it.", err))
+		"Dexter: the index could not be completed (%v), so navigation, references, and completion do not work. Close your editors, run `dexter init --force` in the project, and open them again. If it happens again, please report it.", err))
 }
 
 // indexBuildFellBack tells the user that the fast build failed and the slow
 // path is used.
 func (s *Server) indexBuildFellBack(err error) {
 	s.index.reporter.Set(CondIndexFallback, notify.Warning, fmt.Sprintf(
-		"Dexter: the fast index build failed (%v). Dexter now indexes the files one by one, which is slower; navigation is limited until it ends. See the log for details.", err))
+		"Dexter: the fast index build failed (%v), so Dexter indexes the files one by one, which is slower. Navigation is limited until it ends; run `dexter log` for details.", err))
 }
 
 // finishReindex ends the reports of one full-or-incremental pass. The clear
@@ -259,11 +292,13 @@ func (s *Server) indexBuildFellBack(err error) {
 // that follows names the files.
 func (s *Server) finishReindex(task *notify.Task, files, failed int, elapsed time.Duration) {
 	r := s.index.reporter
-	built := fmt.Sprintf("Dexter: index built (%d files in %s).", files, elapsed)
-	rebuilt := fmt.Sprintf("Dexter: the index rebuild is complete (%d files in %s); navigation works fully again.", files, elapsed)
+	count := notify.Count(files, "file", "files")
+	built := fmt.Sprintf("Dexter: index built (%s in %s).", count, elapsed)
+	rebuilt := fmt.Sprintf("Dexter: the index rebuild is complete (%s in %s); navigation works fully again.", count, elapsed)
 	if failed > 0 {
-		built = fmt.Sprintf("Dexter: index built (%d files in %s); %d files could not be written.", files, elapsed, failed)
-		rebuilt = fmt.Sprintf("Dexter: the index rebuild is complete (%d files in %s), but %d files could not be written; Dexter tries them again.", files, elapsed, failed)
+		notWritten := notify.Count(failed, "file", "files")
+		built = fmt.Sprintf("Dexter: index built (%s in %s); %s could not be written.", count, elapsed, notWritten)
+		rebuilt = fmt.Sprintf("Dexter: the index rebuild is complete (%s in %s), but %s could not be written; Dexter tries again.", count, elapsed, notWritten)
 	}
 	task.End(built)
 	r.Clear(CondIndexFallback, "")
@@ -272,7 +307,7 @@ func (s *Server) finishReindex(task *notify.Task, files, failed int, elapsed tim
 	} else {
 		r.Clear(CondIndexBuild, built)
 	}
-	s.index.reportFileFailures()
+	s.index.reportFileFailures(s.projectRoot)
 }
 
 // reportStale tells the user that a pass could not walk or prune, and why.
@@ -318,19 +353,19 @@ func (p *reconcileProgress) file() {
 	}
 	if p.task == nil {
 		p.task = p.reporter.Begin("index.reconcile", "Dexter: updating the index",
-			fmt.Sprintf("%d changed files so far", p.files), true)
+			notify.Count(p.files, "changed file", "changed files")+" so far", true)
 		p.last = time.Now()
 		return
 	}
 	if p.files%100 == 0 && time.Since(p.last) >= time.Second {
 		p.last = time.Now()
-		p.task.Report(fmt.Sprintf("%d changed files so far", p.files), -1)
+		p.task.Report(notify.Count(p.files, "changed file", "changed files")+" so far", -1)
 	}
 }
 
 func (p *reconcileProgress) end(elapsed time.Duration) {
 	if p.task != nil {
-		p.task.End(fmt.Sprintf("Dexter: index updated (%d changed files in %s).", p.files, elapsed))
+		p.task.End(fmt.Sprintf("Dexter: index updated (%s in %s).", notify.Count(p.files, "changed file", "changed files"), elapsed))
 	}
 }
 
@@ -344,13 +379,18 @@ func (s *Server) ReportStdlib() {
 		r.Clear(condStdlib, fmt.Sprintf("Dexter: found the Elixir standard library at %s; navigation into it works now.", root))
 		return
 	}
-	r.Set(condStdlib, notify.Warning, "Dexter: could not find the Elixir standard library, so standard library modules (Enum, String, and so on) do not resolve. Make sure that the Elixir version in .tool-versions or mise.toml is installed (for example `mise install`), or set DEXTER_ELIXIR_LIB_ROOT or the stdlibPath initialization option. Then restart the editor. When an editor connects, Dexter looks again if a version file (.tool-versions, mise.toml) changed or if 5 minutes passed since it last looked. To make it look at once, or to use a changed DEXTER_ELIXIR_LIB_ROOT, run `dexter stop` in the project directory before you restart the editor.")
+	r.Set(condStdlib, notify.Warning, "Dexter: cannot find the Elixir standard library, so Enum, String, and other stdlib modules do not resolve. Install the project's Elixir (`mise install`) or set the stdlibPath option. Then "+restartSteps)
 }
 
 // mixMissingMessage tells one editor that its session has no mix binary. Each
 // session finds mix for itself and uses it for its own formatting, so the
 // report goes to that editor only.
-const mixMissingMessage = "Dexter: could not find the `mix` binary, so formatting does not work in this editor. Install the Elixir version of this project (for example `mise install`), then restart the editor: Dexter looks for mix again when an editor connects. If mix is only on the PATH of the editor, also run `dexter stop` in the project directory first, because the Dexter daemon keeps the PATH that it started with."
+const mixMissingMessage = "Dexter: cannot find `mix`, so formatting does not work in this editor. Install the project's Elixir (`mise install`). Then " + restartSteps
+
+// restartSteps restart the workspace daemon, which keeps the environment and
+// the standard library that it started with. A plain `dexter stop` refuses
+// while an editor is attached, so the editors close first.
+const restartSteps = "close your editors, run `dexter stop` in the project, and open them again."
 
 // otpMismatchRetry is how long a build root whose BEAM failed with an OTP
 // mismatch uses mix format before Dexter tries the BEAM again, when nothing
@@ -534,8 +574,8 @@ func (s *Server) rememberBeamFailure(buildRoot string, bp *beamProcess, otp bool
 		o.mu.Unlock()
 	}
 	r.Set(beamStartKey(key), notify.Warning, fmt.Sprintf(
-		"Dexter: the persistent formatter BEAM for %s cannot start with the Elixir install of %s (%s); see the log for its output. Formatting uses the slower `mix format` fallback, and the completion and hover of Erlang modules and generated functions are limited. Dexter tries again when the Elixir or Erlang install, mix.exs, mix.lock, or the compiled files in _build change, when an editor connects, or after at most %s.",
-		buildRoot, s.mixBin, reason, beamStartRetryMax))
+		"Dexter: the fast formatter cannot start in %s (%s). Dexter uses the slower `mix format`; hover and completion for Erlang and generated functions are limited. Run `dexter log` for details. Dexter tries again after a compile, or within %s.",
+		s.rootWords(buildRoot), reason, notify.Duration(beamStartRetryMax)))
 }
 
 // beamFailureHolds reports whether the BEAM of buildRoot, with the mix of this
@@ -574,7 +614,7 @@ func (s *Server) beamStarted(buildRoot string) {
 		delete(f.keys, key)
 	}
 	f.mu.Unlock()
-	s.index.reporter.Clear(beamStartKey(key), fmt.Sprintf("Dexter: the persistent formatter BEAM for %s starts again.", buildRoot))
+	s.index.reporter.Clear(beamStartKey(key), fmt.Sprintf("Dexter: the fast formatter starts again in %s.", s.rootWords(buildRoot)))
 }
 
 // otpOutcomes is the last mix format fallback outcome of each Mix project on a
@@ -605,6 +645,7 @@ func (s *Server) reportBeamOTP(buildRoot, mixRoot string, err error) {
 	if !s.beamFailureHolds(buildRoot, true) {
 		return
 	}
+	fix := otpFix()
 
 	o := &s.index.otp
 	o.mu.Lock()
@@ -635,8 +676,8 @@ func (s *Server) reportBeamOTP(buildRoot, mixRoot string, err error) {
 	switch {
 	case anyWorks:
 		s.index.reporter.Set(key, notify.Warning, fmt.Sprintf(
-			"Dexter: Elixir/OTP version mismatch in %s: the Elixir install of this project was compiled for a newer OTP version than the one that runs, so the fast persistent formatter cannot start. Formatting still works through the slower `mix format` fallback. To fix it, update Erlang to match, or switch to an Elixir build that targets your current OTP (for example elixir@...-otp-27). Dexter tries the fast formatter again when the Elixir install or the _build directory changes, or after %s.",
-			buildRoot, otpMismatchRetry))
+			"Dexter: Elixir in %s needs a newer Erlang/OTP, so the fast formatter cannot start; formatting uses the slower `mix format`. %s",
+			s.rootWords(buildRoot), fix))
 	case known:
 		s.index.reporter.Clear(key, "")
 	}
@@ -658,18 +699,18 @@ func (s *Server) reportBeamFormatWorks(mixRoot, buildRoot string) {
 	otpCleared := r.Clear(condOTP+":"+buildRoot, "")
 	o.mu.Unlock()
 	if otpCleared {
-		r.Notify(notify.Info, fmt.Sprintf("Dexter: the fast persistent formatter works again in %s.", buildRoot))
+		r.Notify(notify.Info, fmt.Sprintf("Dexter: the fast formatter works again in %s.", s.rootWords(buildRoot)))
 		return
 	}
 	if formatter {
-		r.Notify(notify.Info, fmt.Sprintf("Dexter: formatting works again in %s.", mixRoot))
+		r.Notify(notify.Info, fmt.Sprintf("Dexter: formatting works again in %s.", s.rootWords(mixRoot)))
 	}
 }
 
 // reportMixFormatWorks clears the report that formatting does not work in
 // mixRoot after a mix format succeeded there.
 func (s *Server) reportMixFormatWorks(mixRoot string) {
-	s.index.reporter.Clear(condFormatter+":"+mixRoot, fmt.Sprintf("Dexter: formatting works again in %s.", mixRoot))
+	s.index.reporter.Clear(condFormatter+":"+mixRoot, fmt.Sprintf("Dexter: formatting works again in %s.", s.rootWords(mixRoot)))
 }
 
 // reportFormatFailure tells the user that formatting cannot run in one Mix
@@ -681,7 +722,7 @@ func (s *Server) reportFormatFailure(mixRoot string, err error, stderr string) {
 	}
 	if isOTPMismatch(stderr) {
 		s.index.reporter.Set(condFormatter+":"+mixRoot, notify.Error, fmt.Sprintf(
-			"Dexter: formatting does not work in %s: Elixir/OTP version mismatch. The Elixir install of this project was compiled for a newer OTP version than the one that runs. Update Erlang to match, or switch to an Elixir build that targets your current OTP (for example elixir@...-otp-27).", mixRoot))
+			"Dexter: formatting does not work in %s: its Elixir needs a newer Erlang/OTP. %s", s.rootWords(mixRoot), otpFix()))
 		return
 	}
 	detail := err.Error()
@@ -689,7 +730,7 @@ func (s *Server) reportFormatFailure(mixRoot string, err error, stderr string) {
 		detail = line
 	}
 	s.index.reporter.Set(condFormatter+":"+mixRoot, notify.Warning, fmt.Sprintf(
-		"Dexter: formatting does not work in %s: `mix format` failed (%s). See the log for the full output. Make sure that the project compiles and that its formatter plugins are installed (`mix deps.get`).", mixRoot, detail))
+		"Dexter: formatting does not work in %s: `mix format` failed (%s). Make sure that the project compiles and its formatter plugins are installed (`mix deps.get`); run `dexter log` for details.", s.rootWords(mixRoot), detail))
 }
 
 // isUserCodeFormatError reports whether mix format failed because of the code
@@ -733,7 +774,7 @@ func (f *renameFailures) add(path string, err error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.paths) == 0 {
-		f.first = err.Error()
+		f.first = errText(err)
 	}
 	f.paths = append(f.paths, path)
 }
@@ -756,15 +797,38 @@ func (f *renameFailures) message() string {
 		return ""
 	}
 	sort.Strings(paths)
-	msg := fmt.Sprintf(
-		"Dexter: the rename could not change %d files: %s (%s). These files still use the old name",
-		len(paths), notify.Summarize(paths), first)
-	if changed > 0 {
-		msg += fmt.Sprintf("; the other %d files on disk have the new name", changed)
+	they, use, them := "They", "use", "them"
+	if len(paths) == 1 {
+		they, use, them = "It", "uses", "it"
 	}
-	msg += ". See the log, then fix them by hand or undo the rename."
+	msg := fmt.Sprintf(
+		"Dexter: the rename could not change %s: %s (%s). %s still %s the old name",
+		notify.Count(len(paths), "file", "files"), notify.Summarize(paths), first, they, use)
+	switch {
+	case changed == 1:
+		msg += "; the other file has the new name"
+	case changed > 1:
+		msg += fmt.Sprintf("; the other %d files have the new name", changed)
+	}
+	msg += fmt.Sprintf(". Fix %s by hand or undo the rename; run `dexter log` for details.", them)
 	for _, n := range notes {
 		msg += " " + n + "."
 	}
 	return msg
+}
+
+// rootWords names a project directory for the user: "this project" for the
+// project root, else its path relative to the root ("apps/web").
+func (s *Server) rootWords(dir string) string {
+	if s.projectRoot != "" && filepath.Clean(dir) == filepath.Clean(s.projectRoot) {
+		return "this project"
+	}
+	return relPath(s.projectRoot, dir)
+}
+
+// otpFix is the advice for an Elixir install that needs a newer Erlang/OTP
+// than the one that runs. The error does not name the OTP, and starting erl
+// to ask would cost a BEAM start, so the mise hint keeps a placeholder.
+func otpFix() string {
+	return "Update Erlang, or use an Elixir build for your OTP (mise: `elixir@<version>-otp-<your OTP>`)."
 }

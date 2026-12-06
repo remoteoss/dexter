@@ -108,7 +108,21 @@ type Reporter struct {
 
 type entry struct {
 	Condition
-	seq uint64
+	opts SetOptions
+	seq  uint64
+}
+
+// SetOptions changes who sees a condition. The zero value shows it to every
+// attached editor and to each editor that attaches later.
+type SetOptions struct {
+	// ProgressFallback shows the condition, and its Clear message, only to
+	// editors without work-done progress. Use it for the start and the end of
+	// long work that a Task already shows to the other editors.
+	ProgressFallback bool
+	// NoReplay shows the condition only to the editors that are attached
+	// now: an editor that attaches later does not get it. It is still active,
+	// so a status request lists it.
+	NoReplay bool
 }
 
 // New returns a Reporter that logs through the standard logger.
@@ -156,6 +170,11 @@ func (r *Reporter) logLine(format string, args ...any) {
 // message, which later editors see: this keeps a count that changes from
 // sending a message each time.
 func (r *Reporter) Set(key string, sev Severity, message string) {
+	r.SetWith(key, sev, message, SetOptions{})
+}
+
+// SetWith is Set with options that change who sees the condition.
+func (r *Reporter) SetWith(key string, sev Severity, message string, opts SetOptions) {
 	if r == nil {
 		return
 	}
@@ -166,9 +185,9 @@ func (r *Reporter) Set(key string, sev Severity, message string) {
 		return
 	}
 	r.seq++
-	r.conds[key] = &entry{Condition: Condition{Key: key, Severity: sev, Message: message}, seq: r.seq}
+	r.conds[key] = &entry{Condition: Condition{Key: key, Severity: sev, Message: message}, opts: opts, seq: r.seq}
 	r.log(sev, message)
-	r.broadcast(op{kind: opShow, sev: sev, message: message})
+	r.broadcast(op{kind: opShow, sev: sev, message: message, fallbackOnly: opts.ProgressFallback})
 }
 
 // Clear ends an active condition. A message that is not empty tells the user
@@ -180,13 +199,14 @@ func (r *Reporter) Clear(key, message string) bool {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.conds[key]; !ok {
+	e, ok := r.conds[key]
+	if !ok {
 		return false
 	}
 	delete(r.conds, key)
 	if message != "" {
 		r.log(Info, message)
-		r.broadcast(op{kind: opShow, sev: Info, message: message})
+		r.broadcast(op{kind: opShow, sev: Info, message: message, fallbackOnly: e.opts.ProgressFallback})
 	}
 	return true
 }
@@ -370,7 +390,10 @@ func (r *Reporter) Attach(client protocol.Client, progress bool) (detach func())
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].seq < entries[j].seq })
 	for _, e := range entries {
-		s.enqueue(op{kind: opShow, sev: e.Severity, message: e.Message})
+		if e.opts.NoReplay {
+			continue
+		}
+		s.enqueue(op{kind: opShow, sev: e.Severity, message: e.Message, fallbackOnly: e.opts.ProgressFallback})
 	}
 	tasks := make([]*Task, 0, len(r.tasks))
 	for _, t := range r.tasks {
@@ -413,6 +436,8 @@ type op struct {
 	title    string
 	percent  int
 	fallback bool
+	// fallbackOnly is a message for editors without work-done progress.
+	fallbackOnly bool
 }
 
 // sink delivers reports to one editor in order.
@@ -494,6 +519,9 @@ func (s *sink) deliver(o op) {
 	defer cancel()
 	switch o.kind {
 	case opShow:
+		if o.fallbackOnly && s.progress {
+			return
+		}
 		Show(ctx, s.client, o.sev, o.message)
 	case opBegin:
 		if s.progress {
@@ -559,8 +587,9 @@ const InternalPrefix = "internal."
 // stop a daemon that serves every editor of a workspace. It must be deferred
 // directly: `defer reporter.Recover("index", "the background index pass")`.
 // The panic and its stack go to the log, and the condition "internal.<kind>"
-// tells every attached editor, once per kind. then runs after a panic, for
-// example to put the work in a known state again. A nil Reporter only logs.
+// tells the attached editors, once per kind (see Panicked). then runs after a
+// panic, for example to put the work in a known state again. A nil Reporter
+// only logs.
 func (r *Reporter) Recover(kind, what string, then ...func(value any)) {
 	value := recover()
 	if value == nil {
@@ -572,15 +601,55 @@ func (r *Reporter) Recover(kind, what string, then ...func(value any)) {
 	}
 }
 
-// Panicked reports a panic that the caller recovered itself.
+// RequestKind is the kind of a panic in the work of one request. The request
+// fails, but nothing stays wrong after it.
+const RequestKind = "request"
+
+// reportPanic is the end of each internal error message.
+const reportPanic = " Please report it with the output of `dexter log`: https://github.com/remoteoss/dexter/issues"
+
+// Panicked reports a panic that the caller recovered itself. what names the
+// work in words for the user ("hover", "the background index pass").
+//
+// A panic in background work sets "internal.<kind>", which stays until the
+// daemon restarts, because that work can be incomplete after it. A panic in a
+// request (RequestKind) ends with the request: the editors that are attached
+// now see it once, and an editor that attaches later does not.
 func (r *Reporter) Panicked(kind, what string, value any, stack []byte) {
 	log.Printf("Error: panic in %s: %v\n%s", what, value, stack)
 	if r == nil {
 		return
 	}
+	if kind == RequestKind {
+		r.SetWith(InternalPrefix+kind, Error, fmt.Sprintf(
+			"Dexter: internal error in %s (%v). Dexter continues.%s", what, value, reportPanic),
+			SetOptions{NoReplay: true})
+		return
+	}
 	r.Set(InternalPrefix+kind, Error, fmt.Sprintf(
-		"Dexter: an internal error occurred in %s (%v). Dexter continues to run, but this part of it can be incomplete until the next restart of the daemon. The error and its stack are in the daemon log; please report it at https://github.com/remoteoss/dexter/issues.",
-		what, value))
+		"Dexter: internal error in %s (%v). Dexter continues, but this part can stay incomplete until Dexter restarts.%s",
+		what, value, reportPanic))
+}
+
+// Count writes n with the singular or the plural noun: "1 file", "3 files".
+func Count(n int, singular, plural string) string {
+	if n == 1 {
+		return "1 " + singular
+	}
+	return fmt.Sprintf("%d %s", n, plural)
+}
+
+// Duration writes d for the user: "30 seconds", "1 minute", "10 minutes". A
+// duration that is not a whole number of seconds keeps Go's form.
+func Duration(d time.Duration) string {
+	switch {
+	case d >= time.Minute && d%time.Minute == 0:
+		return Count(int(d/time.Minute), "minute", "minutes")
+	case d >= time.Second && d%time.Second == 0:
+		return Count(int(d/time.Second), "second", "seconds")
+	default:
+		return d.String()
+	}
 }
 
 // Summarize writes a list of paths the way a message to the user needs it:

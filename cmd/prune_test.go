@@ -51,7 +51,7 @@ func TestPruneListsAndDeletesOldIndexes(t *testing.T) {
 	home, ws, shop := pruneTree(t)
 
 	var out bytes.Buffer
-	if err := cmdPrune(filepath.Join(shop, "lib"), false, &out); err != nil {
+	if err := cmdPrune(filepath.Join(shop, "lib"), false, &out, &out); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{store.DBDir(ws) + " (3 MB)", store.DBDir(filepath.Join(home, "code")) + " (1 MB)", "dexter prune --delete"} {
@@ -67,7 +67,7 @@ func TestPruneListsAndDeletesOldIndexes(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := cmdPrune(shop, true, &out); err != nil {
+	if err := cmdPrune(shop, true, &out, &out); err != nil {
 		t.Fatalf("prune --delete: %v\n%s", err, out.String())
 	}
 	for _, dir := range []string{ws, filepath.Join(home, "code")} {
@@ -87,7 +87,7 @@ func TestPruneListsAndDeletesOldIndexes(t *testing.T) {
 func TestPruneAtAContainerRoot(t *testing.T) {
 	_, ws, _ := pruneTree(t)
 	var out bytes.Buffer
-	if err := cmdPrune(ws, false, &out); err != nil {
+	if err := cmdPrune(ws, false, &out, &out); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), store.DBDir(ws)+" (3 MB)") {
@@ -105,12 +105,13 @@ func TestPruneSkipsAnIndexThatADaemonUses(t *testing.T) {
 	defer func() { _ = ownership.Release() }()
 
 	var out bytes.Buffer
-	err = cmdPrune(shop, true, &out)
+	var warn bytes.Buffer
+	err = cmdPrune(shop, true, &out, &warn)
 	if err == nil || !strings.Contains(err.Error(), "1 of 2") {
 		t.Errorf("prune --delete = %v, want 1 of 2 not deleted", err)
 	}
-	if !strings.Contains(out.String(), "Skipped "+store.DBDir(ws)+": a Dexter daemon uses it") {
-		t.Errorf("output does not say why it skipped:\n%s", out.String())
+	if !strings.Contains(warn.String(), "warning: skipped "+store.DBDir(ws)+": a Dexter daemon uses it") {
+		t.Errorf("warnings do not say why it skipped:\n%s", warn.String())
 	}
 	if !store.HasIndex(ws) {
 		t.Error("an index that a daemon uses was deleted")

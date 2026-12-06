@@ -243,9 +243,14 @@ func TestProxyAnswersInitializeWhenTheWorkspaceIsHeld(t *testing.T) {
 	if !errors.As(err, &startup) {
 		t.Fatalf("ProxyLSP error = %v, want *LSPStartupError", err)
 	}
-	assertStartupFailureAnswer(t, out.Bytes(), "not serving its daemon socket")
+	assertStartupFailureAnswer(t, out.Bytes(), "probably `dexter init`, holds the project")
 	if !strings.Contains(startup.Message, "Wait until it finishes, then restart this editor") {
 		t.Errorf("message does not say what to do: %q", startup.Message)
+	}
+	// stop --force finds daemons by their command line; it cannot stop the
+	// process that holds the project here.
+	if strings.Contains(startup.Message, "stop --force") {
+		t.Errorf("message advises a stop that does nothing here: %q", startup.Message)
 	}
 }
 
@@ -304,12 +309,12 @@ func TestExplainStartupFailureSaysWhatToDo(t *testing.T) {
 		{
 			name: "daemon newer",
 			err:  &IncompatibleDaemonError{DaemonContract: ContractVersion + 1, DaemonPID: 42},
-			want: []string{"this editor started an older Dexter build", "Restart this editor so that it starts the current dexter binary"},
+			want: []string{"this editor started Dexter", "older than the daemon", "Restart this editor so that it starts the newer dexter binary"},
 		},
 		{
 			name: "daemon older and stuck",
 			err:  errors.Join(&IncompatibleDaemonError{DaemonContract: ContractVersion - 1, DaemonPID: 42, ClientNewer: true}, errors.New("daemon pid 42 did not exit")),
-			want: []string{"an older Dexter daemon (pid 42", "could not be replaced", "dexter stop --force"},
+			want: []string{"an older Dexter daemon (pid 42) serves the project and could not be replaced (daemon pid 42 did not exit)", "dexter stop --force"},
 		},
 		{
 			name: "root spelling",
@@ -324,6 +329,12 @@ func TestExplainStartupFailureSaysWhatToDo(t *testing.T) {
 				if !strings.Contains(got, want) {
 					t.Errorf("message %q does not contain %q", got, want)
 				}
+			}
+			if strings.Contains(got, "contract") {
+				t.Errorf("message %q names contract numbers", got)
+			}
+			if n := strings.Count(got, "stop --force"); n > 1 {
+				t.Errorf("message %q gives the stop --force advice %d times", got, n)
 			}
 		})
 	}

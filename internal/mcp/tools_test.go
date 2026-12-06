@@ -134,7 +134,7 @@ func TestReferencesTool(t *testing.T) {
 	e := setupProject(t)
 	out := e.callTool("dexter_references", map[string]any{"module": "MyApp.Accounts", "function": "fetch_user"})
 	wantContains(t, out,
-		"reference(s) to MyApp.Accounts.fetch_user",
+		"2 references to MyApp.Accounts.fetch_user",
 		"lib/my_app/worker.ex",
 		"MyApp.Accounts.fetch_user(1)",
 		"MyApp.Accounts.fetch_user(2)",
@@ -166,7 +166,9 @@ func TestReferencesTool_Truncation(t *testing.T) {
 	e.indexFile("lib/my_app/spammy.ex", b.String())
 
 	out := e.callTool("dexter_references", map[string]any{"module": "MyApp.Accounts", "function": "list_users"})
-	wantContains(t, out, "more reference(s) not shown")
+	wantContains(t, out, "... and 21 more references not shown.")
+	// A function search cannot be narrowed further.
+	wantNotContains(t, out, "Pass function")
 }
 
 func TestModuleAPITool(t *testing.T) {
@@ -368,13 +370,15 @@ func TestToolNotesIndexStillBuilding(t *testing.T) {
 // tool answer so the agent does not take an incomplete answer as complete.
 func TestToolNotesDegradedIndex(t *testing.T) {
 	e := setupProject(t)
-	e.rt.Reporter().Set(lsp.CondIndexFiles, notify.Warning, "Dexter: 2 files could not be indexed: a.ex, b.ex (permission denied).")
+	e.rt.Reporter().Set(lsp.CondIndexFiles, notify.Warning, "Dexter: 2 files cannot be indexed (lib/a.ex and 1 more: permission denied). Navigation does not find their definitions. Dexter tries again when they change; run `dexter log` for details.")
 	out := e.callTool("dexter_search", map[string]any{"query": "fetch_user"})
-	wantContains(t, out, "MyApp.Accounts.fetch_user/1", "Note (warning): 2 files could not be indexed")
+	// The editor's text is short and has relative paths, so the agent gets it.
+	wantContains(t, out, "MyApp.Accounts.fetch_user/1", "2 files cannot be indexed (lib/a.ex and 1 more: permission denied)")
+	wantNotContains(t, out, "Dexter: 2 files")
 
 	// The workspace tool lists every active condition itself.
 	out = e.callTool("dexter_workspace", nil)
-	wantContains(t, out, "Workspace conditions:", "warning: 2 files could not be indexed")
+	wantContains(t, out, "Workspace conditions:", "2 files cannot be indexed (lib/a.ex and 1 more")
 }
 
 // Regression: a call written through an alias that a `__using__` block
@@ -451,6 +455,9 @@ func TestNotFoundNamesReindexOnlyWithoutWatching(t *testing.T) {
 		e.callTool("dexter_definition", map[string]any{"module": "MyApp.Accounts", "function": "missing"}),
 		e.callTool("dexter_module_api", map[string]any{"module": "MyApp.Missing"}),
 		e.callTool("dexter_references", map[string]any{"module": "MyApp.Missing", "function": "missing"}),
+		e.callTool("dexter_search", map[string]any{"query": "zzz_nothing_matches"}),
+		e.callTool("dexter_implementations", map[string]any{"module": "MyApp.Missing"}),
+		e.callTool("dexter_implementations", map[string]any{"module": "MyApp.Accounts"}),
 	} {
 		// The test runtime does not watch files.
 		wantContains(t, out, "File watching is not active, so call dexter_reindex after changing files.")
@@ -492,13 +499,111 @@ func TestNotFoundWaitIsBounded(t *testing.T) {
 	t.Cleanup(func() { settleWait = old })
 	h := NewHandler(rt, rt.LanguageServices())
 
-	start := time.Now()
-	out, err := h.Call(context.Background(), "dexter_definition", json.RawMessage(`{"module":"MyApp.Missing"}`), 10*time.Millisecond)
+	for _, c := range []struct{ tool, args, want string }{
+		{"dexter_definition", `{"module":"MyApp.Missing"}`, "is not in the index"},
+		{"dexter_search", `{"query":"zzz_nothing_matches"}`, "No symbols matched"},
+		{"dexter_implementations", `{"module":"MyApp.Missing"}`, "is not in the index"},
+	} {
+		start := time.Now()
+		out, err := h.Call(context.Background(), c.tool, json.RawMessage(c.args), 10*time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if el := time.Since(start); el > 5*time.Second {
+			t.Fatalf("%s: answer took %s behind a held reconcile", c.tool, el)
+		}
+		// The note says that the lookup waited for pending changes.
+		wantContains(t, out, c.want, "still applying file changes")
+	}
+}
+
+// A lookup that finds nothing first waits for the file changes that the
+// watcher has seen: a module the agent has just written is found by every
+// lookup tool, not only by definition, module_api, and references.
+func TestEmptyLookupWaitsForWatchedChanges(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("DEXTER_ELIXIR_LIB_ROOT", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("SHELL", "/bin/false")
+	writeSource(t, root, "mix.exs", "defmodule MyApp.MixProject do\nend\n")
+	rt, err := workspace.OpenWithOptions(root, workspace.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if el := time.Since(start); el > 5*time.Second {
-		t.Fatalf("answer took %s behind a held reconcile", el)
+	t.Cleanup(func() { _ = rt.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := rt.WaitReady(ctx); err != nil {
+		t.Fatal(err)
 	}
-	wantContains(t, out, "is not in the index", "still applying file changes")
+	for deadline := time.Now().Add(5 * time.Second); !rt.Watching() && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !rt.Watching() {
+		t.Skip("no native watcher on this system")
+	}
+	old := settleWait
+	settleWait = 10 * time.Second
+	t.Cleanup(func() { settleWait = old })
+	h := NewHandler(rt, rt.LanguageServices())
+
+	writeSource(t, root, "lib/fresh_behaviour.ex", "defmodule MyApp.FreshBehaviour do\n  @callback run() :: :ok\nend\n")
+	writeSource(t, root, "lib/fresh_impl.ex", "defmodule MyApp.FreshImpl do\n  @behaviour MyApp.FreshBehaviour\n  def run, do: :ok\nend\n")
+	out, err := h.Call(ctx, "dexter_search", json.RawMessage(`{"query":"FreshImpl"}`), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantContains(t, out, "MyApp.FreshImpl")
+
+	writeSource(t, root, "lib/fresh_impl2.ex", "defmodule MyApp.FreshImpl2 do\n  @behaviour MyApp.FreshBehaviour2\nend\n")
+	writeSource(t, root, "lib/fresh_behaviour2.ex", "defmodule MyApp.FreshBehaviour2 do\n  @callback run() :: :ok\nend\n")
+	out, err = h.Call(ctx, "dexter_implementations", json.RawMessage(`{"module":"MyApp.FreshBehaviour2"}`), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantContains(t, out, "MyApp.FreshImpl2")
+}
+
+// A rename refused while the index is rebuilt states the condition once, and
+// gets no note that repeats it. A lookup gets one note for the rebuild, in
+// words for an agent, not two.
+func TestIndexRebuildIsStatedOnce(t *testing.T) {
+	e := setupProject(t)
+	e.rt.Reporter().Set(lsp.CondIndexRebuild, notify.Warning, "Dexter: the index was written by an older Dexter build (index version 3; this build uses 4). Rebuilding it now; navigation is limited until the rebuild ends. An editor that was open before the upgrade still runs the older build: restart it.")
+
+	errText := e.callToolExpectError("dexter_rename_symbol", map[string]any{"module": "MyApp.Accounts", "new_name": "MyApp.Users"})
+	wantContains(t, errText, "The index is being rebuilt, so a rename now could miss call sites. No file was changed. Retry when dexter_workspace shows \"Index state: ready\".")
+	wantNotContains(t, errText, "Note", "index version", "restart")
+
+	out := e.callTool("dexter_search", map[string]any{"query": "fetch_user"})
+	wantContains(t, out, "Note: the index is being rebuilt; answers can be incomplete. Retry in a minute.")
+	wantNotContains(t, out, "index version", "restart", "still building")
+	if n := strings.Count(out, "Note:"); n != 1 {
+		t.Errorf("%d notes, want 1:\n%s", n, out)
+	}
+
+	out = e.callTool("dexter_workspace", nil)
+	wantContains(t, out, "Index state: being rebuilt")
+}
+
+// A refused rename gets no index notes: it changed no file, so an index
+// condition does not matter to it.
+func TestRefusedRenameHasNoIndexNotes(t *testing.T) {
+	e := setupProject(t)
+	e.rt.Reporter().Set(lsp.CondIndexFiles, notify.Warning, "Dexter: 1 file cannot be indexed (lib/a.ex: permission denied). Navigation does not find its definitions. Dexter tries again when it changes; run `dexter log` for details.")
+	errText := e.callToolExpectError("dexter_rename_symbol", map[string]any{"module": "MyApp.Missing", "new_name": "MyApp.New"})
+	wantContains(t, errText, "No file was changed")
+	wantNotContains(t, errText, "Note")
+}
+
+// A module search lists the module's aliases, imports, and uses, not the
+// calls of its functions: an empty answer says how to find those, and a
+// module that is not indexed is named as such.
+func TestReferencesTool_ModuleOnlyEmptyAndMissing(t *testing.T) {
+	e := setupProject(t)
+	out := e.callTool("dexter_references", map[string]any{"module": "MyApp.Worker"})
+	wantContains(t, out, "No references to MyApp.Worker (calls of its functions need function).")
+
+	out = e.callTool("dexter_references", map[string]any{"module": "MyApp.Nope", "function": "go"})
+	wantContains(t, out, "MyApp.Nope is not in the index. Use dexter_search to find the right name.")
 }
