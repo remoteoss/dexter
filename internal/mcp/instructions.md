@@ -22,7 +22,8 @@ Which tool for which question:
   changes; review with `git diff`)
 
 The index follows file changes and branch switches, so you need not reindex
-after edits; a lookup that finds nothing first waits for pending changes. Use
+after edits; `dexter_definition`, `dexter_module_api`, and `dexter_references`
+first wait for pending changes when they find nothing. Use
 `dexter_reindex` only when `dexter_workspace` says file watching is not
 active. An answer that ends with a `Note:` about the index can be incomplete;
 retry later.

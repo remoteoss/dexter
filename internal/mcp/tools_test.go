@@ -501,8 +501,6 @@ func TestNotFoundWaitIsBounded(t *testing.T) {
 
 	for _, c := range []struct{ tool, args, want string }{
 		{"dexter_definition", `{"module":"MyApp.Missing"}`, "is not in the index"},
-		{"dexter_search", `{"query":"zzz_nothing_matches"}`, "No symbols matched"},
-		{"dexter_implementations", `{"module":"MyApp.Missing"}`, "is not in the index"},
 	} {
 		start := time.Now()
 		out, err := h.Call(context.Background(), c.tool, json.RawMessage(c.args), 10*time.Millisecond)
@@ -514,6 +512,25 @@ func TestNotFoundWaitIsBounded(t *testing.T) {
 		}
 		// The note says that the lookup waited for pending changes.
 		wantContains(t, out, c.want, "still applying file changes")
+	}
+
+	// Search and implementations do not wait: they answer at once, with no
+	// note, also behind a held reconcile.
+	settleWait = 5 * time.Second
+	for _, c := range []struct{ tool, args, want string }{
+		{"dexter_search", `{"query":"zzz_nothing_matches"}`, "No symbols matched"},
+		{"dexter_implementations", `{"module":"MyApp.Missing"}`, "is not in the index"},
+	} {
+		start := time.Now()
+		out, err := h.Call(context.Background(), c.tool, json.RawMessage(c.args), 10*time.Millisecond)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if el := time.Since(start); el > time.Second {
+			t.Errorf("%s waited %s for pending changes", c.tool, el)
+		}
+		wantContains(t, out, c.want)
+		wantNotContains(t, out, "still applying file changes")
 	}
 }
 
@@ -590,19 +607,18 @@ func TestEmptyLookupWaitsForWatchedChanges(t *testing.T) {
 
 	writeSource(t, root, "lib/fresh_behaviour.ex", "defmodule MyApp.FreshBehaviour do\n  @callback run() :: :ok\nend\n")
 	writeSource(t, root, "lib/fresh_impl.ex", "defmodule MyApp.FreshImpl do\n  @behaviour MyApp.FreshBehaviour\n  def run, do: :ok\nend\n")
-	out, err := h.Call(ctx, "dexter_search", json.RawMessage(`{"query":"FreshImpl"}`), 0)
+	out, err := h.Call(ctx, "dexter_definition", json.RawMessage(`{"module":"MyApp.FreshImpl"}`), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantContains(t, out, "MyApp.FreshImpl")
 
-	writeSource(t, root, "lib/fresh_impl2.ex", "defmodule MyApp.FreshImpl2 do\n  @behaviour MyApp.FreshBehaviour2\nend\n")
-	writeSource(t, root, "lib/fresh_behaviour2.ex", "defmodule MyApp.FreshBehaviour2 do\n  @callback run() :: :ok\nend\n")
-	out, err = h.Call(ctx, "dexter_implementations", json.RawMessage(`{"module":"MyApp.FreshBehaviour2"}`), 0)
+	writeSource(t, root, "lib/fresh_impl2.ex", "defmodule MyApp.FreshImpl2 do\n  def run, do: :ok\nend\n")
+	out, err = h.Call(ctx, "dexter_references", json.RawMessage(`{"module":"MyApp.FreshImpl2","function":"run"}`), 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantContains(t, out, "MyApp.FreshImpl2")
+	wantNotContains(t, out, "is not in the index")
 }
 
 // A rename refused while the index is rebuilt states the condition once, and

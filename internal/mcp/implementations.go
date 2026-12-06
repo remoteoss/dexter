@@ -63,9 +63,6 @@ func (h *Handler) implementations(ctx context.Context, args ImplementationsParam
 			return b.String(), nil
 		}
 		if len(defimpls) == 0 && len(derives) == 0 {
-			if h.settled(ctx) {
-				return h.implementations(ctx, args)
-			}
 			fmt.Fprintf(&b, "No defimpl or @derive implementations found in the index.%s\n", h.notWatchingNote())
 			return b.String(), nil
 		}
@@ -90,9 +87,6 @@ func (h *Handler) implementations(ctx context.Context, args ImplementationsParam
 		return "", fmt.Errorf("looking up implementors: %w", err)
 	}
 	if len(implementors) == 0 {
-		if h.settled(ctx) {
-			return h.implementations(ctx, args)
-		}
 		if len(modResults) == 0 {
 			return fmt.Sprintf("%s is not in the index. Use dexter_search to find the right name.%s", module, h.notWatchingNote()), nil
 		}
