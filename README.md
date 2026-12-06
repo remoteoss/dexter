@@ -243,10 +243,6 @@ configs.dexter = {
     filetypes = { "elixir", "eelixir", "heex" },
     root_dir = lspconfig.util.root_pattern("mix.exs", ".git"),
   },
-  -- Start Dexter in the project of the file (see the 0.11+ example above).
-  on_new_config = function(config, root_dir)
-    config.cmd = { config.cmd[1], "lsp", root_dir }
-  end,
 }
 
 lspconfig.dexter.setup({})
