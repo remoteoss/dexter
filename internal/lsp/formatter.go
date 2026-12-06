@@ -731,6 +731,7 @@ func (s *Server) startBeamProcess(buildRoot string) (*beamProcess, error) {
 	elixirBin := filepath.Join(filepath.Dir(s.mixBin), "elixir")
 	cmd := exec.Command(elixirBin, scriptPath, buildRoot)
 	cmd.Dir = buildRoot
+	cmd.Env = s.index.toolEnv(buildRoot, s.mixBin)
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

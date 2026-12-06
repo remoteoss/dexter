@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **The formatter BEAM and `mix format` run in the project's environment.** The daemon keeps the environment of the client that started it. When an editor that was opened outside the project started it, Dexter found the project's Elixir but ran it without the project's Erlang on the `PATH`, so the BEAM failed with `erl: not found` and the `mix format` fallback with `env: elixir: No such file or directory`. Dexter now runs both with the project's `mise env`, which also carries the `[env]` section of the project's `mise.toml`, and puts the found Elixir and Erlang on the `PATH` when mise is not used.
+
 ## [0.8.0] - 2026-12-06
 
 ### Upgrading from 0.7.x

@@ -34,6 +34,21 @@ type toolchainCache struct {
 	mixSet bool
 	mixAt  time.Time
 	mixBin string
+
+	// envMu guards envs apart from mu, so that a slow environment lookup
+	// does not hold up a stdlib or mix detection.
+	envMu sync.Mutex
+	envs  map[toolEnvKey]toolEnvEntry
+}
+
+// toolEnvKey names one tool environment: the directory that the tools run
+// in, and the mix whose Elixir install goes on its PATH.
+type toolEnvKey struct{ dir, mixBin string }
+
+type toolEnvEntry struct {
+	at    time.Time
+	stamp string
+	env   []string
 }
 
 // toolchainStamp identifies what selects the Elixir install of root: the
@@ -109,6 +124,30 @@ func (c *IndexCoordinator) searchMix(since time.Time) string {
 	}
 	t.mixSet, t.mixAt = true, time.Now()
 	return t.mixBin
+}
+
+// toolEnv returns the environment in which mix, elixir and the BEAM run in dir
+// (see stdlib.ToolEnv). Every editor and BEAM of the workspace shares the
+// result, which is found again on the same terms as the standard library.
+func (c *IndexCoordinator) toolEnv(dir, mixBin string) []string {
+	t := &c.toolchain
+	key := toolEnvKey{dir: dir, mixBin: mixBin}
+	stamp := toolchainStamp(dir)
+	t.envMu.Lock()
+	defer t.envMu.Unlock()
+	if e, ok := t.envs[key]; ok && e.stamp == stamp && time.Since(e.at) < toolchainTTL {
+		return e.env
+	}
+	elixirBinDir := ""
+	if mixBin != "" {
+		elixirBinDir = filepath.Dir(mixBin)
+	}
+	env := stdlib.ToolEnv(dir, elixirBinDir)
+	if t.envs == nil {
+		t.envs = make(map[toolEnvKey]toolEnvEntry)
+	}
+	t.envs[key] = toolEnvEntry{at: time.Now(), stamp: stamp, env: env}
+	return env
 }
 
 func fileExists(path string) bool {
