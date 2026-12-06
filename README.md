@@ -502,7 +502,7 @@ dexter lookup --strict MyApp.Accounts nonexistent
 The first query in a project starts the [workspace daemon](#workspace-daemon), which builds the index if there is none. By default, a query answers at once from what is indexed, and prints a note to stderr while the index is still building. `lookup` and `references` accept two flags for this:
 
 - `--wait <duration>` (for example `--wait 30s`): wait up to this long for the index to finish before answering.
-- `-q`/`--quiet`: do not print the note. Setting the `DEXTER_QUIET=1` environment variable does the same.
+- `-q`/`--quiet`: do not print notes on stderr (also the note about old indexes above the project). Setting the `DEXTER_QUIET=1` environment variable does the same.
 
 ### Find references
 
@@ -833,8 +833,8 @@ running, and does nothing when none was. A plain stop asks the daemon to exit,
 and refuses while clients are attached. `--force` skips that request and
 signals the process directly, so it also stops a daemon that hangs or that
 another Dexter version built. If the process does not exit, Dexter kills it.
-Editors that were attached lose the project until the next `dexter lsp`,
-lookup, or reindex starts a daemon again.
+Editors that were attached reconnect at once: their `dexter lsp` starts a new
+daemon.
 
 Earlier versions of Dexter could make an index in a folder above your projects
 (for example a folder that holds several clones and worktrees), where it can
