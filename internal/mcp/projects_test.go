@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -260,6 +261,28 @@ func TestRefusedRootIsRememberedUntilRootsChange(t *testing.T) {
 	eventually(t, "the session uses its new root", func() bool {
 		out, ok := toolText(t, cs, "dexter_search", map[string]any{"query": "x"})
 		return ok && strings.Contains(out, "root="+project)
+	})
+}
+
+// A refusal ends by itself after refusalTTL: a client root that does not
+// exist yet is resolved again when it is made, with no roots change (and a
+// roots change that came before the refusal was stored cannot pin it).
+func TestRefusedRootIsResolvedAgainAfterTheTTL(t *testing.T) {
+	old := refusalTTL
+	refusalTTL = 50 * time.Millisecond
+	t.Cleanup(func() { refusalTTL = old })
+	e := setupNegotiation(t)
+	later := filepath.Join(t.TempDir(), "later")
+	cs, _ := e.connect(nil, fileURI(later))
+	if out, ok := toolText(t, cs, "dexter_search", map[string]any{"query": "x"}); ok {
+		t.Fatalf("a root that does not exist was not refused: %s", out)
+	}
+	if err := os.MkdirAll(filepath.Join(later, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the session uses the root once it exists", func() bool {
+		out, ok := toolText(t, cs, "dexter_search", map[string]any{"query": "x"})
+		return ok && strings.Contains(out, "root="+later)
 	})
 }
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -77,11 +78,15 @@ type sessionState struct {
 	container bool
 	// refused is true when the session's root was refused: the session has
 	// no root and no Backend of its own, only the projects that its calls
-	// named. refusedErr is the refusal, which each call gets until the
-	// client's roots change (dirty): asking the client again at every call
-	// would add its round trip to each call that names a project.
+	// named. refusedErr is the refusal, which the calls get for refusalTTL
+	// after refusedAt, or until the client's roots change (dirty): asking
+	// the client again at every call would add its round trip to each call
+	// that names a project. The time limit lets a refusal end without a roots
+	// change (a root directory that is made later), and covers a roots change
+	// that arrived before the refusal was stored.
 	refused    bool
 	refusedErr error
+	refusedAt  time.Time
 	// projects are the connKeys of the other roots that the session's calls
 	// named with the project argument; each holds one user of its
 	// connection.
@@ -109,7 +114,7 @@ func (f *Frontend) backendFor(ctx context.Context, ss *mcp.ServerSession) (Backe
 		f.mu.Unlock()
 		return nil, errClosed
 	}
-	if st, ok := f.sessions[ss]; ok && !st.dirty && (!st.refused || st.refusedErr != nil) {
+	if st, ok := f.sessions[ss]; ok && !st.dirty && (!st.refused || (st.refusedErr != nil && time.Since(st.refusedAt) < refusalTTL)) {
 		if st.refused {
 			err := st.refusedErr
 			f.mu.Unlock()
@@ -303,8 +308,12 @@ func (f *Frontend) rememberRefusal(ss *mcp.ServerSession, err error) {
 		}()
 	}
 	st.refusedErr = err
+	st.refusedAt = time.Now()
 	st.dirty = false
 }
+
+// refusalTTL is how long a session keeps a refused root (see sessionState).
+var refusalTTL = 5 * time.Second
 
 // onInitialized starts the new session's workspace, so the index is already
 // building at the first tool call. Failures show at that first call, which
