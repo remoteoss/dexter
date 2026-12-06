@@ -261,7 +261,7 @@ func TestProjectRootRefusalHints(t *testing.T) {
 }
 
 func TestFormatElapsed(t *testing.T) {
-	for d, want := range map[time.Duration]string{0: "<1ms", 400 * time.Microsecond: "<1ms", 41 * time.Millisecond: "41ms", 1500 * time.Millisecond: "1.5s"} {
+	for d, want := range map[time.Duration]string{0: "0s", 412 * time.Microsecond: "412µs", 41234 * time.Microsecond: "41.2ms", 1500 * time.Millisecond: "1.5s", 16747 * time.Millisecond: "16.747s"} {
 		if got := formatElapsed(d); got != want {
 			t.Errorf("formatElapsed(%v) = %q, want %q", d, got, want)
 		}

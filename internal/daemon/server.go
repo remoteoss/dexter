@@ -1350,7 +1350,7 @@ func (s *server) handleRequest(c *conn, mc MethodContext, req request) (any, err
 			}
 			err = s.runtime.ReindexPath(mc.Context, params.Target)
 		}
-		return ReindexResult{Elapsed: time.Since(start).Round(time.Millisecond), Missing: missing, Notes: notesFrom(s.runtime.IndexConditions())}, err
+		return ReindexResult{Elapsed: time.Since(start).Round(time.Microsecond), Missing: missing, Notes: notesFrom(s.runtime.IndexConditions())}, err
 	case MethodWatch:
 		var params WatchParams
 		if len(req.Params) > 0 {

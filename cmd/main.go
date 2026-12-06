@@ -503,11 +503,15 @@ func relToRoot(root, path string) string {
 	return path
 }
 
-// formatElapsed prints a duration that the daemon rounded to milliseconds;
-// a time under 1 ms is "<1ms", not "0s".
+// formatElapsed prints a duration with the precision that fits its size: a
+// single-file reindex can take less than a millisecond, and "412µs" says more
+// than "0s" or "<1ms".
 func formatElapsed(d time.Duration) string {
-	if d < time.Millisecond {
-		return "<1ms"
+	switch {
+	case d < time.Millisecond:
+		return d.Round(time.Microsecond).String()
+	case d < time.Second:
+		return d.Round(100 * time.Microsecond).String()
 	}
 	return d.Round(time.Millisecond).String()
 }
