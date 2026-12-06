@@ -180,14 +180,9 @@ func pathlessError(path string, err error) string {
 func relPaths(root string, paths []string) []string {
 	out := make([]string, len(paths))
 	for i, p := range paths {
-		out[i] = relPath(root, p)
+		out[i] = store.DisplayPath(root, p)
 	}
 	return out
-}
-
-// relPath is path relative to root when it is below root.
-func relPath(root, path string) string {
-	return store.DisplayPath(root, path)
 }
 
 // retain drops failures for files that a full walk did not see: they are gone
@@ -823,7 +818,7 @@ func (s *Server) rootWords(dir string) string {
 	if s.projectRoot != "" && filepath.Clean(dir) == filepath.Clean(s.projectRoot) {
 		return "this project"
 	}
-	return relPath(s.projectRoot, dir)
+	return store.DisplayPath(s.projectRoot, dir)
 }
 
 // otpFix is the advice for an Elixir install that needs a newer Erlang/OTP

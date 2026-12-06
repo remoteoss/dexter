@@ -492,12 +492,7 @@ var errInitOwned = errors.New("another client (an editor, MCP session, or CLI co
 
 // indexExistsError is init's refusal of an existing index.
 func indexExistsError(projectRoot string) error {
-	return fmt.Errorf("an index already exists at %s\nhint: run `dexter reindex` to update it, or `dexter init --force` to rebuild it", relToRoot(projectRoot, store.DBPath(projectRoot)))
-}
-
-// relToRoot spells path relative to the project root when it is below it.
-func relToRoot(root, path string) string {
-	return store.DisplayPath(root, path)
+	return fmt.Errorf("an index already exists at %s\nhint: run `dexter reindex` to update it, or `dexter init --force` to rebuild it", store.DBRelPath())
 }
 
 // formatElapsed prints a duration with the precision that fits its size (µs
@@ -531,11 +526,11 @@ func cmdReindex(target string, allowNonProject bool) {
 	printIndexNotes(result.Notes, queryOptions{})
 	switch {
 	case result.Missing:
-		fmt.Fprintf(os.Stderr, "Nothing to reindex at %s: it does not exist and nothing is indexed there\n", relToRoot(projectRoot, target))
+		fmt.Fprintf(os.Stderr, "Nothing to reindex at %s: it does not exist and nothing is indexed there\n", store.DisplayPath(projectRoot, target))
 	case target == projectRoot:
 		fmt.Fprintf(os.Stderr, "Reindexed the project (%s)\n", formatElapsed(result.Elapsed))
 	default:
-		fmt.Fprintf(os.Stderr, "Reindexed %s (%s)\n", relToRoot(projectRoot, target), formatElapsed(result.Elapsed))
+		fmt.Fprintf(os.Stderr, "Reindexed %s (%s)\n", store.DisplayPath(projectRoot, target), formatElapsed(result.Elapsed))
 	}
 }
 
@@ -731,7 +726,7 @@ func containerStopMessage(dir string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s is a folder of repositories; daemons run for these projects in it:\n", dir)
 	for _, p := range running {
-		fmt.Fprintf(&b, "  %s\n", relToRoot(dir, p))
+		fmt.Fprintf(&b, "  %s\n", store.DisplayPath(dir, p))
 	}
 	fmt.Fprintf(&b, "hint: stop one with `dexter stop --root %s`\n", running[0])
 	return b.String()
