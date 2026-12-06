@@ -174,3 +174,15 @@ func TestToolEnvSurvivesAFailingMise(t *testing.T) {
 		t.Errorf("a failing mise changed the environment: PATH=%q", envValue(env, "PATH"))
 	}
 }
+
+// exec.Cmd sets PWD to its Dir only when Env is nil, so the tools would see
+// the daemon's directory.
+func TestToolEnvSetsPWDToTheToolDirectory(t *testing.T) {
+	newToolEnvWorld(t)
+	t.Setenv("PWD", "/somewhere/else")
+	dir := t.TempDir()
+
+	if got := envValue(ToolEnv(dir, ""), "PWD"); got != dir {
+		t.Errorf("PWD = %q, want the tool directory %q", got, dir)
+	}
+}

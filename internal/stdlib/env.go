@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -58,7 +59,12 @@ func ToolEnv(dir, elixirBinDir string) []string {
 	if !miseGaveErl {
 		path = withProjectErl(path)
 	}
-	return setEnv(env, "PATH", path)
+	env = setEnv(env, "PATH", path)
+	if runtime.GOOS != "windows" {
+		// exec.Cmd sets PWD to Dir only when Env is nil.
+		env = setEnv(env, "PWD", dir)
+	}
+	return env
 }
 
 // withProjectErl puts the Erlang that steps 2 to 5 of ToolEnv choose on path.
@@ -147,14 +153,22 @@ func putFirst(path, dir string) string {
 	return strings.Join(append([]string{dir}, rest...), string(filepath.ListSeparator))
 }
 
-// onPath reports whether path holds an executable file named name.
+// onPath reports whether path holds an executable file named name: on
+// Windows name.exe, name.cmd or name.bat, which have no execute bits.
 func onPath(name, path string) bool {
+	names, needExec := []string{name}, true
+	if runtime.GOOS == "windows" {
+		names, needExec = []string{name + ".exe", name + ".cmd", name + ".bat"}, false
+	}
 	for _, dir := range filepath.SplitList(path) {
 		if dir == "" {
 			continue
 		}
-		if info, err := os.Stat(filepath.Join(dir, name)); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return true
+		for _, n := range names {
+			info, err := os.Stat(filepath.Join(dir, n))
+			if err == nil && !info.IsDir() && (!needExec || info.Mode()&0o111 != 0) {
+				return true
+			}
 		}
 	}
 	return false
