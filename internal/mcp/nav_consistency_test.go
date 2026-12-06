@@ -157,7 +157,7 @@ end
 	)
 
 	errText := e.callToolExpectError("dexter_references", map[string]any{"module": "MyApp.Flow", "callees": true})
-	wantContains(t, errText, "callees needs a function")
+	wantContains(t, errText, "callees: true needs function. Pass function, or remove callees")
 
 	tools := e.callToolExpectError("dexter_call_hierarchy", map[string]any{"module": "MyApp.Flow", "function": "run"})
 	wantContains(t, tools, "dexter_call_hierarchy")

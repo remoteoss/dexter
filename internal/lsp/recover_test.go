@@ -68,8 +68,10 @@ func TestRequestPanicIsAnsweredAndTheSessionGoesOn(t *testing.T) {
 	if len(conditions) != 1 || conditions[0].Key != notify.InternalPrefix+"request" || conditions[0].Severity != notify.Error {
 		t.Fatalf("conditions = %+v, want one internal.request error", conditions)
 	}
-	if !strings.Contains(conditions[0].Message, protocol.MethodTextDocumentHover) {
-		t.Errorf("condition message does not name the request: %q", conditions[0].Message)
+	// The message names the request in a word for the user, not the method.
+	want := "Dexter: internal error in hover ("
+	if msg := conditions[0].Message; !strings.HasPrefix(msg, want) || strings.Contains(msg, "textDocument/") || !strings.Contains(msg, "`dexter log`") {
+		t.Errorf("condition message = %q, want it to start with %q and point to `dexter log`", msg, want)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

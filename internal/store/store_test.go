@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/remoteoss/dexter/internal/parser"
 )
@@ -2076,5 +2077,107 @@ end
 	}
 	if len(got) != 1 || got[0] != "MyApp.Api_V1.Sub" {
 		t.Fatalf("ListSubmodules = %v, want [MyApp.Api_V1.Sub]", got)
+	}
+}
+
+// CountFilesUnder counts only paths below the directory: not the directory's
+// siblings that share its name as a prefix (lib vs lib2), and not files above.
+func TestCountFilesUnder(t *testing.T) {
+	s, dir := setupTestStore(t)
+	defer func() { _ = s.Close() }()
+
+	for _, rel := range []string{"stdlib/a.ex", "stdlib/sub/b.ex", "stdlib2/c.ex", "lib/d.ex"} {
+		if err := s.IndexFile(writeElixirFile(t, dir, rel, "defmodule X do\nend\n"), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for root, want := range map[string]int{
+		filepath.Join(dir, "stdlib"):       2,
+		filepath.Join(dir, "stdlib") + "/": 2,
+		filepath.Join(dir, "stdlib2"):      1,
+		filepath.Join(dir, "missing"):      0,
+		dir:                                4,
+	} {
+		got, err := s.CountFilesUnder(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("CountFilesUnder(%s) = %d, want %d", root, got, want)
+		}
+	}
+}
+
+// DisplayPath leaves root only through ".." as a whole path element.
+func TestDisplayPath(t *testing.T) {
+	root := filepath.Join(string(filepath.Separator), "p")
+	for path, want := range map[string]string{
+		filepath.Join(root, "lib", "a.ex"):                 filepath.Join("lib", "a.ex"),
+		filepath.Join(root, "..cache", "x.ex"):             filepath.Join("..cache", "x.ex"),
+		root:                                               root,
+		filepath.Join(root, "..", "q", "b.ex"):             filepath.Join(string(filepath.Separator), "q", "b.ex"),
+		filepath.Join(string(filepath.Separator), "other"): filepath.Join(string(filepath.Separator), "other"),
+	} {
+		if got := DisplayPath(root, path); got != want {
+			t.Errorf("DisplayPath(%q, %q) = %q, want %q", root, path, got, want)
+		}
+	}
+	if got := DisplayPath("", "/x/y"); got != "/x/y" {
+		t.Errorf("DisplayPath without a root = %q", got)
+	}
+}
+
+// Close returns only when SQLite has closed every connection: a query that
+// is still open at Close keeps its connection until it ends, and the close of
+// that last connection deletes the -wal and -shm files. Before, Close
+// returned at once, and those files changed after it (a test's directory
+// removal failed with "directory not empty").
+func TestCloseWaitsForConnectionsInUse(t *testing.T) {
+	s, dir := setupTestStore(t)
+	rows, err := s.db.Query("SELECT path FROM files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- s.Close() }()
+	select {
+	case <-closed:
+		t.Fatal("Close returned while a query still used a connection")
+	case <-time.After(100 * time.Millisecond):
+	}
+	_ = rows.Close()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return after the query ended")
+	}
+	if n := s.db.Stats().OpenConnections; n != 0 {
+		t.Errorf("%d connections open after Close", n)
+	}
+	for _, name := range []string{"dexter.db-wal", "dexter.db-shm"} {
+		if _, err := os.Stat(filepath.Join(DBDir(dir), name)); err == nil {
+			t.Errorf("%s is still there after Close", name)
+		}
+	}
+}
+
+// A connection that stays in use does not hold Close for ever.
+func TestCloseWaitIsBounded(t *testing.T) {
+	s, _ := setupTestStore(t)
+	old := closeWait
+	closeWait = 50 * time.Millisecond
+	t.Cleanup(func() { closeWait = old })
+	rows, err := s.db.Query("SELECT path FROM files")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	start := time.Now()
+	_ = s.Close()
+	if el := time.Since(start); el > 2*time.Second {
+		t.Errorf("Close waited %s for a connection in use", el)
 	}
 }

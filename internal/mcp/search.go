@@ -24,8 +24,12 @@ func (h *Handler) search(ctx context.Context, args SearchParams) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("searching symbols: %w", err)
 	}
+	// No wait for pending file changes here, unlike definition, module_api,
+	// and references: an agent searches in a later call than the write that
+	// it looks for, and the wait would cost every empty search the watcher's
+	// latency (about 50 ms on macOS).
 	if len(found.Results) == 0 {
-		return fmt.Sprintf("No symbols matched %q. Matching is fuzzy on module and function names, not file names; a space works as a dot (Module function). Try a shorter query.", query), nil
+		return fmt.Sprintf("No symbols matched %q. Matching is fuzzy on module and function names, not file names; a space works as a dot (Module function). Try a shorter query.%s", query, h.notWatchingNote()), nil
 	}
 
 	var b strings.Builder

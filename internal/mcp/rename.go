@@ -10,7 +10,7 @@ import (
 )
 
 type RenameParams struct {
-	Module   string `json:"module" jsonschema:"module being renamed, or the module owning the function"`
+	Module   string `json:"module" jsonschema:"fully-qualified module to rename, or the module that defines the function, e.g. MyApp.Accounts (aliases are not resolved)"`
 	Function string `json:"function,omitempty" jsonschema:"if set, rename this function; otherwise rename the module itself (and its submodules)"`
 	NewName  string `json:"new_name" jsonschema:"new function name (e.g. get_user), or new fully-qualified module name (e.g. MyApp.Clients)"`
 	ProjectParam
@@ -42,12 +42,12 @@ func (h *Handler) rename(ctx context.Context, args RenameParams) (string, error)
 
 	var b strings.Builder
 	if summary.IndexPending {
-		fmt.Fprintf(&b, "Renamed %s across %d file(s). The files are written; the index update waits behind other index work, so lookups can show the old name until it ends.\n", target, len(summary.FilesChanged))
+		fmt.Fprintf(&b, "Renamed %s in %s. The files are written; the index update waits behind other index work, so lookups can show the old name until it ends.\n", target, plural(len(summary.FilesChanged), "file", "files"))
 	} else {
-		fmt.Fprintf(&b, "Renamed %s across %d file(s). The index is updated.\n", target, len(summary.FilesChanged))
+		fmt.Fprintf(&b, "Renamed %s in %s. The index is updated.\n", target, plural(len(summary.FilesChanged), "file", "files"))
 	}
 	if len(summary.FilesFailed) > 0 {
-		fmt.Fprintf(&b, "\nWARNING: the rename could not change %d file(s) (%s). These files still use the old name; fix them by hand or revert the rename:\n", len(summary.FilesFailed), summary.FailureReason)
+		fmt.Fprintf(&b, "\nWARNING: the rename could not change %s (%s). These files still use the old name; fix them by hand or revert the rename:\n", plural(len(summary.FilesFailed), "file", "files"), summary.FailureReason)
 		for _, fp := range summary.FilesFailed {
 			fmt.Fprintf(&b, "  %s\n", h.relPath(fp))
 		}
@@ -70,7 +70,7 @@ func (h *Handler) rename(ctx context.Context, args RenameParams) (string, error)
 	for _, fp := range summary.FilesChanged {
 		fmt.Fprintf(&b, "  %s\n", h.relPath(fp))
 	}
-	fmt.Fprintf(&b, "\nReview with git diff; revert with git checkout.\n")
+	fmt.Fprintf(&b, "\nReview with git diff; git status shows moved files.\n")
 	return b.String(), nil
 }
 

@@ -8521,3 +8521,53 @@ func TestInitializeAcceptsItsOwnRootFromAProxy(t *testing.T) {
 		t.Fatal("Initialize with a folder outside the daemon root was accepted")
 	}
 }
+
+// Regression: the warm-up that DidOpen starts read the index in a goroutine
+// that the workspace did not wait for. A close could return while its query
+// ran; the query's connection then closed after the store, and SQLite
+// touched the index files after the close (in tests: "TempDir RemoveAll
+// cleanup: .dexter: directory not empty"). The index part of the warm-up is
+// now background work that the close waits for.
+func TestDocumentWarmUpIsWaitedForAtClose(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+	path := filepath.Join(server.projectRoot, "lib", "warm.ex")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	text := "defmodule Warm do\nend\n"
+	if err := os.WriteFile(path, []byte(text), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	previous := prewarmDocument
+	prewarmDocument = func(*Server, string, string) {
+		close(entered)
+		<-release
+	}
+	t.Cleanup(func() { prewarmDocument = previous })
+
+	if err := server.DidOpen(context.Background(), &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: uri.File(path), LanguageID: "elixir", Version: 1, Text: text},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	closed := make(chan struct{})
+	go func() {
+		server.WaitForIndexWork()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+		t.Fatal("the workspace close returned while the warm-up still read the index")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the workspace close did not return after the warm-up ended")
+	}
+}

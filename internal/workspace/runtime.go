@@ -1354,7 +1354,7 @@ func openStore(root string, reporter *notify.Reporter) (*store.Store, error) {
 				return nil, openFailed(reporter, otherOpenFailureMessage(root, err), err)
 			}
 		case store.OpenFailureBusy:
-			return nil, openFailed(reporter, lockedIndexMessage(root, err), err)
+			return nil, openFailed(reporter, lockedIndexMessage(), err)
 		default:
 			return nil, openFailed(reporter, otherOpenFailureMessage(root, err), err)
 		}
@@ -1406,9 +1406,10 @@ func openWaitingForLock(root string, reporter *notify.Reporter) (*store.Store, e
 		}
 		if !waited {
 			waited = true
+			log.Printf("Warning: another process locks the index (%v); waiting up to %s", err, openBusyWait)
 			reporter.Set(lsp.CondIndexUnavailable, notify.Error, fmt.Sprintf(
-				"Dexter: another process holds the index at %s locked (%v). Dexter waits up to %s for it and does not change the index.",
-				store.DBPath(root), err, openBusyWait))
+				"Dexter: another process locks the index (%s). Dexter waits up to %s for it.",
+				indexPath, notify.Duration(openBusyWait)))
 		}
 		time.Sleep(backoff)
 		if backoff < time.Second {

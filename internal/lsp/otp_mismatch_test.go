@@ -47,6 +47,15 @@ func otpMismatchProject(t *testing.T) (*Server, *notifytest.Client, string) {
 	return server, client, starts
 }
 
+// The OTP mismatch advice gives no fixed OTP: the error does not name the OTP
+// that runs, and Dexter does not start erl to ask.
+func TestOTPMismatchAdviceHasNoFixedOTP(t *testing.T) {
+	got := otpFix()
+	if !strings.Contains(got, "`elixir@<version>-otp-<your OTP>`") || strings.Contains(got, "otp-27") {
+		t.Errorf("advice = %q, want a placeholder for the OTP", got)
+	}
+}
+
 func beamStarts(t *testing.T, starts string) int {
 	t.Helper()
 	data, err := os.ReadFile(starts)
@@ -80,8 +89,8 @@ func TestOTPMismatchIsShownOnceAndFormatsThroughMix(t *testing.T) {
 	if got := formatOnce(t, server, content); got != content {
 		t.Fatalf("first format = %q, want %q", got, content)
 	}
-	got := client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Elixir/OTP version mismatch in "+server.projectRoot)
-	if !strings.Contains(got.Message, "Formatting still works through the slower `mix format` fallback") {
+	got := client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Elixir in this project needs a newer Erlang/OTP")
+	if !strings.Contains(got.Message, "formatting uses the slower `mix format`") || !strings.Contains(got.Message, "-otp-<your OTP>`") {
 		t.Errorf("the message does not say that formatting still works: %q", got.Message)
 	}
 	for i := 0; i < 4; i++ {
@@ -94,7 +103,7 @@ func TestOTPMismatchIsShownOnceAndFormatsThroughMix(t *testing.T) {
 	if n := beamStarts(t, starts); n != 1 {
 		t.Errorf("the failing BEAM started %d times, want 1", n)
 	}
-	if n := countMessages(client, "Elixir/OTP version mismatch"); n != 1 {
+	if n := countMessages(client, "needs a newer Erlang/OTP"); n != 1 {
 		t.Errorf("got %d OTP messages, want 1:\n%s", n, client.Dump())
 	}
 	if n := countMessages(client, "works again"); n != 0 {
@@ -159,7 +168,7 @@ func TestOTPMismatchClearsWhenTheBeamStarts(t *testing.T) {
 	server, client, starts := otpMismatchProject(t)
 	content := "defmodule A do\nend\n"
 	formatOnce(t, server, content)
-	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Elixir/OTP version mismatch in "+server.projectRoot)
+	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Elixir in this project needs a newer Erlang/OTP")
 
 	previous := startBeam
 	startBeam = func(*Server, string) (*beamProcess, error) { return fakeBeam(t), nil }
@@ -178,7 +187,7 @@ func TestOTPMismatchClearsWhenTheBeamStarts(t *testing.T) {
 	if got := formatOnce(t, server, content); got != strings.ToUpper(content) {
 		t.Fatalf("format after the fix = %q, want the BEAM output", got)
 	}
-	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: the fast persistent formatter works again in "+server.projectRoot+".")
+	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: the fast formatter works again in this project.")
 	if server.index.reporter.Active(condOTP + ":" + server.projectRoot) {
 		t.Error("the OTP mismatch is still active after the BEAM formatted")
 	}
@@ -204,9 +213,9 @@ func TestOTPMismatchInBeamAndMixShowsOnlyTheError(t *testing.T) {
 			t.Fatal("formatting worked although mix fails")
 		}
 	}
-	client.WaitMessage(t, reportWait, protocol.MessageTypeError, "formatting does not work in "+server.projectRoot+": Elixir/OTP version mismatch")
+	client.WaitMessage(t, reportWait, protocol.MessageTypeError, "formatting does not work in this project: its Elixir needs a newer Erlang/OTP")
 	time.Sleep(50 * time.Millisecond)
-	if n := countMessages(client, "still works"); n != 0 {
+	if n := countMessages(client, "formatting uses the slower"); n != 0 {
 		t.Fatalf("the user was told that formatting still works while it does not:\n%s", client.Dump())
 	}
 	var formatterConditions []string
@@ -227,10 +236,10 @@ func TestOTPMismatchInBeamAndMixShowsOnlyTheError(t *testing.T) {
 			t.Fatalf("format = %q, want %q", got, content)
 		}
 	}
-	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: formatting works again in "+server.projectRoot+".")
-	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Formatting still works through the slower `mix format` fallback")
+	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: formatting works again in this project.")
+	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "formatting uses the slower `mix format`")
 	time.Sleep(50 * time.Millisecond)
-	if n := countMessages(client, "still works"); n != 1 {
+	if n := countMessages(client, "formatting uses the slower"); n != 1 {
 		t.Errorf("got %d Warnings, want 1:\n%s", n, client.Dump())
 	}
 	if server.index.reporter.Active(condFormatter + ":" + server.projectRoot) {
@@ -281,13 +290,13 @@ func TestOTPMismatchInUmbrellaIsStableUnderAlternateSaves(t *testing.T) {
 			t.Fatalf("save %d in app b failed: %v", i+1, err)
 		}
 	}
-	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Formatting still works through the slower `mix format` fallback")
-	client.WaitMessage(t, reportWait, protocol.MessageTypeError, "formatting does not work in "+appA)
+	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "formatting uses the slower `mix format`")
+	client.WaitMessage(t, reportWait, protocol.MessageTypeError, "formatting does not work in "+filepath.Join("apps", "a"))
 	time.Sleep(50 * time.Millisecond)
-	if n := countMessages(client, "still works"); n != 1 {
+	if n := countMessages(client, "formatting uses the slower"); n != 1 {
 		t.Errorf("alternate saves sent %d Warnings, want 1:\n%s", n, client.Dump())
 	}
-	if n := countMessages(client, "formatting does not work in "+appA); n != 1 {
+	if n := countMessages(client, "formatting does not work in "+filepath.Join("apps", "a")); n != 1 {
 		t.Errorf("got %d Errors for app a, want 1:\n%s", n, client.Dump())
 	}
 
@@ -297,9 +306,9 @@ func TestOTPMismatchInUmbrellaIsStableUnderAlternateSaves(t *testing.T) {
 	if err := save(appA); err != nil {
 		t.Fatalf("app a did not format after its mix works: %v", err)
 	}
-	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: formatting works again in "+appA+".")
+	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: formatting works again in "+filepath.Join("apps", "a")+".")
 	time.Sleep(50 * time.Millisecond)
-	if n := countMessages(client, "still works"); n != 1 {
+	if n := countMessages(client, "formatting uses the slower"); n != 1 {
 		t.Errorf("the Warning was sent again:\n%s", client.Dump())
 	}
 	if !server.index.reporter.Active(condOTP + ":" + server.projectRoot) {
@@ -393,7 +402,7 @@ func TestConcurrentFormatsKeepTheOTPWarning(t *testing.T) {
 		t.Fatal("the Warning is not active although app b still formats")
 	}
 	time.Sleep(50 * time.Millisecond)
-	if n := countMessages(client, "still works"); n != 1 {
+	if n := countMessages(client, "formatting uses the slower"); n != 1 {
 		t.Errorf("the Warning was sent %d times, want 1:\n%s", n, client.Dump())
 	}
 }

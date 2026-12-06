@@ -393,8 +393,10 @@ stats `.git/HEAD` every 2 s. The timeout exists because a large workspace holds
 resident memory and watch descriptors after the user stops work on it.
 
 Shutdown stops event sources, drains accepted mutation work, waits for background
-index writes, checkpoints and closes the store, closes the socket, and finally
-releases the ownership lock. `dexter stop` asks a daemon to run that shutdown on
+index work (also the index part of the warm-up that opening a document starts),
+checkpoints and closes the store, closes the socket, and finally releases the
+ownership lock. Closing the store waits until SQLite has closed every
+connection, so no index file changes after it. `dexter stop` asks a daemon to run that shutdown on
 demand and reports whether one was running; a plain stop is refused while
 clients are attached, and `--force` skips the handshake entirely, locating the
 daemon process by command line and signaling it. That is the path that works for

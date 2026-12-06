@@ -92,7 +92,7 @@ func TestRename_WriteFailureChangesNothing(t *testing.T) {
 	}
 
 	_, err := a.RenameEdit(context.Background(), renameParams(string(uri.File(filepath.Join(dir, "lib/alpha.ex"))), 1, 6, "bar"))
-	if err == nil || !strings.Contains(err.Error(), "beta.ex") || !strings.Contains(err.Error(), "No file was changed") {
+	if err == nil || !strings.Contains(err.Error(), "beta.ex") || !strings.Contains(err.Error(), "cannot rename:") {
 		t.Fatalf("want a refusal that names beta.ex, got %v", err)
 	}
 	a.index.backgroundWork.Wait()
@@ -128,7 +128,7 @@ func TestRename_ReplaceFailureTakesTheRenameBack(t *testing.T) {
 	}
 
 	_, err := a.RenameEdit(context.Background(), renameParams(string(uri.File(filepath.Join(dir, "lib/alpha.ex"))), 1, 6, "bar"))
-	if err == nil || !strings.Contains(err.Error(), "could not replace "+filepath.Join("lib", "beta.ex")+" (input/output error). The files it had already replaced were restored; no file was changed") {
+	if err == nil || !strings.Contains(err.Error(), "could not replace "+filepath.Join("lib", "beta.ex")+" (input/output error). It restored the files it had already replaced, so no file was changed") {
 		t.Fatalf("want the all-or-nothing refusal, got %v", err)
 	}
 	a.index.backgroundWork.Wait()
@@ -170,7 +170,7 @@ func TestRename_ReplaceFailureWithoutBackupIsReportedExactly(t *testing.T) {
 		t.Errorf("beta.ex changed although its replace failed:\n%s", got)
 	}
 	msgs := shown.all()
-	if len(msgs) != 1 || !strings.Contains(msgs[0], "could not change 1 files: "+filepath.Join("lib", "alpha.ex")) ||
+	if len(msgs) != 1 || !strings.Contains(msgs[0], "could not change 1 file: "+filepath.Join("lib", "alpha.ex")) ||
 		!strings.Contains(msgs[0], "the rename failed at "+filepath.Join("lib", "beta.ex")) {
 		t.Errorf("message does not say exactly what changed: %q", msgs)
 	}

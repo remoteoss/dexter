@@ -277,7 +277,7 @@ func TestProxyAnswersAnOpenInitializeWhenItCannotReconnect(t *testing.T) {
 		return nil, nil, &IncompatibleDaemonError{Reason: "daemon contract 99", DaemonContract: ContractVersion + 1}
 	}
 	_ = daemon.w.(net.Conn).Close()
-	assertConnectionLost(t, h, "older Dexter build")
+	assertConnectionLost(t, h, "older than the daemon")
 	if res := h.editor.response(1); res["error"] == nil {
 		t.Fatalf("initialize answer = %v, want an error", res)
 	}
@@ -341,7 +341,7 @@ func TestProxyTellsTheEditorWhenANewerDaemonTookOver(t *testing.T) {
 		return nil, nil, &IncompatibleDaemonError{Reason: "daemon contract 99", DaemonContract: ContractVersion + 1}
 	}
 	_ = daemon.w.(net.Conn).Close()
-	assertConnectionLost(t, h, "older Dexter build")
+	assertConnectionLost(t, h, "older than the daemon")
 }
 
 // TestProxyStopsWhenTheProjectIsGone: a project on an ejected volume, or one
@@ -652,7 +652,7 @@ func TestProxyExitsWithAnErrorWhenANewerDaemonTakesOver(t *testing.T) {
 	fakeDaemon(t, root, helloResponse{Error: "newer", Contract: ContractVersion + 1, PID: os.Getpid(), Incompatible: true})
 	told := func() bool {
 		for _, text := range editor.shown() {
-			if strings.Contains(text, "lost the connection") && strings.Contains(text, "older Dexter build") {
+			if strings.Contains(text, "lost the connection") && strings.Contains(text, "older than the daemon") {
 				return true
 			}
 		}

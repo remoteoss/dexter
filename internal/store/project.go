@@ -462,11 +462,28 @@ func ContainerRootError(dir string) error {
 	if !ok || len(projects) == 0 {
 		return nil
 	}
-	example := projects[0]
-	if rel, err := filepath.Rel(dir, example); err == nil {
+	return &ContainerError{Dir: dir, Projects: projects}
+}
+
+// ContainerError is ContainerRootError's answer: Dir holds Projects, other
+// repositories, and is not one project. The caller says what to do, with
+// Example.
+type ContainerError struct {
+	Dir      string
+	Projects []string
+}
+
+func (e *ContainerError) Error() string {
+	return fmt.Sprintf("%s holds %d projects, not one", e.Dir, len(e.Projects))
+}
+
+// Example is the first project, relative to Dir.
+func (e *ContainerError) Example() string {
+	example := e.Projects[0]
+	if rel, err := filepath.Rel(e.Dir, example); err == nil {
 		example = rel
 	}
-	return fmt.Errorf("refusing to use %s as a workspace: it holds %d projects (clones and worktrees of other repositories), not one. Run Dexter in the project you work in, for example %s", dir, len(projects), example)
+	return example
 }
 
 // containerScanDepth and containerScanDirs bound the scan of a repository

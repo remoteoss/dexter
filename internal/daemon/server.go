@@ -607,19 +607,28 @@ func (s *server) touchRuntimeFiles() {
 	}
 }
 
+// otherClientsMessage is the refusal of a shutdown while others use the
+// daemon.
+func otherClientsMessage(others int64) string {
+	if others == 1 {
+		return "another client (an editor, MCP session, or CLI command) uses this project's daemon"
+	}
+	return fmt.Sprintf("%d other clients (editors, MCP sessions, or CLI commands) use this project's daemon", others)
+}
+
 // indexFileChanged restarts the runtime on the index file that is at the path
 // now, or on a new one, and tells the editors why.
 func (s *server) indexFileChanged(rt *workspace.Runtime, what string) {
-	path := store.DBPath(s.root)
+	path := store.DBRelPath()
 	message := fmt.Sprintf(
-		"Dexter: the index file %s was %s by another process, for example an older Dexter build that an editor runs in-process, or `git clean`. Dexter restarted its index on the file that is there now and brings it up to date. Do not let Dexter builds without the workspace daemon (0.7.x and earlier) and later builds serve one project at the same time.",
-		path, what)
+		"Dexter: another process %s %s (for example `git clean`, or Dexter 0.7.x in an editor). Dexter reopened the index and brings it up to date.",
+		what, path)
 	restarted := s.restartRuntime("index file "+what, "the index file was "+what, func(r *notify.Reporter) {
 		r.Set(CondIndexReplaced, notify.Warning, message)
 	})
 	if !restarted {
 		rt.Reporter().Set(CondIndexReplaced, notify.Error, fmt.Sprintf(
-			"Dexter: another process keeps replacing or removing the index file %s, for example an older Dexter build that an editor runs in-process. Dexter does not restart its index again and answers from the copy it has open, which other processes do not see. Stop the other process, then run `dexter stop --force` in the project directory and restart the editors.",
+			"Dexter: another process keeps replacing %s (for example Dexter 0.7.x in an editor), so Dexter answers from the copy it has open. Stop that process, then run `dexter stop --force` in the project and restart the editors.",
 			path))
 	}
 }
@@ -1004,10 +1013,12 @@ func (s *server) serveConn(raw net.Conn) error {
 	// the daemon keeps serving everyone else.
 	rejectVersion := func(reason string, peerNewer bool) error {
 		// A frontend that predates the typed-error handling only reads Error,
-		// so it has to make sense on its own.
-		message := fmt.Sprintf("this workspace is served by a newer dexter build; restart this client from the current dexter binary to attach (%s)", reason)
+		// so it has to make sense on its own. The contract numbers go to the
+		// log only.
+		log.Printf("Refused a client of another Dexter build (%s)", reason)
+		message := fmt.Sprintf("a newer Dexter daemon (%s, pid %d) serves this project; this dexter is older. Use the newer binary (check `which dexter`)", version.Version, os.Getpid())
 		if peerNewer {
-			message = fmt.Sprintf("a newer dexter build is taking over this workspace; this daemon is shutting down (%s)", reason)
+			message = fmt.Sprintf("this Dexter daemon (%s) is older; it stops so that the newer dexter can serve this project", version.Version)
 		}
 		if err := writeJSONLine(raw, helloResponse{
 			Error: message, Contract: ContractVersion,
@@ -1033,7 +1044,7 @@ func (s *server) serveConn(raw net.Conn) error {
 	}
 	if h.Root != s.root {
 		_ = writeJSONLine(raw, helloResponse{
-			Error:    fmt.Sprintf("workspace is indexed as %s, not %s", s.root, h.Root),
+			Error:    fmt.Sprintf("this project is served as %s, not %s; pass --root %s", s.root, h.Root, s.root),
 			Contract: ContractVersion,
 			PID:      os.Getpid(),
 			Root:     s.root,
@@ -1235,8 +1246,8 @@ func (s *server) handleRequest(c *conn, mc MethodContext, req request) (any, err
 				return nil, err
 			}
 		}
-		if !params.Force && s.active.Load() > 1 {
-			return nil, fmt.Errorf("workspace has %d other attached clients", s.active.Load()-1)
+		if others := s.active.Load() - 1; !params.Force && others > 0 {
+			return nil, errors.New(otherClientsMessage(others))
 		}
 		// Let the response reach the maintenance client before closing the
 		// listener and its connections.
@@ -1313,7 +1324,13 @@ func (s *server) handleRequest(c *conn, mc MethodContext, req request) (any, err
 			err = s.runtime.Reindex(mc.Context)
 		} else {
 			// Checked before the reindex, which prunes whatever was indexed.
-			if _, statErr := os.Stat(params.Target); lsp.IsMissing(statErr) {
+			info, statErr := os.Stat(params.Target)
+			if statErr == nil {
+				if skipErr := s.notIndexedError(params.Target, info.IsDir()); skipErr != nil {
+					return nil, skipErr
+				}
+			}
+			if lsp.IsMissing(statErr) {
 				indexed, indexErr := s.runtime.Indexes(params.Target)
 				if indexErr != nil {
 					return nil, indexErr
@@ -1322,7 +1339,7 @@ func (s *server) handleRequest(c *conn, mc MethodContext, req request) (any, err
 			}
 			err = s.runtime.ReindexPath(mc.Context, params.Target)
 		}
-		return ReindexResult{Elapsed: time.Since(start).Round(time.Millisecond), Missing: missing, Notes: notesFrom(s.runtime.IndexConditions())}, err
+		return ReindexResult{Elapsed: time.Since(start).Round(time.Microsecond), Missing: missing, Notes: notesFrom(s.runtime.IndexConditions())}, err
 	case MethodWatch:
 		var params WatchParams
 		if len(req.Params) > 0 {
@@ -1424,4 +1441,28 @@ func (s *server) waitReady(ctx context.Context, method string, ms int) {
 	if waited := time.Since(start); waited >= readyLogThreshold {
 		log.Printf("%s blocked %s on the initial index build (ready: %v)", method, waited.Round(time.Millisecond), s.runtime.IsReady())
 	}
+}
+
+// notIndexedError refuses a reindex of a path that the full walk skips, so
+// that `dexter reindex _build/x.ex` does not report success for a file that is
+// not indexed. A directory is checked through a file in it. A path outside the
+// walk roots is left to ReindexPath, which refuses it with its own message.
+func (s *server) notIndexedError(target string, dir bool) error {
+	target = filepath.Clean(target)
+	if target == s.root {
+		return nil
+	}
+	core := s.runtime.LanguageServices()
+	if !core.InWalkRoot(target) {
+		return nil
+	}
+	probe := target
+	if dir {
+		probe = filepath.Join(target, "probe.ex")
+	}
+	if core.Indexable(probe) {
+		return nil
+	}
+	shown := store.DisplayPath(s.root, target)
+	return fmt.Errorf("%s is not indexed: Dexter skips _build, .git, node_modules, nested git worktrees, and directories reached through a symlink", shown)
 }

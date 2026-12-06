@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -16,6 +17,11 @@ import (
 
 // fileURIToPath converts a file:// URI to a clean absolute filesystem path, so
 // that spellings such as a trailing slash name the same root.
+
+// errListingRoots marks a failure to ask the client for its roots: a passing
+// problem, so the session does not remember it as a refused root.
+var errListingRoots = errors.New("listing client roots")
+
 func fileURIToPath(raw string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
@@ -61,7 +67,7 @@ func negotiatedRoot(ctx context.Context, ss *mcp.ServerSession, resolve func(str
 	}
 	res, err := ss.ListRoots(ctx, nil)
 	if err != nil {
-		return "", false, fmt.Errorf("listing client roots: %w", err)
+		return "", false, fmt.Errorf("%w: %w", errListingRoots, err)
 	}
 	// The first usable file:// root wins. An unusable one (a stale or deleted
 	// directory, a file) is skipped, so it cannot hide a usable root after

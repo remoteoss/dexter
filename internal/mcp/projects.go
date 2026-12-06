@@ -22,7 +22,7 @@ const workspaceToolName = "dexter_workspace"
 // store.IsProjectContainer) has no index of its own, so each call names the
 // project it asks about. In any session, a call can name another project.
 type ProjectParam struct {
-	Project string `json:"project,omitempty" jsonschema:"the project to answer from: its directory, or any file or directory in it (absolute, or relative to the session's root). Needed only when the session's root holds several projects, such as clones and worktrees; omit it otherwise"`
+	Project string `json:"project,omitempty" jsonschema:"Project directory, or any file in it (absolute, or relative to the session root). Needed only when the session root is a folder of repositories, or to query another project."`
 }
 
 func (p ProjectParam) projectPath() string { return p.Project }
@@ -33,16 +33,20 @@ type projectPather interface{ projectPath() string }
 // whose root holds several projects (the file of dexter_file_outline).
 type containerPather interface{ containerPath() string }
 
-// projectPathOf is the project that the arguments name, or "", and the path
+// fileRewriter is an argument whose file the frontend replaces with an
+// absolute path, when it found a relative one below a container's root.
+type fileRewriter interface{ withFile(abs string) any }
+
+// projectPathOf is the project that the arguments name, or "", and the file
 // that names it only in a container session.
-func projectPathOf(args any) (project, inContainer string) {
+func projectPathOf(args any) (project, file string) {
 	if p, ok := args.(projectPather); ok {
 		project = strings.TrimSpace(p.projectPath())
 	}
 	if p, ok := args.(containerPather); ok {
-		inContainer = p.containerPath()
+		file = p.containerPath()
 	}
-	return project, inContainer
+	return project, file
 }
 
 // errContainerRoot is backendFor's answer for a session whose root holds
@@ -91,33 +95,67 @@ func (f *Frontend) containerOf(root string) *containerScan {
 // its answer. With no project, it is the session's Backend. A session whose
 // root is a container uses its only indexed project, and says so; with no
 // such project, the call fails with the list of projects. A project path goes
-// to the project that holds it.
-func (f *Frontend) callBackend(ctx context.Context, ss *mcp.ServerSession, project, inContainer string) (Backend, string, error) {
-	b, err := f.backendFor(ctx, ss)
+// to the project that holds it, also when the session's root was refused (the
+// home directory, or a directory that is not a project).
+//
+// file is the containerPath of the arguments: a file path that, in a container
+// session, names the project that holds it. When a relative file was found
+// below the container's root, absFile is that file as an absolute path, which
+// the call sends in place of the relative one: the daemon of the project
+// would read it relative to the project.
+func (f *Frontend) callBackend(ctx context.Context, ss *mcp.ServerSession, project, file string) (b Backend, note, absFile string, err error) {
+	b, err = f.backendFor(ctx, ss)
 	isContainer := errors.Is(err, errContainerRoot)
+	refused := false
 	if err != nil && !isContainer {
-		return nil, "", err
+		if project == "" || errors.Is(err, errClosed) || ctx.Err() != nil {
+			return nil, "", "", refusedRootError(err)
+		}
+		refused = true
 	}
-	if project == "" && isContainer {
-		project = inContainer
+	base := f.sessionRoot(ss)
+	if refused {
+		// Relative to the root that was refused, which the agent sees as its
+		// session's root.
+		var npe *store.NotProjectError
+		if errors.As(err, &npe) {
+			base = npe.Dir
+		}
+	}
+	if project == "" && isContainer && file != "" {
+		path := file
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(base, path)
+			if _, statErr := os.Stat(path); statErr != nil {
+				// Not below the container's root: a path relative to the
+				// project that answers.
+				path = ""
+			} else {
+				absFile = path
+			}
+		}
+		project = path
 	}
 	if project == "" {
 		if !isContainer {
-			return b, "", nil
+			return b, "", "", nil
 		}
-		ce := f.newContainerError(f.sessionRoot(ss))
+		ce := f.newContainerError(base)
 		if len(ce.indexed) != 1 {
-			return nil, "", ce
+			return nil, "", "", ce
 		}
 		only := ce.indexed[0]
 		pb, err := f.projectBackend(ss, only)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
-		return pb, fmt.Sprintf("Note: %s holds several projects; this answer is from %s, the only one with a Dexter index. Pass project to ask another one.", ce.root, only), nil
+		name := only
+		if rel, relErr := filepath.Rel(ce.root, only); relErr == nil {
+			name = rel
+		}
+		return pb, fmt.Sprintf("Note: answered from project %q (the only indexed one). Pass project for another.", name), "", nil
 	}
 
-	base := f.sessionRoot(ss)
 	path := project
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(base, path)
@@ -125,20 +163,24 @@ func (f *Frontend) callBackend(ctx context.Context, ss *mcp.ServerSession, proje
 	path = filepath.Clean(path)
 	info, statErr := os.Stat(path)
 	if statErr != nil {
-		return nil, "", fmt.Errorf("project %s: %w", project, statErr)
+		return nil, "", "", fmt.Errorf("project %q does not exist (%s). Pass a directory that dexter_workspace lists, or any file in it", project, path)
 	}
 	dir := path
 	if !info.IsDir() {
 		dir = filepath.Dir(path)
 	}
 	// Below the session's root, the project is the one that the editor's
-	// proxy gives (store.NestedProject), else the session's root. Elsewhere
-	// it is found as for any root. Both paths are compared in their
-	// canonical spelling, so /tmp and /private/tmp, or other letter case,
-	// give the same project.
+	// proxy gives (store.NestedProject), else the session's root. Elsewhere,
+	// and in a session whose root was refused, it is found as for any root.
+	// Both paths are compared in their canonical spelling, so /tmp and
+	// /private/tmp, or other letter case, give the same project.
 	canonBase, canonDir := connKey(base), connKey(dir)
 	var root string
-	if nested := store.NestedProject(canonDir, canonBase, isContainer); nested != "" {
+	if refused {
+		if root, err = f.resolve(dir); err != nil {
+			return nil, "", "", projectError(project, err)
+		}
+	} else if nested := store.NestedProject(canonDir, canonBase, isContainer); nested != "" {
 		// In the session root's spelling, as the answers use it.
 		root = nested
 		if rel, relErr := filepath.Rel(canonBase, nested); relErr == nil {
@@ -147,16 +189,38 @@ func (f *Frontend) callBackend(ctx context.Context, ss *mcp.ServerSession, proje
 	} else if rel, relErr := filepath.Rel(canonBase, canonDir); relErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		root = base
 	} else if root, err = f.resolve(dir); err != nil {
-		return nil, "", fmt.Errorf("project %s: %w", project, err)
+		return nil, "", "", projectError(project, err)
 	}
-	if !isContainer && (root == base || store.SameDir(root, base)) {
-		return b, "", nil
+	if !refused && !isContainer && (root == base || store.SameDir(root, base)) {
+		return b, "", absFile, nil
 	}
 	if f.isContainer(root) {
-		return nil, "", f.newContainerError(root)
+		return nil, "", "", f.newContainerError(root)
 	}
 	pb, err := f.projectBackend(ss, root)
-	return pb, "", err
+	return pb, "", absFile, err
+}
+
+// refusedRootError adds the next step to a session root that was refused for
+// a call without a project.
+func refusedRootError(err error) error {
+	var npe *store.NotProjectError
+	if !errors.As(err, &npe) {
+		return err
+	}
+	return fmt.Errorf("%w. Pass project with the path of an Elixir project (a directory with mix.exs or .git)", err)
+}
+
+// projectError is the answer for a project argument that is not a project.
+func projectError(project string, err error) error {
+	var npe *store.NotProjectError
+	if errors.As(err, &npe) {
+		if npe.Home {
+			return fmt.Errorf("project %q is the home directory, not an Elixir project. Pass the directory of a project (with mix.exs or .git), or any file in it", project)
+		}
+		return fmt.Errorf("project %q does not look like an Elixir project: no mix.exs or .git in %s or above. Pass the directory of a project, or any file in it", project, npe.Dir)
+	}
+	return fmt.Errorf("project %q: %w", project, err)
 }
 
 // connKey is the key of root's connection: the folder in its canonical
@@ -174,7 +238,7 @@ func connKey(root string) string {
 func (f *Frontend) sessionRoot(ss *mcp.ServerSession) string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if st, ok := f.sessions[ss]; ok {
+	if st, ok := f.sessions[ss]; ok && !st.refused {
 		return st.root
 	}
 	return f.cfg.Root
@@ -191,10 +255,17 @@ func (f *Frontend) projectBackend(ss *mcp.ServerSession, root string) (Backend, 
 	}
 	st, ok := f.sessions[ss]
 	if !ok {
-		f.mu.Unlock()
-		return nil, errClosed
+		// The session's root was refused, so the session has no state yet:
+		// it gets one with no root, which only holds its project
+		// connections. Its next call negotiates the root again.
+		st = &sessionState{refused: true, dirty: true}
+		f.sessions[ss] = st
+		go func() {
+			_ = ss.Wait()
+			f.detach(ss)
+		}()
 	}
-	if !st.container && st.key == key {
+	if !st.container && !st.refused && st.key == key {
 		b := f.conns[key].backend
 		f.mu.Unlock()
 		return b, nil

@@ -96,7 +96,7 @@ func (s *Server) renameFamily(module, name string) (*renameFamilyInfo, error) {
 			for _, d := range defs {
 				if p := sourceText(d.FilePath); p != "" && hasImplBefore(p, d.Line) {
 					return nil, s.renameRefusal(fmt.Sprintf(
-						"Dexter: the rename was not applied, because %s.%s has @impl, but Dexter cannot find the behaviour it implements; Dexter cannot rename it. No file was changed.",
+						"Dexter: cannot rename %s.%s: it has @impl, but Dexter cannot find the behaviour it implements. Make sure that the behaviour module, and the @behaviour or `use` that names it, are in the project; then rename again.",
 						module, name))
 				}
 			}
@@ -108,7 +108,7 @@ func (s *Server) renameFamily(module, name string) (*renameFamilyInfo, error) {
 		f.arities[cb.Arity] = true
 		if !inProject(cb.FilePath) {
 			return nil, s.renameRefusal(fmt.Sprintf(
-				"Dexter: the rename was not applied, because %s/%d implements the %s behaviour from a dependency; Dexter cannot rename it. No file was changed.",
+				"Dexter: cannot rename %s/%d: it is a callback of %s, which is outside the project (a dependency, Elixir, or OTP).",
 				name, cb.Arity, f.behaviour))
 		}
 	}
@@ -126,7 +126,7 @@ func (s *Server) renameFamily(module, name string) (*renameFamilyInfo, error) {
 		queue = queue[1:]
 		impls, err := s.store.LookupBehaviourImplementors(m)
 		if err != nil {
-			return nil, fmt.Errorf("cannot rename %s.%s: the index query failed (%v); nothing was renamed", module, name, err)
+			return nil, fmt.Errorf("cannot rename %s.%s: the index query failed (%v). Rename again", module, name, err)
 		}
 		for _, impl := range impls {
 			if seen[impl.Module] {
@@ -148,8 +148,8 @@ func (s *Server) renameFamily(module, name string) (*renameFamilyInfo, error) {
 			}
 			if !inProject(impl.FilePath) {
 				return nil, s.renameRefusal(fmt.Sprintf(
-					"Dexter: the rename was not applied, because %s, which implements %s.%s, is outside the project (in a dependency); Dexter cannot rename it. No file was changed.",
-					impl.Module, f.behaviour, name))
+					"Dexter: cannot rename %s.%s: %s implements it and is outside the project (in a dependency).",
+					f.behaviour, name, impl.Module))
 			}
 			if !slices.Contains(f.modules, impl.Module) {
 				f.modules = append(f.modules, impl.Module)
@@ -224,7 +224,7 @@ func (f *renameFamilyInfo) addDefaultArities(s *Server) error {
 				// belong to two families, and one name cannot serve both.
 				if other := s.otherCallbackOwner(file, f.behaviour, f.name, a); other != "" {
 					return s.renameRefusal(fmt.Sprintf(
-						"Dexter: the rename was not applied, because %s.%s has default arguments that also define %s/%d, a callback of the behaviour %s: the definition belongs to two callback families. No file was changed.",
+						"Dexter: cannot rename %s.%s: its default arguments also define %s/%d, a callback of %s, so one definition belongs to two behaviours.",
 						member, f.name, f.name, a, other))
 				}
 				f.memberArities[member][a] = true
@@ -330,8 +330,8 @@ func (f *renameFamilyInfo) notifyDynamicCalls(s *Server, source func(string) *pa
 	}
 	sort.Strings(found)
 	s.renameNotify(notify.Warning, fmt.Sprintf(
-		"Dexter: the rename did not change %d calls through a variable that can call the callback %s.%s (Dexter cannot know the module the variable holds): %s. Check them.",
-		len(found), f.behaviour, f.name, notify.Summarize(found)))
+		"Dexter: the rename did not change %s through a variable that can call %s.%s: %s. %s",
+		notify.Count(len(found), "call", "calls"), f.behaviour, f.name, notify.Summarize(found), checkThem(len(found))))
 }
 
 // notifyApplyCalls warns about the calls that name the function with an atom,
@@ -367,9 +367,21 @@ func (f *renameFamilyInfo) notifyApplyCalls(s *Server, source func(string) *pars
 		return
 	}
 	sort.Strings(found)
+	use := "use"
+	if len(found) == 1 {
+		use = "uses"
+	}
 	s.renameNotify(notify.Warning, fmt.Sprintf(
-		"Dexter: the rename did not change %d calls that name %s with the atom :%s (such as apply/3): %s. Check them.",
-		len(found), f.name, f.name, notify.Summarize(found)))
+		"Dexter: the rename did not change %s that %s the atom :%s (for example apply/3): %s. %s",
+		notify.Count(len(found), "call", "calls"), use, f.name, notify.Summarize(found), checkThem(len(found))))
+}
+
+// checkThem asks the user to check the n sites that a warning lists.
+func checkThem(n int) string {
+	if n == 1 {
+		return "Check it."
+	}
+	return "Check them."
 }
 
 // applyCalls returns the lines of `apply(Mod, :name, args)` (also

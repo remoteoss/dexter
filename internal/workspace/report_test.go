@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,8 +91,7 @@ func TestNewerIndexVersionIsShownUntilTheRebuildEnds(t *testing.T) {
 	client := notifytest.New()
 	defer rt.Reporter().Attach(client, false)()
 
-	want := fmt.Sprintf("Dexter: the index was written by a newer Dexter build (index version %d; this build uses %d). Rebuilding it now; navigation is limited until the rebuild ends. To avoid this, run the same Dexter build in every editor and terminal for this project.",
-		version.IndexVersion+1, version.IndexVersion)
+	want := "Dexter: the index was written by a newer Dexter build; rebuilding it for this one. Use the same dexter in every editor and terminal for this project."
 	got := client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "written by a newer Dexter build")
 	if got.Message != want {
 		t.Errorf("message =\n  %q\nwant\n  %q", got.Message, want)
@@ -127,7 +125,7 @@ func TestIndexThatCannotBeOpenedIsShown(t *testing.T) {
 	rt, release := openHeld(t, root)
 	client := notifytest.New()
 	defer rt.Reporter().Attach(client, false)()
-	got := client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Dexter: the index at "+store.DBPath(root)+" is damaged (")
+	got := client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Dexter: the index (.dexter/dexter.db) is damaged (")
 	if !strings.Contains(got.Message, "Dexter deleted it and is rebuilding it now") {
 		t.Errorf("message does not say what Dexter does: %q", got.Message)
 	}
@@ -142,19 +140,39 @@ func TestIndexThatCannotBeOpenedIsShown(t *testing.T) {
 }
 
 func TestIndexMessagesSayWhatHappened(t *testing.T) {
-	locked := lockedIndexMessage("/p", errors.New("database is locked"))
-	if !strings.Contains(locked, "Dexter did not change the index") || !strings.Contains(locked, "dexter stop --force") {
+	locked := lockedIndexMessage()
+	if !strings.Contains(locked, "dexter init") || !strings.Contains(locked, "dexter stop --force") || !strings.Contains(locked, ".dexter/dexter.db") {
 		t.Errorf("locked message gives no hint: %q", locked)
 	}
-	other := otherOpenFailureMessage("/p", errors.New("permission denied"))
+	other := otherOpenFailureMessage("/p", errors.New("open /p/.dexter/dexter.db: permission denied"))
 	if strings.Contains(other, "deleted it") || !strings.Contains(other, "did not delete it") {
 		t.Errorf("a failure that is not damage claims a delete: %q", other)
 	}
-	if older := versionMismatchMessage(3, 4, false); !strings.Contains(older, "older Dexter build (index version 3; this build uses 4)") {
+	if strings.Contains(other, "/p/") {
+		t.Errorf("the message has an absolute path: %q", other)
+	}
+	if older := versionMismatchMessage(3, 4, false); !strings.Contains(older, "older Dexter") || strings.Contains(older, "version 3") {
 		t.Errorf("older-build message = %q", older)
 	}
 	if none := versionMismatchMessage(0, 4, false); !strings.Contains(none, "did not finish") {
 		t.Errorf("no-version message = %q", none)
+	}
+}
+
+// The message for an index that an older dexter rebuilt again must give the
+// upgrade commands that README gives: the mise tool is
+// aqua:remoteoss/dexter, and the Homebrew formula is dexter-lsp.
+func TestOlderBuildAgainMessageGivesTheRealUpgradeCommands(t *testing.T) {
+	again := versionMismatchMessage(3, 4, true)
+	for _, want := range []string{"`mise upgrade aqua:remoteoss/dexter`", "`brew upgrade dexter-lsp`", "restart that editor"} {
+		if !strings.Contains(again, want) {
+			t.Errorf("message does not contain %q: %q", want, again)
+		}
+	}
+	for _, wrong := range []string{"`mise upgrade dexter`", "`brew upgrade dexter`", "index version"} {
+		if strings.Contains(again, wrong) {
+			t.Errorf("message contains %q: %q", wrong, again)
+		}
 	}
 }
 
@@ -185,7 +203,7 @@ func TestRepeatedUpgradeSaysAnOlderBuildRebuiltTheIndex(t *testing.T) {
 	}
 
 	writeStaleIndex(t, root, version.IndexVersion-1)
-	if m := message(open()); !strings.Contains(m, "This occurs one time after an upgrade") {
+	if m := message(open()); !strings.Contains(m, "once after an upgrade") {
 		t.Fatalf("first upgrade: %q", m)
 	}
 	if got := store.UpgradedBy(root); got != version.IndexVersion {
@@ -197,7 +215,7 @@ func TestRepeatedUpgradeSaysAnOlderBuildRebuiltTheIndex(t *testing.T) {
 		_ = os.Remove(f)
 	}
 	writeStaleIndex(t, root, version.IndexVersion-1)
-	if m := message(open()); !strings.Contains(m, "rebuilt this project's index again") || !strings.Contains(m, "mise upgrade dexter") {
+	if m := message(open()); !strings.Contains(m, "an older dexter rebuilt this project's index") || !strings.Contains(m, "mise upgrade aqua:remoteoss/dexter") {
 		t.Fatalf("second upgrade: %q", m)
 	}
 
@@ -254,7 +272,7 @@ func TestUpgradeOfAnOlderSchemaIsReportedAsAnUpgrade(t *testing.T) {
 			msg = c.Message
 		}
 	}
-	if !strings.Contains(msg, "older Dexter build (index version 14") {
+	if !strings.Contains(msg, "the index is from an older Dexter") {
 		t.Fatalf("an upgrade from the 0.7 schema is not reported as one: %q", msg)
 	}
 	if store.UpgradedBy(root) != version.IndexVersion {
@@ -332,7 +350,7 @@ func TestLockedIndexIsNeverDeleted(t *testing.T) {
 		_ = s.Close()
 		t.Fatal("openStore opened an index that another process holds locked")
 	}
-	if !strings.Contains(err.Error(), "another process holds the index") {
+	if !strings.Contains(err.Error(), "another process locks the index") {
 		t.Errorf("error = %q", err)
 	}
 	if !r.Active(lsp.CondIndexUnavailable) || r.Active(lsp.CondIndexRebuild) {
@@ -360,7 +378,6 @@ func TestUnreadableIndexIsNotDeleted(t *testing.T) {
 	quietReportEnv(t)
 	root := t.TempDir()
 	seedIndex(t, root)
-	dir := store.DBDir(root)
 	if err := os.Chmod(store.DBPath(root), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +394,7 @@ func TestUnreadableIndexIsNotDeleted(t *testing.T) {
 	}
 	conditions := r.Conditions()
 	if len(conditions) != 1 || conditions[0].Key != lsp.CondIndexUnavailable || conditions[0].Severity != notify.Error ||
-		!strings.Contains(conditions[0].Message, "Dexter did not delete it") || !strings.Contains(conditions[0].Message, dir) {
+		!strings.Contains(conditions[0].Message, "Dexter did not delete it") || !strings.Contains(conditions[0].Message, ".dexter/dexter.db") || strings.Contains(conditions[0].Message, root) {
 		t.Fatalf("conditions = %+v", conditions)
 	}
 }
@@ -404,7 +421,7 @@ func TestRootThatIsNotAProjectIsShown(t *testing.T) {
 	r = notify.New()
 	r.SetLogf(func(string, ...any) {})
 	reportRoot(home, r)
-	if c := r.Conditions(); len(c) != 1 || !strings.Contains(c[0].Message, "is your home directory, not a project") {
+	if c := r.Conditions(); len(c) != 1 || !strings.Contains(c[0].Message, "opened your home directory, not a project") {
 		t.Fatalf("conditions = %+v", c)
 	}
 }
@@ -467,11 +484,11 @@ func TestUnavailableWatchingIsShownAndItsRecovery(t *testing.T) {
 	client := notifytest.New()
 	defer rt.Reporter().Attach(client, false)()
 
-	got := client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Dexter: cannot watch the files of "+root+" (too many open files)")
+	got := client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Dexter: cannot watch the project's files (too many open files)")
 	if !strings.Contains(got.Message, "Files that you save in the editor are still indexed") {
 		t.Errorf("message does not say what still works: %q", got.Message)
 	}
-	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: file watching works again for "+root)
+	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: file watching works again")
 	watchMessages := 0
 	for _, m := range client.Messages() {
 		if strings.Contains(m.Message, "watch") {
@@ -499,15 +516,17 @@ func TestWatcherFallbackAndCoverageAreShown(t *testing.T) {
 	rt.watcher = w
 	rt.reportWatcherStarted(w)
 
-	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "the native file watcher is not available for "+root+" (macOS FSEvents: stream failed)")
-	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Dexter: 2 directories ("+a+" and 1 more) under "+root+" cannot be watched")
+	// The fallback has no action for the user: an Info, which an editor
+	// that attaches later does not get.
+	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: macOS file events are not available; Dexter watches each directory instead.")
+	client.WaitMessage(t, reportWait, protocol.MessageTypeWarning, "Dexter: 2 directories (a and 1 more) cannot be watched")
 
 	// One directory comes back: still degraded, so no new message.
 	delete(backend.failed, a)
 	rt.reportCoverage()
 	delete(backend.failed, b)
 	rt.reportCoverage()
-	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: file watching covers the whole project again")
+	client.WaitMessage(t, reportWait, protocol.MessageTypeInfo, "Dexter: all directories of the project can be watched again")
 	if n := len(client.Messages()); n != 3 {
 		t.Errorf("got %d messages, want 3:\n%s", n, client.Dump())
 	}

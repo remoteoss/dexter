@@ -45,7 +45,7 @@ func (h *Handler) moduleAPI(ctx context.Context, args ModuleAPIParams) (string, 
 		if h.settled(ctx) {
 			return h.moduleAPI(ctx, args)
 		}
-		return fmt.Sprintf("Module %s is not in the index. Use dexter_search to find the right name.%s", module, h.notWatchingNote()), nil
+		return fmt.Sprintf("%s is not in the index. Use dexter_search to find the right name.%s", module, h.notWatchingNote()), nil
 	}
 
 	var b strings.Builder
@@ -55,7 +55,7 @@ func (h *Handler) moduleAPI(ctx context.Context, args ModuleAPIParams) (string, 
 	}
 	fmt.Fprintf(&b, "%s %s - %s:%d\n", kind, module, h.relPath(moduleDef.FilePath), moduleDef.Line)
 	if isProtocol && implCount > 0 {
-		fmt.Fprintf(&b, "%d defimpl implementation(s); list them with dexter_implementations.\n", implCount)
+		fmt.Fprintf(&b, "%s; list them with dexter_implementations.\n", plural(implCount, "defimpl implementation", "defimpl implementations"))
 	}
 
 	if moduledoc := h.extractModuledoc(moduleDef.FilePath, moduleDef.Line); moduledoc != "" {

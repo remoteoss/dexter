@@ -119,7 +119,7 @@ func (t *diskTxn) stage() error {
 					(*notify.Reporter)(nil).Panicked("request", "a rename file stage", value, debug.Stack())
 					mu.Lock()
 					if first == nil {
-						first = fmt.Errorf("the rename was not applied, because an internal error occurred while it prepared %s (%v). No file was changed", t.rel(c.from), value)
+						first = fmt.Errorf("internal error while preparing %s (%v)", t.rel(c.from), value)
 					}
 					mu.Unlock()
 				}
@@ -571,17 +571,17 @@ func (s *Server) stageError(err error) error {
 	var ae *appearedError
 	switch {
 	case errors.As(err, &ce):
-		msg = fmt.Sprintf("Dexter: the rename was not applied, because %s changed on disk while the rename ran. No file was changed; rename again.", s.displayPath(ce.path))
+		msg = fmt.Sprintf("Dexter: cannot rename: %s changed on disk while the rename ran. Rename again.", s.displayPath(ce.path))
 	case errors.As(err, &ae):
-		msg = fmt.Sprintf("Dexter: the rename was not applied, because %s appeared while the rename ran, and the rename must move a file there. No file was changed.", s.displayPath(ae.path))
+		msg = fmt.Sprintf("Dexter: cannot rename: %s appeared while the rename ran, and the rename must move a file there. Remove or rename it, then rename again.", s.displayPath(ae.path))
 	case errors.As(err, &te):
-		msg = fmt.Sprintf("Dexter: the rename was not applied, because Dexter cannot create a temporary file in %s (%s), and it writes no file in place. No file was changed. Make the directory writable, then rename again.",
+		msg = fmt.Sprintf("Dexter: cannot rename: Dexter cannot create a temporary file in %s (%s), and it writes no file in place. Make the directory writable, then rename again.",
 			s.displayPath(te.dir), errText(te.err))
 	case errors.As(err, &pe):
-		msg = fmt.Sprintf("Dexter: the rename was not applied, because Dexter could not write the new text of %s (%s). No file was changed.",
+		msg = fmt.Sprintf("Dexter: cannot rename: Dexter could not write the new text of %s (%s). Fix the cause, then rename again.",
 			s.displayPath(pe.path), errText(pe.err))
 	default:
-		msg = fmt.Sprintf("Dexter: the rename was not applied, because Dexter could not write the new text (%v). No file was changed.", err)
+		msg = fmt.Sprintf("Dexter: cannot rename: Dexter could not write the new text (%v). Fix the cause, then rename again.", err)
 	}
 	s.renameNotify(notify.Error, msg)
 	return errors.New(strings.TrimPrefix(msg, "Dexter: "))
@@ -615,12 +615,12 @@ func (s *Server) openMoveErr(paths []string) error {
 		shown[i] = s.displayPath(p)
 	}
 	sort.Strings(shown)
-	verb := "is"
+	it := "it"
 	if len(shown) > 1 {
-		verb = "are"
+		it = "them"
 	}
-	msg := fmt.Sprintf("Dexter: %s %s open in another editor; close it there, then rename again. The rename must move the file, and the other editor would save it back under its old name. No file was changed.",
-		notify.Summarize(shown), verb)
+	msg := fmt.Sprintf("Dexter: cannot rename: %s %s open in an editor, and the rename must move %s. Close %s, then rename again.",
+		notify.Summarize(shown), isAre(len(shown)), it, it)
 	s.renameNotify(notify.Error, msg)
 	return errors.New(strings.TrimPrefix(msg, "Dexter: "))
 }
@@ -701,7 +701,7 @@ func (s *Server) commitDisk(txn *diskTxn, requester renameRequester) (*commitRes
 	}
 	if res.rolledBack != "" && len(res.changed) == 0 {
 		return nil, s.renameRefusal(fmt.Sprintf(
-			"Dexter: the rename was not applied, because Dexter could not replace %s (%s). The files it had already replaced were restored; no file was changed.",
+			"Dexter: cannot rename: Dexter could not replace %s (%s). It restored the files it had already replaced, so no file was changed. Fix the cause, then rename again.",
 			s.displayPath(res.rolledBack), errText(res.cause)))
 	}
 	if msg := res.failures.message(); msg != "" {
@@ -748,7 +748,7 @@ func (s *Server) recheckOpenFiles(txn *diskTxn, requester renameRequester) error
 	}
 	if len(opened) > 0 {
 		sort.Strings(opened)
-		msg := fmt.Sprintf("Dexter: the rename was not applied, because an editor opened %s while the rename ran. No file was changed; rename again.",
+		msg := fmt.Sprintf("Dexter: cannot rename: an editor opened %s while the rename ran. Rename again.",
 			notify.Summarize(opened))
 		s.renameNotify(notify.Error, msg)
 		return errors.New(strings.TrimPrefix(msg, "Dexter: "))
@@ -775,14 +775,14 @@ func (s *Server) recheckDisk(txn *diskTxn) error {
 	}
 	if len(appeared) > 0 {
 		sort.Strings(appeared)
-		return s.renameRefusal(fmt.Sprintf("Dexter: the rename was not applied, because %s appeared while the rename ran, and the rename must move a file there. No file was changed.",
+		return s.renameRefusal(fmt.Sprintf("Dexter: cannot rename: %s appeared while the rename ran, and the rename must move a file there. Remove or rename it, then rename again.",
 			notify.Summarize(appeared)))
 	}
 	if len(changed) == 0 {
 		return nil
 	}
 	sort.Strings(changed)
-	return s.renameRefusal(fmt.Sprintf("Dexter: the rename was not applied, because %s changed on disk while the rename ran. No file was changed; rename again.",
+	return s.renameRefusal(fmt.Sprintf("Dexter: cannot rename: %s changed on disk while the rename ran. Rename again.",
 		notify.Summarize(changed)))
 }
 

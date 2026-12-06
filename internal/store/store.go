@@ -72,7 +72,26 @@ func (s *Store) wrote() { s.gen.Add(1) }
 // DBPath returns the canonical database path for a project root:
 // <root>/.dexter/dexter.db
 func DBPath(projectRoot string) string {
-	return filepath.Join(projectRoot, ".dexter", "dexter.db")
+	return filepath.Join(projectRoot, DBRelPath())
+}
+
+// DBRelPath is the database path relative to the project root, for messages.
+func DBRelPath() string {
+	return filepath.Join(".dexter", "dexter.db")
+}
+
+// DisplayPath is path relative to root when it is below root, for messages,
+// and path itself otherwise (also for root itself). Only ".." as a whole
+// path element leaves root: a directory named "..cache" is inside it.
+func DisplayPath(root, path string) string {
+	if root == "" {
+		return path
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return path
+	}
+	return rel
 }
 
 // DBDir returns the directory that holds the database: <root>/.dexter
@@ -146,9 +165,30 @@ func migrateLegacyLayout(projectRoot string) error {
 	return nil
 }
 
+// Close closes the database and returns when SQLite has closed every
+// connection. database/sql closes a connection that is in use only when its
+// user releases it, after DB.Close returns; with WAL, the close of the last
+// connection checkpoints and deletes the -wal and -shm files. Without the
+// wait, a query that was still running at Close (from work that its owner
+// did not wait for) would touch the index files after Close returned: while
+// a test removes its directory, or after a daemon shut down. The wait ends
+// after closeWait, with a log line, so that a stuck query cannot hold a
+// shutdown.
 func (s *Store) Close() error {
-	return s.db.Close()
+	err := s.db.Close()
+	deadline := time.Now().Add(closeWait)
+	for s.db.Stats().OpenConnections > 0 {
+		if time.Now().After(deadline) {
+			log.Printf("Warning: %d index connections were still in use %s after the index closed", s.db.Stats().OpenConnections, closeWait)
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return err
 }
+
+// closeWait bounds the wait in Close for connections that are in use.
+var closeWait = 5 * time.Second
 
 // Checkpoint runs a TRUNCATE WAL checkpoint: it flushes committed WAL frames
 // into the main database file and then shrinks the -wal file back to zero
@@ -587,6 +627,17 @@ func (s *Store) IsEmpty() bool {
 	var count int
 	err := s.db.QueryRow("SELECT COUNT(*) FROM files").Scan(&count)
 	return err == nil && count == 0
+}
+
+// CountFilesUnder counts the indexed files below dir. It is a range scan on
+// the unique path index (paths from prefix up to, not including, prefix with
+// its separator incremented), so it reads no file rows.
+func (s *Store) CountFilesUnder(dir string) (int, error) {
+	prefix := filepath.Clean(dir) + string(filepath.Separator)
+	upper := prefix[:len(prefix)-1] + string(filepath.Separator+1)
+	var n int
+	err := s.db.QueryRow("SELECT COUNT(*) FROM files WHERE path >= ? AND path < ?", prefix, upper).Scan(&n)
+	return n, err
 }
 
 func (s *Store) GetFileMtime(path string) (int64, bool) {

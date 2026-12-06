@@ -16,7 +16,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -51,6 +50,9 @@ type Handler struct {
 	// behind is set when settled stopped waiting before the index had the
 	// watcher's events.
 	behind bool
+	// startGen is the store's write generation when the call started; see
+	// settled.
+	startGen uint64
 }
 
 // NewHandler returns a Handler over the runtime's store and the given language
@@ -89,7 +91,8 @@ func newToolSpec[In any](t mcp.Tool, body func(*Handler, context.Context, In) (s
 	}
 }
 
-// toolSpecs lists every tool in the order that tools/list shows them.
+// toolSpecs lists every tool. The order is only the order of registration:
+// the SDK's tools/list sorts the tools by name.
 func toolSpecs() []toolSpec {
 	// The pointer hints distinguish explicit false from unset; clients must
 	// treat unset pessimistically (destructive, open world).
@@ -117,7 +120,7 @@ func toolSpecs() []toolSpec {
 		newToolSpec(mcp.Tool{
 			Name:        "dexter_references",
 			Annotations: readOnly,
-			Description: "All call sites of an Elixir module or function, resolved through aliases, imports, and use-chain injection that grep cannot see, each with the function (or test block) that holds it. Use for any 'who calls or uses X' question; pass callees: true to also list what the function calls.",
+			Description: "All call sites of an Elixir function, or the aliases, imports, and uses of a module, resolved through aliases, imports, and use-chain injection that grep cannot see, each with the function (or test block) that holds it. Use for any 'who calls or uses X' question; pass callees: true to also list what the function calls.",
 		}, (*Handler).references),
 		newToolSpec(mcp.Tool{
 			Name:        "dexter_module_api",
@@ -137,11 +140,11 @@ func toolSpecs() []toolSpec {
 		newToolSpec(mcp.Tool{
 			Name:        "dexter_reindex",
 			Annotations: &mcp.ToolAnnotations{DestructiveHint: new(bool), IdempotentHint: true, OpenWorldHint: new(bool)},
-			Description: "Force an immediate incremental reindex. The index updates automatically as files change, and a lookup that finds nothing first waits for pending changes; use this only when dexter_workspace says file watching is not active. It writes only dexter's own index database.",
+			Description: "Reindex now. Needed only when dexter_workspace says file watching is not active; the index otherwise follows file changes.",
 		}, (*Handler).reindex),
 		newToolSpec(mcp.Tool{
 			Name:        renameToolName,
-			Description: "Rename an Elixir module or function across the whole workspace, exactly like an editor rename: writes the changes to disk (all files or none), moves files that follow the naming convention, renames a behaviour callback together with its implementations, and updates the index. Files open in an editor without unsaved changes are written too; if a file it must change has unsaved changes in an editor, nothing is changed and the error names the file to save. Reports every file changed; review with git diff.",
+			Description: "Rename an Elixir module or function in the whole project, like an editor rename. Writes all files or none, moves files that follow the naming convention, and renames a callback with its implementations. If a file has unsaved editor changes, nothing changes and the error names the file. Lists the changed files.",
 			Annotations: &mcp.ToolAnnotations{OpenWorldHint: new(bool)},
 		}, (*Handler).rename),
 	}
@@ -174,10 +177,19 @@ func (h *Handler) Call(ctx context.Context, name string, args json.RawMessage, w
 		return "", err
 	}
 	call := &Handler{rt: h.rt, lsp: h.lsp, store: h.store, projectRoot: h.projectRoot}
+	if call.store != nil {
+		// Read before the tool's first lookup, so that settled sees a write
+		// that lands between an empty lookup and its wait.
+		call.startGen = call.store.WriteGeneration()
+	}
 	text, err := spec.run(call, ctx, args)
 	var noteList []string
-	if !spec.ownStatus {
-		if n := h.indexNotes(); n != "" {
+	// An error that states the index condition itself, and a refused rename
+	// (which changed no file, so an incomplete index does not matter to it),
+	// get no index notes.
+	var stateErr *indexStateError
+	if !spec.ownStatus && !errors.As(err, &stateErr) && (err == nil || name != renameToolName) {
+		if n := call.indexNotes(); n != "" {
 			noteList = append(noteList, n)
 		}
 	}
@@ -202,43 +214,59 @@ func (h *Handler) Call(ctx context.Context, name string, args json.RawMessage, w
 
 // indexNotes describes an index that is still building, or that has a warning
 // or an error, the same conditions that an editor shows and that `dexter
-// lookup` prints. It is empty for a ready index with no such condition.
+// lookup` prints, in words for an agent (conditionNote). It is empty for a
+// ready index with no such condition.
 func (h *Handler) indexNotes() string {
 	var notes []string
-	if !h.rt.IsReady() {
-		notes = append(notes, "Note: the workspace index is still building, so this answer can be incomplete. Retry shortly for complete results.")
-	}
+	building := false
 	for _, c := range h.rt.IndexConditions() {
+		if _, ok := indexBuilding(c); ok {
+			// The condition says why the index is not ready.
+			building = true
+		}
 		if c.Severity == notify.Info {
 			continue
 		}
-		notes = append(notes, fmt.Sprintf("Note (%s): %s", c.Severity, strings.TrimPrefix(c.Message, "Dexter: ")))
+		notes = append(notes, h.conditionNote(c))
+	}
+	if !h.rt.IsReady() && !building {
+		notes = append([]string{"Note: the index is still building; answers can be incomplete. Retry in a minute."}, notes...)
 	}
 	return strings.Join(notes, "\n")
 }
+
+// indexStateError is an error that states the index condition itself, so Call
+// adds no index notes to it.
+type indexStateError struct{ msg string }
+
+func (e *indexStateError) Error() string { return e.msg }
+
+// readyState is how dexter_workspace shows a ready index; the rename refusal
+// names it.
+const readyState = "Index state: ready"
 
 // renameAllowed refuses a rename while the index is incomplete: the rename
 // finds its sites in the index, so it would change some call sites and leave
 // others with the old name.
 func (h *Handler) renameAllowed() error {
-	if !h.rt.IsReady() {
-		return errors.New("the workspace index is still building, so a rename now could miss call sites. Nothing was changed. Retry when dexter_workspace shows the index as ready")
-	}
+	retry := fmt.Sprintf("No file was changed. Retry when dexter_workspace shows %q.", readyState)
 	for _, c := range h.rt.IndexConditions() {
-		switch c.Key {
-		case lsp.CondIndexBuild, lsp.CondIndexRebuild, lsp.CondIndexUnavailable, lsp.CondIndexFallback:
-			return fmt.Errorf("the index is not complete, so a rename now could miss call sites. Nothing was changed. %s", strings.TrimPrefix(c.Message, "Dexter: "))
+		if state, ok := indexBuilding(c); ok {
+			return &indexStateError{fmt.Sprintf("The index is %s, so a rename now could miss call sites. %s", state, retry)}
 		}
+		if c.Key == lsp.CondIndexUnavailable {
+			return &indexStateError{"The index cannot be used, so a rename now could miss call sites. No file was changed. Run `dexter log` for the cause."}
+		}
+	}
+	if !h.rt.IsReady() {
+		return &indexStateError{"The index is still building, so a rename now could miss call sites. " + retry}
 	}
 	return nil
 }
 
 // relPath renders p relative to the project root when it is inside it.
 func (h *Handler) relPath(p string) string {
-	if rel, err := filepath.Rel(h.projectRoot, p); err == nil && !strings.HasPrefix(rel, "..") {
-		return rel
-	}
-	return p
+	return store.DisplayPath(h.projectRoot, p)
 }
 
 // symbolName renders Module.function/arity (or just the module name).

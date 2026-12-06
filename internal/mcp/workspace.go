@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/remoteoss/dexter/internal/lsp"
+	"github.com/remoteoss/dexter/internal/notify"
 	"github.com/remoteoss/dexter/internal/version"
 )
 
@@ -36,31 +38,72 @@ func (h *Handler) workspace(ctx context.Context, args WorkspaceParams) (string, 
 	if st.StdlibRoot != "" {
 		fmt.Fprintf(&b, "\nElixir stdlib: %s (indexed; stdlib symbols resolve in lookups)\n", st.StdlibRoot)
 	} else {
-		fmt.Fprintf(&b, "\nElixir stdlib: not detected. Set DEXTER_ELIXIR_LIB_ROOT to enable stdlib lookups.\n")
+		fmt.Fprintf(&b, "\nElixir stdlib: not found, so stdlib modules (Enum, String, ...) do not resolve. Ask the user to install the project's Elixir version (for example `mise install`) or to set DEXTER_ELIXIR_LIB_ROOT.\n")
 	}
 
-	fmt.Fprintf(&b, "\nIndex: %d files, %d definitions, %d references\n", st.Files, st.Definitions, st.References)
-	if st.Ready {
-		fmt.Fprintf(&b, "Index state: ready\n")
-	} else {
-		fmt.Fprintf(&b, "Index state: still building; answers can be incomplete until it is ready\n")
+	files := plural(st.Files, "file", "files")
+	if st.StdlibRoot != "" {
+		if stdlib, ok := h.stdlibFiles(st.StdlibRoot); ok && stdlib > 0 {
+			files = fmt.Sprintf("%s (%d stdlib)", plural(st.Files-stdlib, "project file", "project files"), stdlib)
+		}
 	}
+	fmt.Fprintf(&b, "\nIndex: %s, %s, %s\n", files, plural(st.Definitions, "definition", "definitions"), plural(st.References, "reference", "references"))
+	conditions := h.rt.Reporter().Conditions()
+	fmt.Fprintf(&b, "%s\n", indexState(st.Ready, conditions))
 	if st.IndexVersion != st.ExpectedIndexVersion && st.Ready {
-		fmt.Fprintf(&b, "WARNING: index version %d does not match this binary (%d). Run `dexter stop --force` in the project so the next call starts a current daemon (a plain stop is refused while this MCP session is attached).\n", st.IndexVersion, st.ExpectedIndexVersion)
+		fmt.Fprintf(&b, "WARNING: the running Dexter daemon uses an index format that this dexter does not. Ask the user to run `dexter stop --force` in the project; the next call starts a current daemon.\n")
 	}
 	if st.Watching {
-		fmt.Fprintf(&b, "\nThe index updates automatically as files change and on git branch switches; dexter_reindex forces an immediate update.\n")
+		fmt.Fprintf(&b, "\nThe index follows file changes and git branch switches.\n")
 	} else {
-		fmt.Fprintf(&b, "\nFile watching is not active, so the index updates only on git branch switches, editor saves, and dexter_reindex.\n")
+		fmt.Fprintf(&b, "\nFile watching is not active, so the index updates only on git branch switches, editor saves, and dexter_reindex. Call dexter_reindex after changing files.\n")
 	}
 
-	if conditions := h.rt.Reporter().Conditions(); len(conditions) > 0 {
+	var listed []string
+	for _, c := range conditions {
+		if c.Key == condStdlib && st.StdlibRoot == "" {
+			// The stdlib line says it.
+			continue
+		}
+		if n := h.conditionNote(c); strings.HasPrefix(n, "Note: ") {
+			listed = append(listed, strings.TrimPrefix(n, "Note: "))
+		} else {
+			listed = append(listed, fmt.Sprintf("%s: %s", c.Severity, strings.TrimPrefix(c.Message, "Dexter: ")))
+		}
+	}
+	if len(listed) > 0 {
 		fmt.Fprintf(&b, "\nWorkspace conditions:\n")
-		for _, c := range conditions {
-			fmt.Fprintf(&b, "  %s: %s\n", c.Severity, strings.TrimPrefix(c.Message, "Dexter: "))
+		for _, l := range listed {
+			fmt.Fprintf(&b, "  %s\n", l)
 		}
 	}
 	return b.String(), nil
+}
+
+// indexState is the line that tells whether the index is complete. The rename
+// refusal names its ready form (readyState).
+func indexState(ready bool, conditions []notify.Condition) string {
+	for _, c := range conditions {
+		if !strings.HasPrefix(c.Key, lsp.IndexConditionPrefix) {
+			continue
+		}
+		if state, ok := indexBuilding(c); ok {
+			return "Index state: " + state + "; answers can be incomplete until it is ready"
+		}
+		if c.Key == lsp.CondIndexUnavailable {
+			return "Index state: cannot be used; run `dexter log` for the cause"
+		}
+	}
+	if !ready {
+		return "Index state: still building; answers can be incomplete until it is ready"
+	}
+	return readyState
+}
+
+// stdlibFiles counts the indexed files below the stdlib root.
+func (h *Handler) stdlibFiles(stdlibRoot string) (int, bool) {
+	n, err := h.store.CountFilesUnder(stdlibRoot)
+	return n, err == nil
 }
 
 // findMixProjects lists mix.exs locations relative to root: the root itself,

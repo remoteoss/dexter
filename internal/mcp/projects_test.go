@@ -1,9 +1,16 @@
 package mcp
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // containerDir lays out a folder that holds other repositories: a clone of a
@@ -95,7 +102,7 @@ func TestContainerSession_OnlyIndexedProjectAnswers(t *testing.T) {
 
 	out := mustTool(t, cs, "dexter_definition", map[string]any{"module": "Shop"})
 	wantContains(t, out, "root="+featureA)
-	wantContains(t, out, "the only one with a Dexter index")
+	wantContains(t, out, `Note: answered from project "shop-worktrees/feature-a" (the only indexed one). Pass project for another.`)
 }
 
 // A monorepo with a worktree inside it is one project: no change.
@@ -189,4 +196,149 @@ func TestProjectArgument_OtherSpellingOfTheSessionRoot(t *testing.T) {
 	cs, _ := e.connect(nil, fileURI(root))
 	wantContains(t, mustTool(t, cs, "dexter_definition", map[string]any{"module": "Shop", "project": filepath.Join(clone, "apps", "shop")}), "root="+clone)
 	wantContains(t, mustTool(t, cs, "dexter_definition", map[string]any{"module": "Shop", "project": resolved}), "root="+clone)
+}
+
+// A session whose root is refused (not a project, or the home directory)
+// still answers a call that names a project: the project argument selects a
+// checkout in any session. A call without one gets the next step.
+func TestRefusedSessionRoot_ProjectArgumentWorks(t *testing.T) {
+	e := setupNegotiation(t)
+	loose := t.TempDir() // no mix.exs or .git
+	writeSource(t, loose, "app/mix.exs", "defmodule App.MixProject do\nend\n")
+	cs, _ := e.connect(nil, fileURI(loose))
+
+	out, ok := toolText(t, cs, "dexter_search", map[string]any{"query": "x"})
+	if ok {
+		t.Fatalf("a call without a project succeeded in a refused session: %s", out)
+	}
+	wantContains(t, out, "does not look like an Elixir project", "Pass project with the path of an Elixir project (a directory with mix.exs or .git)")
+
+	project, _ := projectDir(t)
+	wantContains(t, mustTool(t, cs, "dexter_search", map[string]any{"query": "x", "project": project}), "root="+project)
+	// A relative project starts at the refused root.
+	wantContains(t, mustTool(t, cs, "dexter_definition", map[string]any{"module": "App", "project": "app"}), "root="+filepath.Join(loose, "app"))
+	// A project argument that is not a project is still refused.
+	out, ok = toolText(t, cs, "dexter_search", map[string]any{"query": "x", "project": loose})
+	if ok {
+		t.Fatalf("a project that is not one succeeded: %s", out)
+	}
+	wantContains(t, out, "does not look like an Elixir project")
+
+	if n := e.connCount(); n != 2 {
+		t.Errorf("%d daemon connections, want 2", n)
+	}
+	_ = cs.Close()
+	eventually(t, "the project connections close", func() bool { return e.connCount() == 0 })
+}
+
+// A refused root is remembered until the client's roots change, so a session
+// that names a project in each call does not ask the client for its roots
+// and resolve them again at every call.
+func TestRefusedRootIsRememberedUntilRootsChange(t *testing.T) {
+	loose := t.TempDir() // no mix.exs or .git
+	var resolves atomic.Int32
+	e := setupNegotiationWith(t, Config{Root: t.TempDir(), ResolveRoot: func(dir string) (string, error) {
+		if dir == loose {
+			resolves.Add(1)
+		}
+		return defaultResolveRoot(dir)
+	}})
+	cs, client := e.connect(nil, fileURI(loose))
+	project, projectURI := projectDir(t)
+	for i := 0; i < 3; i++ {
+		wantContains(t, mustTool(t, cs, "dexter_search", map[string]any{"query": "x", "project": project}), "root="+project)
+	}
+	if _, ok := toolText(t, cs, "dexter_search", map[string]any{"query": "x"}); ok {
+		t.Fatal("a call without a project succeeded in a refused session")
+	}
+	if n := resolves.Load(); n != 1 {
+		t.Errorf("the refused root was resolved %d times, want 1", n)
+	}
+
+	// New roots: the session negotiates again and gets the new project.
+	client.RemoveRoots(fileURI(loose))
+	client.AddRoots(&mcp.Root{URI: projectURI})
+	eventually(t, "the session uses its new root", func() bool {
+		out, ok := toolText(t, cs, "dexter_search", map[string]any{"query": "x"})
+		return ok && strings.Contains(out, "root="+project)
+	})
+}
+
+// A refusal ends by itself after refusalTTL: a client root that does not
+// exist yet is resolved again when it is made, with no roots change (and a
+// roots change that came before the refusal was stored cannot pin it).
+func TestRefusedRootIsResolvedAgainAfterTheTTL(t *testing.T) {
+	old := refusalTTL
+	refusalTTL = 50 * time.Millisecond
+	t.Cleanup(func() { refusalTTL = old })
+	e := setupNegotiation(t)
+	later := filepath.Join(t.TempDir(), "later")
+	cs, _ := e.connect(nil, fileURI(later))
+	if out, ok := toolText(t, cs, "dexter_search", map[string]any{"query": "x"}); ok {
+		t.Fatalf("a root that does not exist was not refused: %s", out)
+	}
+	if err := os.MkdirAll(filepath.Join(later, ".git"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the session uses the root once it exists", func() bool {
+		out, ok := toolText(t, cs, "dexter_search", map[string]any{"query": "x"})
+		return ok && strings.Contains(out, "root="+later)
+	})
+}
+
+// The same for a launch directory that is refused when the client gives no
+// roots.
+func TestRefusedFallbackRoot_ProjectArgumentWorks(t *testing.T) {
+	e := setupNegotiationWith(t, Config{Root: t.TempDir(), FallbackErr: errors.New("refusing to use the launch directory")})
+	cs, _ := e.connect(&mcp.ClientOptions{Capabilities: &mcp.ClientCapabilities{}})
+	project, _ := projectDir(t)
+	wantContains(t, mustTool(t, cs, "dexter_search", map[string]any{"query": "x", "project": project}), "root="+project)
+	// The session's root is negotiated again at each call: still refused.
+	out, ok := toolText(t, cs, "dexter_search", map[string]any{"query": "x"})
+	if ok || !strings.Contains(out, "refusing to use the launch directory") {
+		t.Fatalf("session without roots was not refused: %s", out)
+	}
+}
+
+// A project argument that does not exist names the path that was tried.
+func TestProjectArgument_MissingSaysSo(t *testing.T) {
+	e := setupNegotiation(t)
+	root, uri := projectDir(t)
+	cs, _ := e.connect(nil, uri)
+	out, ok := toolText(t, cs, "dexter_search", map[string]any{"query": "x", "project": "nope"})
+	if ok {
+		t.Fatalf("a missing project succeeded: %s", out)
+	}
+	wantContains(t, out, `project "nope" does not exist (`+filepath.Join(root, "nope")+`). Pass a directory that dexter_workspace lists`)
+	wantNotContains(t, out, "stat ")
+}
+
+// In a folder of repositories, a relative file of dexter_file_outline starts
+// at the folder (as the project argument does), so it finds its project, and
+// the project's daemon gets it as an absolute path. A path relative to the
+// only indexed project still goes to that project.
+func TestContainerSession_RelativeFileOutline(t *testing.T) {
+	e := setupNegotiation(t)
+	root, _, featureA, featureB := containerDir(t)
+	markIndexed(t, featureA)
+	cs, _ := e.connect(nil, fileURI(root))
+
+	rel := filepath.Join("shop-worktrees", "feature-b", "apps", "shop", "lib", "shop.ex")
+	wantContains(t, mustTool(t, cs, "dexter_file_outline", map[string]any{"file": rel}), "root="+featureB)
+	var sent FileOutlineParams
+	if err := json.Unmarshal(e.backendsFor(featureB)[0].args(), &sent); err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(root, rel); sent.File != want {
+		t.Errorf("the daemon got file %q, want %q", sent.File, want)
+	}
+
+	out := mustTool(t, cs, "dexter_file_outline", map[string]any{"file": "apps/shop/lib/shop.ex"})
+	wantContains(t, out, "root="+featureA)
+	if err := json.Unmarshal(e.backendsFor(featureA)[0].args(), &sent); err != nil {
+		t.Fatal(err)
+	}
+	if sent.File != "apps/shop/lib/shop.ex" {
+		t.Errorf("the daemon got file %q, want the project-relative path", sent.File)
+	}
 }

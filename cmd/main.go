@@ -26,15 +26,21 @@ import (
 
 func main() {
 	var rootDir string
+	// started is set once flags and arguments were accepted, so that an error
+	// before it is a usage error and gets the usage hint.
+	started := false
 	rootCmd := &cobra.Command{
 		Use:          "dexter",
 		Short:        "A lightning-fast Elixir LSP ⚡",
 		SilenceUsage: true,
+		// main prints the error, in the style of every other CLI message.
+		SilenceErrors: true,
 		// --root applies to every subcommand, so a frontend can name the
 		// workspace it means instead of depending on where it happens to run.
 		// That is what lets a lookup or an editor attach to a project from
 		// anywhere, including from a different checkout's subdirectory.
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			started = true
 			return chdirToRoot(rootDir)
 		},
 	}
@@ -46,7 +52,7 @@ func main() {
 	var profile bool
 	initCmd := &cobra.Command{
 		Use:   "init [path]",
-		Short: "Full index of an Elixir project",
+		Short: "Build the index of an Elixir project",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			projectRoot, err := resolvePath(args, 0)
@@ -99,8 +105,8 @@ func main() {
 	}
 	lookupCmd.Flags().BoolVar(&strict, "strict", false, "Exit 1 if exact match not found (no fallback)")
 	lookupCmd.Flags().BoolVar(&noFollowDelegates, "no-follow-delegates", false, "Don't follow defdelegate to the target module")
-	lookupCmd.Flags().DurationVar(&lookupOpts.wait, "wait", 0, "Wait up to this long for a cold index before answering (0 answers immediately)")
-	lookupCmd.Flags().BoolVarP(&lookupOpts.quiet, "quiet", "q", false, "Suppress the note when the index is still building")
+	lookupCmd.Flags().DurationVar(&lookupOpts.wait, "wait", 0, "Wait up to this long for the first index build before answering (0 answers immediately)")
+	lookupCmd.Flags().BoolVarP(&lookupOpts.quiet, "quiet", "q", false, "Hide notes and warnings (errors still print)")
 	lookupCmd.Flags().BoolVarP(&allowNonProject, "yes", "y", false, "Query even though this directory is not an Elixir project")
 
 	var referencesOpts queryOptions
@@ -122,8 +128,8 @@ func main() {
 			return nil
 		},
 	}
-	referencesCmd.Flags().DurationVar(&referencesOpts.wait, "wait", 0, "Wait up to this long for a cold index before answering (0 answers immediately)")
-	referencesCmd.Flags().BoolVarP(&referencesOpts.quiet, "quiet", "q", false, "Suppress the note when the index is still building")
+	referencesCmd.Flags().DurationVar(&referencesOpts.wait, "wait", 0, "Wait up to this long for the first index build before answering (0 answers immediately)")
+	referencesCmd.Flags().BoolVarP(&referencesOpts.quiet, "quiet", "q", false, "Hide notes and warnings (errors still print)")
 	referencesCmd.Flags().BoolVarP(&allowNonProject, "yes", "y", false, "Query even though this directory is not an Elixir project")
 
 	var forceStop bool
@@ -175,7 +181,7 @@ func main() {
 			if err != nil {
 				return err
 			}
-			if err := cmdPrune(target, pruneDelete, os.Stdout); err != nil {
+			if err := cmdPrune(target, pruneDelete, os.Stdout, os.Stderr); err != nil {
 				fatal(err)
 			}
 			return nil
@@ -202,7 +208,7 @@ func main() {
 	var mcpInstructions bool
 	mcpCmd := &cobra.Command{
 		Use:   "mcp [path]",
-		Short: "Start the MCP server (stdio)",
+		Short: "Start the MCP server (stdio, or HTTP with --listen)",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if mcpInstructions {
@@ -254,8 +260,11 @@ func main() {
 
 	rootCmd.AddCommand(initCmd, reindexCmd, lookupCmd, referencesCmd, stopCmd, pruneCmd, logCmd, lspCmd, mcpCmd, daemonCmd, versionCmd)
 
-	if err := rootCmd.Execute(); err != nil {
-		os.Exit(1)
+	if cmd, err := rootCmd.ExecuteC(); err != nil {
+		if !started {
+			err = fmt.Errorf("%w\nhint: run `%s --help` for usage", err, cmd.CommandPath())
+		}
+		fatal(err)
 	}
 }
 
@@ -329,21 +338,59 @@ func projectRootFor(path string, allowMissing bool) (string, error) {
 // silently. -y/--yes is the way through, for that command only: Dexter
 // records nothing, so a later command there needs -y again.
 //
-// It also warns about old indexes above the workspace, which no session uses.
-func requireProjectRoot(dir string, allowNonProject bool) {
-	if msg := store.StrayIndexMessage(store.StrayIndexesAbove(dir)); msg != "" {
-		fmt.Fprintln(os.Stderr, "Warning: "+strings.TrimPrefix(msg, "Dexter: "))
+// It also notes old indexes above the workspace, which no session uses;
+// quiet (--quiet, DEXTER_QUIET) hides that note.
+func requireProjectRoot(dir string, allowNonProject bool, quiet bool) {
+	if !quiet && !envFlag("DEXTER_QUIET") {
+		if note := strayIndexNote(store.StrayIndexesAbove(dir)); note != "" {
+			fmt.Fprintln(os.Stderr, note)
+		}
 	}
 	if allowNonProject {
 		return
 	}
-	err := store.NonProjectRootError(dir)
-	if err == nil {
-		err = store.ContainerRootError(dir)
+	if err := projectRootRefusal(dir); err != nil {
+		fatal(err)
 	}
-	if err != nil {
-		fatal(fmt.Errorf("%w\nhint: run from a project, pass --root <path>, or pass -y/--yes to index it anyway", err))
+}
+
+// projectRootRefusal is requireProjectRoot's refusal with its hint, or nil.
+// -y is offered only for a directory with no mix.exs or .git: for the home
+// directory and for a folder of repositories it is the very harm that the
+// check prevents.
+func projectRootRefusal(dir string) error {
+	var notProject *store.NotProjectError
+	if err := store.NonProjectRootError(dir); errors.As(err, &notProject) {
+		if notProject.Home {
+			return fmt.Errorf("%w\nhint: run in a project, or pass --root <project>", err)
+		}
+		return fmt.Errorf("%w\nhint: run in a project, pass --root <project>, or pass -y/--yes to index this directory anyway", err)
+	} else if err != nil {
+		return err
 	}
+	var container *store.ContainerError
+	if err := store.ContainerRootError(dir); errors.As(err, &container) {
+		return fmt.Errorf("%w\nhint: run in one of them, for example --root %s", err, filepath.Join(dir, container.Example()))
+	} else if err != nil {
+		return err
+	}
+	return nil
+}
+
+// strayIndexNote is the CLI's one-line note about old indexes above the
+// project, or "".
+func strayIndexNote(stray []store.StrayIndex) string {
+	switch len(stray) {
+	case 0:
+		return ""
+	case 1:
+		return fmt.Sprintf("note: an old Dexter index at %s (%s) is unused; `dexter prune --delete` frees it", store.DBDir(stray[0].Dir), store.FormatBytes(stray[0].Bytes))
+	}
+	var total int64
+	for _, s := range stray {
+		total += s.Bytes
+	}
+	return fmt.Sprintf("note: %d old Dexter indexes above this project (%s) are unused; `dexter prune --delete` frees them", len(stray), store.FormatBytes(total))
 }
 
 // defaultIdleTimeout resolves the daemon idle timeout. DEXTER_DAEMON_IDLE_TIMEOUT
@@ -356,7 +403,7 @@ func defaultIdleTimeout() time.Duration {
 	}
 	d, err := time.ParseDuration(raw)
 	if err != nil || d < 0 {
-		fmt.Fprintf(os.Stderr, "Warning: ignoring invalid DEXTER_DAEMON_IDLE_TIMEOUT %q\n", raw)
+		fmt.Fprintf(os.Stderr, "warning: ignoring invalid DEXTER_DAEMON_IDLE_TIMEOUT %q\n", raw)
 		return daemon.DefaultIdleTimeout
 	}
 	return d
@@ -372,33 +419,29 @@ func envFlag(name string) bool {
 }
 
 func cmdInit(projectRoot string, force bool, allowNonProject bool, profile bool) {
-	requireProjectRoot(projectRoot, allowNonProject)
+	requireProjectRoot(projectRoot, allowNonProject, false)
 	dbPath := store.DBPath(projectRoot)
 	if _, err := os.Stat(dbPath); err == nil && !force {
-		fmt.Fprintf(os.Stderr, "Index already exists at %s\n", dbPath)
-		fmt.Fprintf(os.Stderr, "Run `dexter reindex` to update, or `dexter init --force` to delete and rebuild from scratch.\n")
-		os.Exit(1)
+		fatal(indexExistsError(projectRoot))
 	}
 	maintenanceCtx, cancelMaintenance := context.WithTimeout(context.Background(), controlCallTimeout)
 	defer cancelMaintenance()
 	ownership, _, err := daemon.AcquireMaintenance(maintenanceCtx, projectRoot)
 	if err != nil {
 		if errors.Is(err, daemon.ErrWorkspaceOwned) {
-			fatal(errors.New("the Dexter daemon owns this workspace; close attached editors and retry init"))
+			fatal(errInitOwned)
 		}
 		fatal(err)
 	}
 	defer func() {
 		if err := ownership.Release(); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to release workspace ownership: %v\n", err)
+			fmt.Fprintf(os.Stderr, "warning: failed to release the project's lock: %v\n", err)
 		}
 	}()
 
 	if _, err := os.Stat(dbPath); err == nil {
 		if !force {
-			fmt.Fprintf(os.Stderr, "Index already exists at %s\n", dbPath)
-			fmt.Fprintf(os.Stderr, "Run `dexter reindex` to update, or `dexter init --force` to delete and rebuild from scratch.\n")
-			os.Exit(1)
+			fatal(indexExistsError(projectRoot))
 		}
 		for _, f := range []string{dbPath, dbPath + "-shm", dbPath + "-wal"} {
 			_ = os.Remove(f) // files may not exist
@@ -411,7 +454,7 @@ func cmdInit(projectRoot string, force bool, allowNonProject bool, profile bool)
 	}
 	defer func() {
 		if err := s.Close(); err != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to close store: %v\n", err)
+			fmt.Fprintf(os.Stderr, "warning: failed to close the index: %v\n", err)
 		}
 	}()
 
@@ -423,7 +466,7 @@ func cmdInit(projectRoot string, force bool, allowNonProject bool, profile bool)
 	stats, err := indexer.FullBuild(s, projectRoot, indexer.Options{
 		StdlibRoot: stdlibRoot,
 		Warn: func(format string, args ...interface{}) {
-			fmt.Fprintf(os.Stderr, "Warning: "+format+"\n", args...)
+			fmt.Fprintf(os.Stderr, "warning: "+format+"\n", args...)
 		},
 	})
 	if err != nil {
@@ -443,9 +486,32 @@ func cmdInit(projectRoot string, force bool, allowNonProject bool, profile bool)
 		stats.Total.Round(time.Millisecond))
 }
 
+// errInitOwned is init's refusal while the project's daemon has other clients.
+var errInitOwned = errors.New("another client (an editor, MCP session, or CLI command) uses this project's daemon\n" +
+	"hint: close it and run init again, or run `dexter reindex` to update the index in place")
+
+// indexExistsError is init's refusal of an existing index.
+func indexExistsError(projectRoot string) error {
+	return fmt.Errorf("an index already exists at %s\nhint: run `dexter reindex` to update it, or `dexter init --force` to rebuild it", store.DBRelPath())
+}
+
+// formatElapsed prints a duration with the precision that fits its size (µs
+// under 1 ms, 0.1 ms under 100 ms, then ms): a
+// single-file reindex can take less than a millisecond, and "412µs" says more
+// than "0s" or "<1ms".
+func formatElapsed(d time.Duration) string {
+	switch {
+	case d < time.Millisecond:
+		return d.Round(time.Microsecond).String()
+	case d < 100*time.Millisecond:
+		return d.Round(100 * time.Microsecond).String()
+	}
+	return d.Round(time.Millisecond).String()
+}
+
 func cmdReindex(target string, allowNonProject bool) {
 	projectRoot := findProjectRoot(target, true)
-	requireProjectRoot(projectRoot, allowNonProject)
+	requireProjectRoot(projectRoot, allowNonProject, false)
 	client, err := daemon.Ensure(context.Background(), projectRoot)
 	if err != nil {
 		fatal(err)
@@ -460,17 +526,17 @@ func cmdReindex(target string, allowNonProject bool) {
 	printIndexNotes(result.Notes, queryOptions{})
 	switch {
 	case result.Missing:
-		fmt.Fprintf(os.Stderr, "Nothing to reindex at %s: it does not exist and nothing is indexed there\n", target)
+		fmt.Fprintf(os.Stderr, "Nothing to reindex at %s: it does not exist and nothing is indexed there\n", store.DisplayPath(projectRoot, target))
 	case target == projectRoot:
-		fmt.Fprintf(os.Stderr, "Reindexed workspace (%s)\n", result.Elapsed)
+		fmt.Fprintf(os.Stderr, "Reindexed the project (%s)\n", formatElapsed(result.Elapsed))
 	default:
-		fmt.Fprintf(os.Stderr, "Reindexed %s (%s)\n", target, result.Elapsed)
+		fmt.Fprintf(os.Stderr, "Reindexed %s (%s)\n", store.DisplayPath(projectRoot, target), formatElapsed(result.Elapsed))
 	}
 }
 
 func cmdLookup(projectRoot string, module string, function string, strict bool, followDelegates bool, opts queryOptions, allowNonProject bool) {
 	projectRoot = findProjectRoot(projectRoot, false)
-	requireProjectRoot(projectRoot, allowNonProject)
+	requireProjectRoot(projectRoot, allowNonProject, opts.quiet)
 	client, err := daemon.Ensure(context.Background(), projectRoot)
 	if err != nil {
 		fatal(err)
@@ -499,7 +565,7 @@ func cmdLookup(projectRoot string, module string, function string, strict bool, 
 
 func cmdReferences(projectRoot string, module string, function string, opts queryOptions, allowNonProject bool) {
 	projectRoot = findProjectRoot(projectRoot, false)
-	requireProjectRoot(projectRoot, allowNonProject)
+	requireProjectRoot(projectRoot, allowNonProject, opts.quiet)
 	client, err := daemon.Ensure(context.Background(), projectRoot)
 	if err != nil {
 		fatal(err)
@@ -542,11 +608,11 @@ func cmdStop(projectRoot string, force bool) {
 	// version. Without it, the control protocol asks politely and refuses while
 	// other clients are attached.
 	if force {
-		if handled, err := daemon.StopForced(ctx, projectRoot); handled {
+		if pids, err := daemon.StopForcedPIDs(ctx, projectRoot); len(pids) > 0 {
 			if err != nil {
 				fatal(err)
 			}
-			fmt.Fprintf(os.Stderr, "Stopped workspace daemon\n")
+			fmt.Fprintln(os.Stderr, stoppedMessage(pids))
 			return
 		}
 	}
@@ -561,19 +627,23 @@ func cmdStop(projectRoot string, force bool) {
 		var mismatch *daemon.RootMismatchError
 		if errors.As(err, &mismatch) {
 			if force {
-				handled, stopErr := daemon.StopForced(ctx, mismatch.Daemon)
+				pids, stopErr := daemon.StopForcedPIDs(ctx, mismatch.Daemon)
 				if stopErr != nil {
 					fatal(stopErr)
 				}
-				if handled {
-					fmt.Fprintf(os.Stderr, "Stopped workspace daemon\n")
+				if len(pids) > 0 {
+					fmt.Fprintln(os.Stderr, stoppedMessage(pids))
 					return
 				}
 			}
 			fatal(mismatch)
 		}
 		if pid, ok := daemon.FindDaemonProcess(projectRoot); ok {
-			fatal(fmt.Errorf("workspace daemon (pid %d) is not answering; use `dexter stop --force` to terminate it", pid))
+			fatal(fmt.Errorf("the project's daemon (pid %d) does not answer\nhint: `dexter stop --force` stops it", pid))
+		}
+		if store.IsProjectContainer(projectRoot) {
+			fmt.Fprint(os.Stderr, containerStopMessage(projectRoot))
+			return
 		}
 		fmt.Fprintf(os.Stderr, "No workspace daemon is running for %s\n", projectRoot)
 		return
@@ -590,7 +660,7 @@ func cmdStop(projectRoot string, force bool) {
 	callErr := client.Call(callCtx, daemon.MethodShutdown, daemon.ShutdownParams{Force: force}, nil)
 	_ = client.Close()
 	if callErr != nil && !force {
-		fatal(fmt.Errorf("%w\nhint: `dexter stop --force` stops it anyway; attached editors lose the workspace until it restarts", callErr))
+		fatal(fmt.Errorf("%w\nhint: `dexter stop --force` stops it anyway; attached editors reconnect to a new daemon", callErr))
 	}
 	if callErr != nil {
 		fatal(callErr)
@@ -621,6 +691,45 @@ func cmdStop(projectRoot string, force bool) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "Stopped workspace daemon (pid %d)\n", pid)
+}
+
+// stoppedMessage confirms a forced stop with the pids it stopped.
+func stoppedMessage(pids []int) string {
+	if len(pids) == 1 {
+		return fmt.Sprintf("Stopped workspace daemon (pid %d)", pids[0])
+	}
+	list := make([]string, len(pids))
+	for i, pid := range pids {
+		list[i] = fmt.Sprint(pid)
+	}
+	return fmt.Sprintf("Stopped %d workspace daemons (pids %s)", len(pids), strings.Join(list, ", "))
+}
+
+// containerStopMessage is what `dexter stop` says in a folder of
+// repositories: it has no daemon, but each of its projects can have one. A
+// project's daemon runs when its socket is there.
+func containerStopMessage(dir string) string {
+	projects, _ := store.ContainerProjects(dir)
+	var running []string
+	for _, p := range projects {
+		endpoint, err := daemon.ResolveEndpoint(p)
+		if err != nil {
+			continue
+		}
+		if _, err := os.Stat(endpoint.Socket); err == nil {
+			running = append(running, p)
+		}
+	}
+	if len(running) == 0 {
+		return fmt.Sprintf("%s is a folder of repositories; no daemon runs for its projects\n", dir)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s is a folder of repositories; daemons run for these projects in it:\n", dir)
+	for _, p := range running {
+		fmt.Fprintf(&b, "  %s\n", store.DisplayPath(dir, p))
+	}
+	fmt.Fprintf(&b, "hint: stop one with `dexter stop --root %s`\n", running[0])
+	return b.String()
 }
 
 // stopWait bounds the wait for a daemon that agreed to stop. Its shutdown
@@ -675,7 +784,8 @@ func waitForDaemonStop(ctx context.Context, pid int, probe func(context.Context)
 // would cost.
 func cmdStopIncompatible(ctx context.Context, root string, e *daemon.IncompatibleDaemonError, force bool) {
 	if !force {
-		fatal(fmt.Errorf("%w\nhint: `dexter stop --force` terminates it, dropping any editors still attached to the old daemon", e))
+		// The error already says what to do, in both directions.
+		fatal(e)
 	}
 	if err := daemon.ReplaceIncompatible(ctx, root, e); err != nil {
 		fatal(err)
@@ -754,7 +864,7 @@ func warnIfIndexBuilding(ready bool, notes []daemon.Note, opts queryOptions) {
 			return // printIndexNotes already said why the index is incomplete
 		}
 	}
-	fmt.Fprintln(os.Stderr, "note: the workspace index is still building; re-run shortly for complete results")
+	fmt.Fprintln(os.Stderr, "note: the index is still building, so results can be incomplete; run again shortly, or pass --wait 30s")
 }
 
 // printIndexNotes states on stderr that the index is being rebuilt or cannot
@@ -790,8 +900,10 @@ func formatInt(n int) string {
 	return string(result)
 }
 
+// fatal prints err as `error: ...` on stderr and exits with status 1. The
+// lines after the first, such as a `hint:` line, print as they are.
 func fatal(err error) {
-	fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+	fmt.Fprintln(os.Stderr, "error: "+err.Error())
 	os.Exit(1)
 }
 

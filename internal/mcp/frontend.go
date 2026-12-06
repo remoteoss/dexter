@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -75,6 +76,17 @@ type sessionState struct {
 	// container is true when root only holds other projects: the session
 	// has no Backend of its own (see store.IsProjectContainer).
 	container bool
+	// refused is true when the session's root was refused: the session has
+	// no root and no Backend of its own, only the projects that its calls
+	// named. refusedErr is the refusal, which the calls get for refusalTTL
+	// after refusedAt, or until the client's roots change (dirty): asking
+	// the client again at every call would add its round trip to each call
+	// that names a project. The time limit lets a refusal end without a roots
+	// change (a root directory that is made later), and covers a roots change
+	// that arrived before the refusal was stored.
+	refused    bool
+	refusedErr error
+	refusedAt  time.Time
 	// projects are the connKeys of the other roots that the session's calls
 	// named with the project argument; each holds one user of its
 	// connection.
@@ -102,7 +114,12 @@ func (f *Frontend) backendFor(ctx context.Context, ss *mcp.ServerSession) (Backe
 		f.mu.Unlock()
 		return nil, errClosed
 	}
-	if st, ok := f.sessions[ss]; ok && !st.dirty {
+	if st, ok := f.sessions[ss]; ok && !st.dirty && (!st.refused || (st.refusedErr != nil && time.Since(st.refusedAt) < refusalTTL)) {
+		if st.refused {
+			err := st.refusedErr
+			f.mu.Unlock()
+			return nil, err
+		}
 		if st.container {
 			f.mu.Unlock()
 			return nil, errContainerRoot
@@ -116,6 +133,9 @@ func (f *Frontend) backendFor(ctx context.Context, ss *mcp.ServerSession) (Backe
 	// Outside the lock: ListRoots waits on the client.
 	root, source, err := f.rootFor(ctx, ss)
 	if err != nil {
+		if ctx.Err() == nil && !errors.Is(err, errListingRoots) {
+			f.rememberRefusal(ss, err)
+		}
 		return nil, err
 	}
 	container := f.isContainer(root)
@@ -127,7 +147,7 @@ func (f *Frontend) backendFor(ctx context.Context, ss *mcp.ServerSession) (Backe
 		return nil, errClosed
 	}
 	st, bound := f.sessions[ss]
-	if bound && st.key == key {
+	if bound && !st.refused && st.key == key {
 		st.dirty = false
 		if st.container {
 			f.mu.Unlock()
@@ -140,7 +160,7 @@ func (f *Frontend) backendFor(ctx context.Context, ss *mcp.ServerSession) (Backe
 	var orphan Backend
 	var projects map[string]bool
 	if bound {
-		if !st.container {
+		if !st.container && !st.refused {
 			orphan = f.releaseLocked(st.key)
 		}
 		projects = st.projects
@@ -243,7 +263,7 @@ func (f *Frontend) detach(ss *mcp.ServerSession) {
 	var orphans []Backend
 	if st, ok := f.sessions[ss]; ok {
 		delete(f.sessions, ss)
-		if !st.container {
+		if !st.container && !st.refused {
 			orphan = f.releaseLocked(st.key)
 		}
 		for key := range st.projects {
@@ -266,6 +286,34 @@ func closeBackend(b Backend) {
 		log.Printf("MCP: closing workspace connection: %v", err)
 	}
 }
+
+// rememberRefusal keeps a refused root for the session until its roots
+// change. A session bound to a root keeps it: that case negotiates again.
+func (f *Frontend) rememberRefusal(ss *mcp.ServerSession, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return
+	}
+	st, ok := f.sessions[ss]
+	if ok && !st.refused {
+		return
+	}
+	if !ok {
+		st = &sessionState{refused: true}
+		f.sessions[ss] = st
+		go func() {
+			_ = ss.Wait()
+			f.detach(ss)
+		}()
+	}
+	st.refusedErr = err
+	st.refusedAt = time.Now()
+	st.dirty = false
+}
+
+// refusalTTL is how long a session keeps a refused root (see sessionState).
+var refusalTTL = 5 * time.Second
 
 // onInitialized starts the new session's workspace, so the index is already
 // building at the first tool call. Failures show at that first call, which
@@ -307,8 +355,8 @@ func (f *Frontend) Close() {
 // the Backend of the session's workspace.
 func addTool[In any](srv *mcp.Server, f *Frontend, t mcp.Tool) {
 	mcp.AddTool(srv, &t, func(ctx context.Context, req *mcp.CallToolRequest, args In) (*mcp.CallToolResult, any, error) {
-		project, inContainer := projectPathOf(args)
-		b, note, err := f.callBackend(ctx, req.Session, project, inContainer)
+		project, file := projectPathOf(args)
+		b, note, absFile, err := f.callBackend(ctx, req.Session, project, file)
 		var ce *containerError
 		if errors.As(err, &ce) && t.Name == workspaceToolName {
 			// The overview of a container is its list of projects.
@@ -317,7 +365,13 @@ func addTool[In any](srv *mcp.Server, f *Frontend, t mcp.Tool) {
 		if err != nil {
 			return nil, nil, err
 		}
-		raw, err := json.Marshal(args)
+		var sent any = args
+		if absFile != "" {
+			if r, ok := sent.(fileRewriter); ok {
+				sent = r.withFile(absFile)
+			}
+		}
+		raw, err := json.Marshal(sent)
 		if err != nil {
 			return nil, nil, err
 		}

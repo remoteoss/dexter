@@ -83,7 +83,8 @@ func TestRenameTool_Errors(t *testing.T) {
 	errText = e.callToolExpectError("dexter_rename_symbol", map[string]any{
 		"module": "MyApp.Missing", "new_name": "MyApp.New",
 	})
-	wantContains(t, errText, "not found")
+	wantContains(t, errText, "MyApp.Missing is not in the index. Use dexter_search to find the right name. No file was changed")
+	wantNotContains(t, errText, "Note:")
 
 	// Failed renames must not touch disk.
 	if s := readFile(t, e.root, "lib/my_app/accounts.ex"); !strings.Contains(s, "def fetch_user(id)") {

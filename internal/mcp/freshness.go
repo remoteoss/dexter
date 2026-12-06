@@ -15,7 +15,9 @@ var settleWait = 2 * time.Second
 // settled is for a lookup that found nothing: it waits once, for the call,
 // until the index has every file change that the watcher has seen (a file
 // the agent has just written), and reports whether the lookup should run
-// again. Without a native watcher there is nothing to wait for.
+// again: only when the index changed since the call started, so an empty answer
+// with nothing pending costs the wait and not a second lookup. Without a
+// native watcher there is nothing to wait for.
 func (h *Handler) settled(ctx context.Context) bool {
 	if h.flushed || h.rt == nil || !h.rt.Watching() {
 		return false
@@ -27,7 +29,12 @@ func (h *Handler) settled(ctx context.Context) bool {
 	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
 		h.behind = true
 	}
-	return err == nil
+	if err != nil {
+		return false
+	}
+	// startGen was read when the call started, before its first lookup, so
+	// a write between that lookup and this wait also counts.
+	return h.store == nil || h.store.WriteGeneration() != h.startGen
 }
 
 // behindNote ends an answer for which settled stopped waiting.

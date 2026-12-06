@@ -702,7 +702,7 @@ func TestProxyGoesOnWhenAnUpstreamCannotStart(t *testing.T) {
 	again := func() int {
 		n := 0
 		for _, text := range e.shown() {
-			if strings.Contains(text, "reaches the workspace daemon") {
+			if strings.Contains(text, "connected to the daemon of") {
 				n++
 			}
 		}

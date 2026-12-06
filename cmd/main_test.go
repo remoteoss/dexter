@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/remoteoss/dexter/internal/daemon"
+	"github.com/remoteoss/dexter/internal/store"
 )
 
 func TestWaitForDaemonStopBoundsProbe(t *testing.T) {
@@ -194,5 +195,84 @@ func TestMCPClientRootRefusesNonProject(t *testing.T) {
 	t.Setenv("HOME", home)
 	if _, err := cfg.ResolveRoot(home); err == nil || !strings.Contains(err.Error(), "home directory") {
 		t.Errorf("ResolveRoot(home) error = %v, want a refusal", err)
+	}
+}
+
+// Regression: --quiet and DEXTER_QUIET did not hide the note about old indexes
+// above the project, though quiet hides every warning.
+func TestQuietHidesStrayIndexNote(t *testing.T) {
+	_, _, shop := pruneTree(t)
+	t.Setenv("DEXTER_QUIET", "")
+	loud := captureStderr(t, func() { requireProjectRoot(shop, false, false) })
+	if !strings.HasPrefix(loud, "note: 2 old Dexter indexes above this project (4 MB) are unused; `dexter prune --delete` frees them") {
+		t.Errorf("stray note = %q", loud)
+	}
+	if quiet := captureStderr(t, func() { requireProjectRoot(shop, false, true) }); quiet != "" {
+		t.Errorf("--quiet printed %q", quiet)
+	}
+	t.Setenv("DEXTER_QUIET", "1")
+	if quiet := captureStderr(t, func() { requireProjectRoot(shop, false, false) }); quiet != "" {
+		t.Errorf("DEXTER_QUIET printed %q", quiet)
+	}
+}
+
+func TestStrayIndexNoteForOneIndex(t *testing.T) {
+	got := strayIndexNote([]store.StrayIndex{{Dir: "/home/u/code", Bytes: 1 << 20}})
+	want := "note: an old Dexter index at " + store.DBDir("/home/u/code") + " (1 MB) is unused; `dexter prune --delete` frees it"
+	if got != want {
+		t.Errorf("note = %q, want %q", got, want)
+	}
+}
+
+// -y is the harm that the check prevents for the home directory and for a
+// folder of repositories, so only the plain refusal offers it.
+func TestProjectRootRefusalHints(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := projectRootRefusal(home); err == nil || strings.Contains(err.Error(), "--yes") || !strings.Contains(err.Error(), "hint: run in a project, or pass --root <project>") {
+		t.Errorf("home refusal = %v", err)
+	}
+
+	plain := t.TempDir()
+	if err := projectRootRefusal(plain); err == nil || !strings.Contains(err.Error(), "-y/--yes") {
+		t.Errorf("plain refusal = %v", err)
+	}
+
+	ws := t.TempDir()
+	for _, d := range []string{".git", "a/.git", "b/.git"} {
+		if err := os.MkdirAll(filepath.Join(ws, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{"a/mix.exs", "b/mix.exs"} {
+		if err := os.WriteFile(filepath.Join(ws, f), []byte("defmodule P.MixProject do\nend\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := ws + " holds 2 projects, not one\nhint: run in one of them, for example --root " + filepath.Join(ws, "a")
+	if err := projectRootRefusal(ws); err == nil || err.Error() != want {
+		t.Errorf("container refusal = %v, want %q", err, want)
+	}
+
+	project := filepath.Join(ws, "a")
+	if err := projectRootRefusal(project); err != nil {
+		t.Errorf("a project is refused: %v", err)
+	}
+}
+
+func TestFormatElapsed(t *testing.T) {
+	for d, want := range map[time.Duration]string{0: "0s", 412 * time.Microsecond: "412µs", 41234 * time.Microsecond: "41.2ms", 688123 * time.Microsecond: "688ms", 1500 * time.Millisecond: "1.5s", 16747 * time.Millisecond: "16.747s"} {
+		if got := formatElapsed(d); got != want {
+			t.Errorf("formatElapsed(%v) = %q, want %q", d, got, want)
+		}
+	}
+}
+
+func TestStoppedMessageNamesPids(t *testing.T) {
+	if got := stoppedMessage([]int{42}); got != "Stopped workspace daemon (pid 42)" {
+		t.Errorf("one = %q", got)
+	}
+	if got := stoppedMessage([]int{42, 43}); got != "Stopped 2 workspace daemons (pids 42, 43)" {
+		t.Errorf("two = %q", got)
 	}
 }

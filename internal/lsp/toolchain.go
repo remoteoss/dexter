@@ -163,6 +163,6 @@ func samePath(a, b string) bool {
 // stdlibConflictMessage tells one editor that its stdlibPath is not used.
 func stdlibConflictMessage(asked, inUse string) string {
 	return fmt.Sprintf(
-		"Dexter: this editor sets stdlibPath to %s, but another editor of this workspace set it to %s first, and the workspace has one index. Dexter uses %s. To use another standard library, set the same stdlibPath in every editor of this project, then run `dexter stop` in the project directory and open the editors again.",
-		asked, inUse, inUse)
+		"Dexter: this editor sets stdlibPath to %s, but another editor set %s first, and Dexter uses that one for this project. To change it, set the same stdlibPath in every editor, then %s",
+		asked, inUse, restartSteps)
 }

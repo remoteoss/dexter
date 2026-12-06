@@ -42,31 +42,36 @@ func (e *LSPStartupError) Unwrap() error { return e.Err }
 func ExplainStartupFailure(root string, err error) string {
 	var incompatible *IncompatibleDaemonError
 	var mismatch *RootMismatchError
+	var held *ProjectHeldError
 	var message string
 	switch {
 	case errors.As(err, &incompatible) && !incompatible.ClientNewer:
 		message = fmt.Sprintf(
-			"Dexter cannot start for %s: this editor started an older Dexter build (%s, daemon contract %d) than the daemon that serves the project (contract %d). Restart this editor so that it starts the current dexter binary; check which dexter the PATH of the editor finds.",
-			root, version.Version, ContractVersion, incompatible.DaemonContract)
+			"Dexter cannot start for %s: this editor started Dexter %s, which is older than the daemon that serves the project. Restart this editor so that it starts the newer dexter binary; check which dexter the PATH of the editor finds.",
+			root, version.Version)
 	case errors.As(err, &incompatible):
-		pid := "its process"
+		pid := ""
 		if incompatible.DaemonPID > 0 {
-			pid = fmt.Sprintf("pid %d", incompatible.DaemonPID)
+			pid = fmt.Sprintf(" (pid %d)", incompatible.DaemonPID)
+		}
+		cause := ""
+		if c := replaceFailure(err, incompatible); c != "" {
+			cause = " (" + c + ")"
 		}
 		message = fmt.Sprintf(
-			"Dexter cannot start for %s: an older Dexter daemon (%s, contract %d) serves the project and could not be replaced (%v). Run `dexter stop --force` in the project directory, then restart this editor.",
-			root, pid, incompatible.DaemonContract, err)
+			"Dexter cannot start for %s: an older Dexter daemon%s serves the project and could not be replaced%s. Run `dexter stop --force` in the project directory, then restart this editor.",
+			root, pid, cause)
+	case errors.As(err, &held):
+		message = fmt.Sprintf(
+			"Dexter cannot start for %s: another dexter process, probably `dexter init`, holds the project. Wait until it finishes, then restart this editor.",
+			root)
 	case errors.As(err, &mismatch):
 		message = fmt.Sprintf(
 			"Dexter cannot start for %s: a Dexter daemon already serves this project as %s, and one project cannot be served through two path spellings. Open the project as %s, or run `dexter stop --force` in %s and restart this editor.",
 			mismatch.Requested, mismatch.Daemon, mismatch.Daemon, mismatch.Daemon)
 	default:
 		message = fmt.Sprintf("Dexter cannot start for %s: %v.", root, err)
-		if strings.Contains(err.Error(), "not serving its daemon socket") {
-			message += " Wait until it finishes, then restart this editor. If no `dexter init` runs, `dexter stop --force` in the project directory stops the process that holds the project."
-		} else {
-			message += " Restart this editor to try again; if it fails again, `dexter stop --force` in the project directory stops a daemon that does not answer."
-		}
+		message += " Restart this editor to try again; if it fails again, `dexter stop --force` in the project directory stops a daemon that does not answer."
 		if tail := daemonLogTail(root, 3); tail != "" {
 			message += " Last lines of the daemon log: " + tail
 		}
@@ -75,6 +80,30 @@ func ExplainStartupFailure(root string, err error) string {
 		message += fmt.Sprintf(" (daemon log: %s)", endpoint.Log)
 	}
 	return message
+}
+
+// replaceFailure is why an older daemon could not be replaced: the errors
+// joined to the incompatibility, whose own text already says to run
+// `dexter stop --force`. The join can be wrapped, so the chain is walked; an
+// error with no join keeps its full text, so the cause is never lost.
+func replaceFailure(err error, incompatible *IncompatibleDaemonError) string {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		joined, ok := e.(interface{ Unwrap() []error })
+		if !ok {
+			continue
+		}
+		var causes []string
+		for _, c := range joined.Unwrap() {
+			if c != nil && c != error(incompatible) {
+				causes = append(causes, c.Error())
+			}
+		}
+		return strings.Join(causes, "; ")
+	}
+	if err == nil || err == error(incompatible) {
+		return ""
+	}
+	return err.Error()
 }
 
 // daemonLogTail returns the last lines of the daemon log, joined on one line,

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/remoteoss/dexter/internal/store"
+	"github.com/remoteoss/dexter/internal/version"
 )
 
 const (
@@ -140,7 +141,7 @@ func Ensure(ctx context.Context, root string) (*Client, error) {
 		if !socketExists(root) {
 			pid, found := daemonProcessFor(root)
 			if !found {
-				return nil, fmt.Errorf("workspace %s is owned by another dexter process that is not serving its daemon socket (a `dexter init` may be rebuilding the index); retry when it finishes: %w", root, dialErr)
+				return nil, &ProjectHeldError{Err: dialErr}
 			}
 			// A daemon whose socket file was removed stops when it next
 			// checks the socket. Wait for its lock, then start a new one.
@@ -241,10 +242,24 @@ type DaemonExitError struct {
 }
 
 func (e *DaemonExitError) Error() string {
-	return fmt.Sprintf("the workspace daemon exited while it started (%v)", e.Err)
+	return fmt.Sprintf("the project's daemon exited while it started (%v); run `dexter log` to find its log", e.Err)
 }
 
 func (e *DaemonExitError) Unwrap() error { return e.Err }
+
+// ProjectHeldError is a project whose ownership lock another dexter process
+// holds, while no daemon process for it exists: usually `dexter init`, which
+// builds the index without a daemon. `dexter stop --force` cannot stop it,
+// because it finds daemons by their command line.
+type ProjectHeldError struct {
+	Err error
+}
+
+func (e *ProjectHeldError) Error() string {
+	return "another dexter process, probably `dexter init`, holds this project; wait until it finishes, then run the command again"
+}
+
+func (e *ProjectHeldError) Unwrap() error { return e.Err }
 
 // dialWithin polls for a daemon connection for up to grace. A nil client with a
 // nil error is impossible: the last dial error is returned when the grace runs
@@ -298,7 +313,25 @@ func AcquireMaintenance(ctx context.Context, root string) (*Ownership, Endpoint,
 			}
 			return AcquireMaintenance(ctx, root)
 		}
-		return nil, endpoint, fmt.Errorf("workspace is owned but its daemon is not accepting requests: %w", dialErr)
+		// A daemon that answered with a refusal (another spelling of the
+		// root, or a newer build) is not one that "does not answer".
+		var mismatch *RootMismatchError
+		if errors.As(dialErr, &mismatch) || errors.As(dialErr, &incompatible) {
+			return nil, endpoint, dialErr
+		}
+		if pid, found := daemonProcessFor(root); found {
+			return nil, endpoint, fmt.Errorf("the project's daemon (pid %d) does not answer (%v); run `dexter stop --force`, then run the command again", pid, dialErr)
+		}
+		return nil, endpoint, &ProjectHeldError{Err: dialErr}
+	}
+	// The daemon refuses a shutdown while other clients use it. Its errors
+	// are text only, so the client count comes from its status first: only
+	// that case is ErrWorkspaceOwned, and any other failure keeps its cause.
+	if status, statusErr := client.DaemonStatus(ctx); statusErr == nil {
+		if others := status.Clients - 1; others > 0 {
+			_ = client.Close()
+			return nil, endpoint, fmt.Errorf("%w: %s", ErrWorkspaceOwned, otherClientsMessage(others))
+		}
 	}
 	callErr := client.Call(ctx, MethodShutdown, ShutdownParams{}, nil)
 	_ = client.Close()
@@ -555,24 +588,23 @@ type RootMismatchError struct {
 }
 
 func (e *RootMismatchError) Error() string {
-	return fmt.Sprintf("workspace is already served as %s, not %s; use that root spelling or stop its daemon first", e.Daemon, e.Requested)
+	return fmt.Sprintf("this project is served as %s, not %s; pass --root %s, or run `dexter stop --root %s`", e.Daemon, e.Requested, e.Daemon, e.Daemon)
 }
 
+// Error does not use Reason: the daemon wrote it, and an older daemon writes
+// contract numbers that do not help the user.
 func (e *IncompatibleDaemonError) Error() string {
-	what := e.Reason
-	if what == "" {
-		what = fmt.Sprintf("daemon contract %d, client contract %d", e.DaemonContract, ContractVersion)
+	pid := ""
+	if e.DaemonPID > 0 {
+		pid = fmt.Sprintf(" (pid %d)", e.DaemonPID)
 	}
 	if !e.ClientNewer {
-		return fmt.Sprintf("%s; this frontend is older than the running daemon, upgrade Dexter", what)
+		return fmt.Sprintf("a newer Dexter daemon%s serves this project; this dexter (%s) is older. Use the newer binary (check `which dexter`)", pid, version.Version)
 	}
 	if e.Exiting {
-		return fmt.Sprintf("%s; the daemon is shutting down to make room for this build", what)
+		return fmt.Sprintf("an older Dexter daemon%s is stopping to make room for this dexter (%s)", pid, version.Version)
 	}
-	if e.DaemonPID > 0 {
-		return fmt.Sprintf("%s; run `dexter stop --force` to replace daemon pid %d", what, e.DaemonPID)
-	}
-	return fmt.Sprintf("%s; run `dexter stop --force` to locate and replace it", what)
+	return fmt.Sprintf("an older Dexter daemon%s serves this project; run `dexter stop --force` to replace it", pid)
 }
 
 // incompatibleDaemonError builds the typed mismatch and its direction.
@@ -714,9 +746,16 @@ func ProcessAlive(pid int) bool { return processAlive(pid) }
 // path that works when a daemon from another build predates every
 // pid-carrying refusal. It reports whether a matching process was found.
 func StopForced(ctx context.Context, root string) (bool, error) {
+	pids, err := StopForcedPIDs(ctx, root)
+	return len(pids) > 0, err
+}
+
+// StopForcedPIDs is StopForced, and returns the pids of the processes it
+// stopped.
+func StopForcedPIDs(ctx context.Context, root string) ([]int, error) {
 	pids := findDaemonProcesses(root)
 	if len(pids) == 0 {
-		return false, nil
+		return nil, nil
 	}
 	errs := make([]error, len(pids))
 	var wg sync.WaitGroup
@@ -728,7 +767,7 @@ func StopForced(ctx context.Context, root string) (bool, error) {
 		}()
 	}
 	wg.Wait()
-	return true, errors.Join(errs...)
+	return pids, errors.Join(errs...)
 }
 
 // signalGrace is how long an explicitly forced stop waits for a daemon to exit
