@@ -4,7 +4,7 @@
 
 ### Upgrading from 0.7.x
 
-- Quit your editors before you upgrade. Dexter 0.7.x runs inside the editor, so an editor that stays open keeps running 0.7.x; if you upgraded with an editor open, restart it. The first v0.8.0 client rebuilds the project index once and reports when it finishes. If an older editor session or a second Dexter installation rebuilds the index again, Dexter reports the conflict and prompts you to update the older installation or restart its editor.
+- If you can, quit your editors before you upgrade. Dexter 0.7.x runs inside the editor, so an editor that stays open keeps running 0.7.x until its next start, and then uses v0.8.0. The first v0.8.0 client rebuilds the project index once and reports when it finishes. If an older editor session or a second Dexter installation rebuilds the index again, Dexter reports the conflict and prompts you to update the older installation or restart its editor.
 - If you previously indexed a folder of repositories or your home directory, Dexter lists the unused index and its size. Run `dexter prune` to inspect these indexes or `dexter prune --delete` to reclaim the space.
 - If your Neovim configuration launches Dexter in Neovim’s working directory, pass the detected project root to `dexter lsp`. This lets you start Neovim anywhere and navigate the project you open. See the [Neovim setup](https://github.com/remoteoss/dexter/blob/v0.8.0/README.md#neovim-011).
 
