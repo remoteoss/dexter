@@ -209,6 +209,34 @@ func TestDaemonRejectsAnotherSymlinkSpelling(t *testing.T) {
 	}
 }
 
+// Regression: maintenance through another spelling of the root found the
+// daemon's process and said that the daemon "does not answer", with advice
+// to force-stop a healthy daemon. The daemon answered: it is the root
+// mismatch, with its own advice.
+func TestMaintenanceThroughAnotherSpellingKeepsTheMismatch(t *testing.T) {
+	socketTestEnv(t)
+	root := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "workspace")
+	if err := os.Symlink(root, alias); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	client := startDaemon(t, root, time.Minute)
+	defer func() { _ = client.Close() }()
+	previous := daemonProcessFor
+	daemonProcessFor = func(string) (int, bool) { return 4242, true }
+	t.Cleanup(func() { daemonProcessFor = previous })
+
+	ownership, _, err := AcquireMaintenance(context.Background(), alias)
+	if err == nil {
+		_ = ownership.Release()
+		t.Fatal("maintenance ran through another spelling of the root")
+	}
+	var mismatch *RootMismatchError
+	if !errors.As(err, &mismatch) || strings.Contains(err.Error(), "does not answer") {
+		t.Fatalf("AcquireMaintenance through alias = %v, want the root mismatch", err)
+	}
+}
+
 // TestShutdownRefusesAttachedClientsUnlessForced covers both halves of
 // `dexter stop`: a plain stop must not yank the workspace from under another
 // frontend, and --force must, because that is the only manual way out when an

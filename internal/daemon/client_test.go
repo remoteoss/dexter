@@ -491,10 +491,15 @@ func TestEnsureWaitsForADaemonThatLostItsSocketFile(t *testing.T) {
 // says what to do in each direction.
 func TestIncompatibleDaemonErrorText(t *testing.T) {
 	older := (&IncompatibleDaemonError{Reason: "daemon contract 99, client contract 1", DaemonPID: 42}).Error()
-	for _, want := range []string{"a newer Dexter daemon (pid 42) serves this project", "which dexter", "dexter stop --force"} {
+	for _, want := range []string{"a newer Dexter daemon (pid 42) serves this project", "which dexter"} {
 		if !strings.Contains(older, want) {
 			t.Errorf("older client text %q does not contain %q", older, want)
 		}
+	}
+	// A forced stop from the older binary would put an older daemon in place
+	// of the newer one, and the two builds would rebuild the index in turn.
+	if strings.Contains(older, "stop --force") {
+		t.Errorf("older client text %q suggests replacing the newer daemon", older)
 	}
 	newer := (&IncompatibleDaemonError{Reason: "daemon contract 1", DaemonPID: 42, ClientNewer: true}).Error()
 	if !strings.Contains(newer, "an older Dexter daemon (pid 42)") {

@@ -77,8 +77,11 @@ type sessionState struct {
 	container bool
 	// refused is true when the session's root was refused: the session has
 	// no root and no Backend of its own, only the projects that its calls
-	// named. It stays dirty, so each call negotiates the root again.
-	refused bool
+	// named. refusedErr is the refusal, which each call gets until the
+	// client's roots change (dirty): asking the client again at every call
+	// would add its round trip to each call that names a project.
+	refused    bool
+	refusedErr error
 	// projects are the connKeys of the other roots that the session's calls
 	// named with the project argument; each holds one user of its
 	// connection.
@@ -106,7 +109,12 @@ func (f *Frontend) backendFor(ctx context.Context, ss *mcp.ServerSession) (Backe
 		f.mu.Unlock()
 		return nil, errClosed
 	}
-	if st, ok := f.sessions[ss]; ok && !st.dirty && !st.refused {
+	if st, ok := f.sessions[ss]; ok && !st.dirty && (!st.refused || st.refusedErr != nil) {
+		if st.refused {
+			err := st.refusedErr
+			f.mu.Unlock()
+			return nil, err
+		}
 		if st.container {
 			f.mu.Unlock()
 			return nil, errContainerRoot
@@ -120,6 +128,9 @@ func (f *Frontend) backendFor(ctx context.Context, ss *mcp.ServerSession) (Backe
 	// Outside the lock: ListRoots waits on the client.
 	root, source, err := f.rootFor(ctx, ss)
 	if err != nil {
+		if ctx.Err() == nil && !errors.Is(err, errListingRoots) {
+			f.rememberRefusal(ss, err)
+		}
 		return nil, err
 	}
 	container := f.isContainer(root)
@@ -269,6 +280,30 @@ func closeBackend(b Backend) {
 	if err := b.Close(); err != nil {
 		log.Printf("MCP: closing workspace connection: %v", err)
 	}
+}
+
+// rememberRefusal keeps a refused root for the session until its roots
+// change. A session bound to a root keeps it: that case negotiates again.
+func (f *Frontend) rememberRefusal(ss *mcp.ServerSession, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return
+	}
+	st, ok := f.sessions[ss]
+	if ok && !st.refused {
+		return
+	}
+	if !ok {
+		st = &sessionState{refused: true}
+		f.sessions[ss] = st
+		go func() {
+			_ = ss.Wait()
+			f.detach(ss)
+		}()
+	}
+	st.refusedErr = err
+	st.dirty = false
 }
 
 // onInitialized starts the new session's workspace, so the index is already

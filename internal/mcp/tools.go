@@ -16,7 +16,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -51,6 +50,9 @@ type Handler struct {
 	// behind is set when settled stopped waiting before the index had the
 	// watcher's events.
 	behind bool
+	// startGen is the store's write generation when the call started; see
+	// settled.
+	startGen uint64
 }
 
 // NewHandler returns a Handler over the runtime's store and the given language
@@ -175,6 +177,11 @@ func (h *Handler) Call(ctx context.Context, name string, args json.RawMessage, w
 		return "", err
 	}
 	call := &Handler{rt: h.rt, lsp: h.lsp, store: h.store, projectRoot: h.projectRoot}
+	if call.store != nil {
+		// Read before the tool's first lookup, so that settled sees a write
+		// that lands between an empty lookup and its wait.
+		call.startGen = call.store.WriteGeneration()
+	}
 	text, err := spec.run(call, ctx, args)
 	var noteList []string
 	// An error that states the index condition itself, and a refused rename
@@ -259,10 +266,7 @@ func (h *Handler) renameAllowed() error {
 
 // relPath renders p relative to the project root when it is inside it.
 func (h *Handler) relPath(p string) string {
-	if rel, err := filepath.Rel(h.projectRoot, p); err == nil && !strings.HasPrefix(rel, "..") {
-		return rel
-	}
-	return p
+	return store.DisplayPath(h.projectRoot, p)
 }
 
 // symbolName renders Module.function/arity (or just the module name).

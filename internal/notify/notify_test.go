@@ -273,8 +273,57 @@ func TestRequestPanicIsNotReplayedToLaterEditors(t *testing.T) {
 	}
 }
 
+// A later request panic reaches an editor that attached after the first one,
+// once; an editor that already saw a request panic gets no second popup.
+func TestLaterRequestPanicReachesNewEditors(t *testing.T) {
+	r := quiet(notify.New())
+	first := notifytest.New()
+	defer r.Attach(first, false)()
+	r.Panicked(notify.RequestKind, "hover", "boom", nil)
+	first.WaitMessage(t, wait, protocol.MessageTypeError, "internal error in hover (boom)")
+
+	later := notifytest.New()
+	defer r.Attach(later, false)()
+	r.Panicked(notify.RequestKind, "completion", "bang", nil)
+	later.WaitMessage(t, wait, protocol.MessageTypeError, "internal error in completion (bang)")
+	r.Panicked(notify.RequestKind, "hover", "again", nil)
+	r.Flush(wait)
+	time.Sleep(20 * time.Millisecond)
+	for name, c := range map[string]*notifytest.Client{"first": first, "later": later} {
+		n := 0
+		for _, m := range c.Messages() {
+			if strings.Contains(m.Message, "internal error in") {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Errorf("%s editor got %d request panic popups, want 1", name, n)
+		}
+	}
+}
+
 // The start and the end of work that a Task shows go as messages only to
 // editors without work-done progress; the others see the progress.
+// An editor that declares progress but refuses to create it still learns
+// that the first build started and ended: after the refusal it gets the
+// messages that editors without progress get.
+func TestEditorThatRefusesProgressGetsTheMessages(t *testing.T) {
+	r := quiet(notify.New())
+	refusing := notifytest.New()
+	refusing.RefuseProgress = true
+	defer r.Attach(refusing, true)()
+
+	task := r.Begin("index.build", "Dexter: building the index", "", false)
+	r.SetWith("index.build", notify.Info, "Dexter: building", notify.SetOptions{ProgressFallback: true})
+	task.End("Dexter: built")
+	r.Clear("index.build", "Dexter: built")
+
+	refusing.WaitMessage(t, wait, protocol.MessageTypeInfo, "Dexter: built")
+	if n := len(refusing.Messages()); n != 2 {
+		t.Errorf("an editor that refused progress got %d messages, want the start and the end:\n%s", n, refusing.Dump())
+	}
+}
+
 func TestProgressFallbackConditionSkipsProgressEditors(t *testing.T) {
 	r := quiet(notify.New())
 	progress := notifytest.New()

@@ -50,7 +50,7 @@ func cmdPrune(start string, del bool, out, warn io.Writer) error {
 		// can open the index while it goes.
 		ownership, _, err := daemon.AcquireOwnership(s.Dir)
 		if errors.Is(err, daemon.ErrWorkspaceOwned) {
-			warning("skipped %s: a Dexter daemon uses it; run `dexter stop --root %s`, then run prune again", store.DBDir(s.Dir), s.Dir)
+			warning("skipped %s: a Dexter daemon uses it; close the editors that have %s open, run `dexter stop --root %s`, then run prune again", store.DBDir(s.Dir), s.Dir, s.Dir)
 			failed++
 			continue
 		}

@@ -520,6 +520,47 @@ func TestNotFoundWaitIsBounded(t *testing.T) {
 // A lookup that finds nothing first waits for the file changes that the
 // watcher has seen: a module the agent has just written is found by every
 // lookup tool, not only by definition, module_api, and references.
+// A write that the index applies after an empty lookup but before its wait
+// still makes the lookup run again: the generation that settled compares is
+// the one from the start of the call, not from the start of the wait.
+func TestSettledSeesAWriteBeforeTheWait(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("DEXTER_ELIXIR_LIB_ROOT", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("SHELL", "/bin/false")
+	writeSource(t, root, "mix.exs", "defmodule MyApp.MixProject do\nend\n")
+	rt, err := workspace.OpenWithOptions(root, workspace.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rt.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := rt.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); !rt.Watching() && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !rt.Watching() {
+		t.Skip("no native watcher on this system")
+	}
+	h := NewHandler(rt, rt.LanguageServices())
+	call := &Handler{rt: h.rt, lsp: h.lsp, store: h.store, projectRoot: h.projectRoot, startGen: h.store.WriteGeneration()}
+
+	// The empty lookup ran; now the watcher applies a write, before settled.
+	writeSource(t, root, "lib/late.ex", "defmodule MyApp.Late do\nend\n")
+	for deadline := time.Now().Add(10 * time.Second); h.store.WriteGeneration() == call.startGen; {
+		if time.Now().After(deadline) {
+			t.Fatal("the watcher did not index the write")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !call.settled(ctx) {
+		t.Error("settled did not ask for the lookup again after a write that landed before the wait")
+	}
+}
+
 func TestEmptyLookupWaitsForWatchedChanges(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("DEXTER_ELIXIR_LIB_ROOT", t.TempDir())

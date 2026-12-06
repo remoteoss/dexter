@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"github.com/remoteoss/dexter/internal/notify"
+
+	"github.com/remoteoss/dexter/internal/store"
 )
 
 // Condition keys. A key names one state; setting it again does not send a new
@@ -185,12 +187,7 @@ func relPaths(root string, paths []string) []string {
 
 // relPath is path relative to root when it is below root.
 func relPath(root, path string) string {
-	if root != "" {
-		if rel, err := filepath.Rel(root, path); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-			return rel
-		}
-	}
-	return path
+	return store.DisplayPath(root, path)
 }
 
 // retain drops failures for files that a full walk did not see: they are gone
@@ -262,10 +259,13 @@ func (s *Server) beginIndexBuild() *notify.Task {
 		return nil
 	}
 	// The progress shows the build in an editor that supports it; the
-	// condition, and its clear, are for the others and for the CLI.
+	// condition, and its clear, are for the others and for the CLI. The task
+	// begins first, so that an editor that refuses progress is known as one
+	// without it when the condition reaches it.
+	task := r.Begin(CondIndexBuild, "Dexter: building the index", "parsing every Elixir file in the project", false)
 	r.SetWith(CondIndexBuild, notify.Info, "Dexter: building the index for the first time; go-to-definition will be available shortly.",
 		notify.SetOptions{ProgressFallback: true})
-	return r.Begin(CondIndexBuild, "Dexter: building the index", "parsing every Elixir file in the project", false)
+	return task
 }
 
 // indexBuildFailedUnindexed tells the user that the bulk build left an index

@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -620,7 +619,7 @@ func otherClientsMessage(others int64) string {
 // indexFileChanged restarts the runtime on the index file that is at the path
 // now, or on a new one, and tells the editors why.
 func (s *server) indexFileChanged(rt *workspace.Runtime, what string) {
-	path := indexPathForUser(s.root)
+	path := store.DBRelPath()
 	message := fmt.Sprintf(
 		"Dexter: another process %s %s (for example `git clean`, or Dexter 0.7.x in an editor). Dexter reopened the index and brings it up to date.",
 		what, path)
@@ -632,16 +631,6 @@ func (s *server) indexFileChanged(rt *workspace.Runtime, what string) {
 			"Dexter: another process keeps replacing %s (for example Dexter 0.7.x in an editor), so Dexter answers from the copy it has open. Stop that process, then run `dexter stop --force` in the project and restart the editors.",
 			path))
 	}
-}
-
-// indexPathForUser is the index path relative to the project root, as a user
-// in the project spells it.
-func indexPathForUser(root string) string {
-	path := store.DBPath(root)
-	if rel, err := filepath.Rel(root, path); err == nil && !strings.HasPrefix(rel, "..") {
-		return rel
-	}
-	return path
 }
 
 // currentRuntime returns the runtime that serves now.
@@ -1027,7 +1016,7 @@ func (s *server) serveConn(raw net.Conn) error {
 		// so it has to make sense on its own. The contract numbers go to the
 		// log only.
 		log.Printf("Refused a client of another Dexter build (%s)", reason)
-		message := fmt.Sprintf("a newer Dexter daemon (%s, pid %d) serves this project; this dexter is older. Use the newer binary (check `which dexter`), or run `dexter stop --force` to replace it", version.Version, os.Getpid())
+		message := fmt.Sprintf("a newer Dexter daemon (%s, pid %d) serves this project; this dexter is older. Use the newer binary (check `which dexter`)", version.Version, os.Getpid())
 		if peerNewer {
 			message = fmt.Sprintf("this Dexter daemon (%s) is older; it stops so that the newer dexter can serve this project", version.Version)
 		}
@@ -1474,9 +1463,6 @@ func (s *server) notIndexedError(target string, dir bool) error {
 	if core.Indexable(probe) {
 		return nil
 	}
-	shown := target
-	if rel, err := filepath.Rel(s.root, target); err == nil && !strings.HasPrefix(rel, "..") {
-		shown = rel
-	}
+	shown := store.DisplayPath(s.root, target)
 	return fmt.Errorf("%s is not indexed: Dexter skips _build, .git, node_modules, nested git worktrees, and directories reached through a symlink", shown)
 }

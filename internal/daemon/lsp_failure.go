@@ -84,19 +84,26 @@ func ExplainStartupFailure(root string, err error) string {
 
 // replaceFailure is why an older daemon could not be replaced: the errors
 // joined to the incompatibility, whose own text already says to run
-// `dexter stop --force`.
+// `dexter stop --force`. The join can be wrapped, so the chain is walked; an
+// error with no join keeps its full text, so the cause is never lost.
 func replaceFailure(err error, incompatible *IncompatibleDaemonError) string {
-	joined, ok := err.(interface{ Unwrap() []error })
-	if !ok {
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		joined, ok := e.(interface{ Unwrap() []error })
+		if !ok {
+			continue
+		}
+		var causes []string
+		for _, c := range joined.Unwrap() {
+			if c != nil && c != error(incompatible) {
+				causes = append(causes, c.Error())
+			}
+		}
+		return strings.Join(causes, "; ")
+	}
+	if err == nil || err == error(incompatible) {
 		return ""
 	}
-	var causes []string
-	for _, e := range joined.Unwrap() {
-		if e != nil && e != error(incompatible) {
-			causes = append(causes, e.Error())
-		}
-	}
-	return strings.Join(causes, "; ")
+	return err.Error()
 }
 
 // daemonLogTail returns the last lines of the daemon log, joined on one line,

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -227,6 +228,39 @@ func TestRefusedSessionRoot_ProjectArgumentWorks(t *testing.T) {
 	}
 	_ = cs.Close()
 	eventually(t, "the project connections close", func() bool { return e.connCount() == 0 })
+}
+
+// A refused root is remembered until the client's roots change, so a session
+// that names a project in each call does not ask the client for its roots
+// and resolve them again at every call.
+func TestRefusedRootIsRememberedUntilRootsChange(t *testing.T) {
+	loose := t.TempDir() // no mix.exs or .git
+	var resolves atomic.Int32
+	e := setupNegotiationWith(t, Config{Root: t.TempDir(), ResolveRoot: func(dir string) (string, error) {
+		if dir == loose {
+			resolves.Add(1)
+		}
+		return defaultResolveRoot(dir)
+	}})
+	cs, client := e.connect(nil, fileURI(loose))
+	project, projectURI := projectDir(t)
+	for i := 0; i < 3; i++ {
+		wantContains(t, mustTool(t, cs, "dexter_search", map[string]any{"query": "x", "project": project}), "root="+project)
+	}
+	if _, ok := toolText(t, cs, "dexter_search", map[string]any{"query": "x"}); ok {
+		t.Fatal("a call without a project succeeded in a refused session")
+	}
+	if n := resolves.Load(); n != 1 {
+		t.Errorf("the refused root was resolved %d times, want 1", n)
+	}
+
+	// New roots: the session negotiates again and gets the new project.
+	client.RemoveRoots(fileURI(loose))
+	client.AddRoots(&mcp.Root{URI: projectURI})
+	eventually(t, "the session uses its new root", func() bool {
+		out, ok := toolText(t, cs, "dexter_search", map[string]any{"query": "x"})
+		return ok && strings.Contains(out, "root="+project)
+	})
 }
 
 // The same for a launch directory that is refused when the client gives no

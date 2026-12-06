@@ -2106,3 +2106,22 @@ func TestCountFilesUnder(t *testing.T) {
 		}
 	}
 }
+
+// DisplayPath leaves root only through ".." as a whole path element.
+func TestDisplayPath(t *testing.T) {
+	root := filepath.Join(string(filepath.Separator), "p")
+	for path, want := range map[string]string{
+		filepath.Join(root, "lib", "a.ex"):                 filepath.Join("lib", "a.ex"),
+		filepath.Join(root, "..cache", "x.ex"):             filepath.Join("..cache", "x.ex"),
+		root:                                               root,
+		filepath.Join(root, "..", "q", "b.ex"):             filepath.Join(string(filepath.Separator), "q", "b.ex"),
+		filepath.Join(string(filepath.Separator), "other"): filepath.Join(string(filepath.Separator), "other"),
+	} {
+		if got := DisplayPath(root, path); got != want {
+			t.Errorf("DisplayPath(%q, %q) = %q, want %q", root, path, got, want)
+		}
+	}
+	if got := DisplayPath("", "/x/y"); got != "/x/y" {
+		t.Errorf("DisplayPath without a root = %q", got)
+	}
+}

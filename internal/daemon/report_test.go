@@ -401,3 +401,22 @@ func TestCaseSpellingGetsRootMismatch(t *testing.T) {
 		t.Fatalf("handshake = %+v, want a refusal that names %s", res, endpoint.Root)
 	}
 }
+
+// The cause of a failed replacement reaches the editor also when the join of
+// the incompatibility and the cause is wrapped, and when there is no join.
+func TestReplaceFailureKeepsTheCause(t *testing.T) {
+	incompatible := &IncompatibleDaemonError{Reason: "daemon contract 1", DaemonPID: 42, ClientNewer: true}
+	cause := errors.New("daemon pid 42 did not exit")
+	for name, err := range map[string]error{
+		"join":         errors.Join(incompatible, cause),
+		"wrapped join": fmt.Errorf("start: %w", errors.Join(incompatible, cause)),
+		"no join":      fmt.Errorf("start: %w", cause),
+	} {
+		if got := replaceFailure(err, incompatible); !strings.Contains(got, "did not exit") {
+			t.Errorf("%s: replaceFailure = %q, want the cause", name, got)
+		}
+	}
+	if got := replaceFailure(incompatible, incompatible); got != "" {
+		t.Errorf("the incompatibility alone gave %q", got)
+	}
+}

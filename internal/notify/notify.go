@@ -110,6 +110,10 @@ type entry struct {
 	Condition
 	opts SetOptions
 	seq  uint64
+	// shown holds the editors that saw a NoReplay condition, so that a
+	// repeat (a second request panic) reaches each editor that attached
+	// after the first one, once.
+	shown map[*sink]bool
 }
 
 // SetOptions changes who sees a condition. The zero value shows it to every
@@ -182,10 +186,25 @@ func (r *Reporter) SetWith(key string, sev Severity, message string, opts SetOpt
 	defer r.mu.Unlock()
 	if existing, ok := r.conds[key]; ok && existing.Severity == sev {
 		existing.Message = message
+		if existing.opts.NoReplay {
+			for s := range r.sinks {
+				if !existing.shown[s] {
+					existing.shown[s] = true
+					s.enqueue(op{kind: opShow, sev: sev, message: message, fallbackOnly: existing.opts.ProgressFallback})
+				}
+			}
+		}
 		return
 	}
 	r.seq++
-	r.conds[key] = &entry{Condition: Condition{Key: key, Severity: sev, Message: message}, opts: opts, seq: r.seq}
+	e := &entry{Condition: Condition{Key: key, Severity: sev, Message: message}, opts: opts, seq: r.seq}
+	if opts.NoReplay {
+		e.shown = make(map[*sink]bool, len(r.sinks))
+		for s := range r.sinks {
+			e.shown[s] = true
+		}
+	}
+	r.conds[key] = e
 	r.log(sev, message)
 	r.broadcast(op{kind: opShow, sev: sev, message: message, fallbackOnly: opts.ProgressFallback})
 }
@@ -412,6 +431,9 @@ func (r *Reporter) Attach(client protocol.Client, progress bool) (detach func())
 		once.Do(func() {
 			r.mu.Lock()
 			delete(r.sinks, s)
+			for _, e := range r.conds {
+				delete(e.shown, s)
+			}
 			r.mu.Unlock()
 			close(s.stop)
 			s.cancel()
@@ -535,6 +557,9 @@ func (s *sink) deliver(o op) {
 				_ = s.client.Progress(ctx, &protocol.ProgressParams{Token: *token, Value: begin})
 				return
 			}
+			// The editor declared progress but refused it: from now on it
+			// gets the messages that editors without progress get.
+			s.progress = false
 		}
 		if o.fallback {
 			text := o.title

@@ -313,17 +313,30 @@ func AcquireMaintenance(ctx context.Context, root string) (*Ownership, Endpoint,
 			}
 			return AcquireMaintenance(ctx, root)
 		}
+		// A daemon that answered with a refusal (another spelling of the
+		// root, or a newer build) is not one that "does not answer".
+		var mismatch *RootMismatchError
+		if errors.As(dialErr, &mismatch) || errors.As(dialErr, &incompatible) {
+			return nil, endpoint, dialErr
+		}
 		if pid, found := daemonProcessFor(root); found {
 			return nil, endpoint, fmt.Errorf("the project's daemon (pid %d) does not answer (%v); run `dexter stop --force`, then run the command again", pid, dialErr)
 		}
 		return nil, endpoint, &ProjectHeldError{Err: dialErr}
 	}
+	// The daemon refuses a shutdown while other clients use it. Its errors
+	// are text only, so the client count comes from its status first: only
+	// that case is ErrWorkspaceOwned, and any other failure keeps its cause.
+	if status, statusErr := client.DaemonStatus(ctx); statusErr == nil {
+		if others := status.Clients - 1; others > 0 {
+			_ = client.Close()
+			return nil, endpoint, fmt.Errorf("%w: %s", ErrWorkspaceOwned, otherClientsMessage(others))
+		}
+	}
 	callErr := client.Call(ctx, MethodShutdown, ShutdownParams{}, nil)
 	_ = client.Close()
 	if callErr != nil {
-		// The daemon refuses while other clients use it. Wrapped, so that the
-		// caller can tell this refusal from a failure.
-		return nil, endpoint, fmt.Errorf("%w: %w", ErrWorkspaceOwned, callErr)
+		return nil, endpoint, callErr
 	}
 
 	backoff := 5 * time.Millisecond
@@ -586,7 +599,7 @@ func (e *IncompatibleDaemonError) Error() string {
 		pid = fmt.Sprintf(" (pid %d)", e.DaemonPID)
 	}
 	if !e.ClientNewer {
-		return fmt.Sprintf("a newer Dexter daemon%s serves this project; this dexter (%s) is older. Use the newer binary (check `which dexter`), or run `dexter stop --force` to replace it", pid, version.Version)
+		return fmt.Sprintf("a newer Dexter daemon%s serves this project; this dexter (%s) is older. Use the newer binary (check `which dexter`)", pid, version.Version)
 	}
 	if e.Exiting {
 		return fmt.Sprintf("an older Dexter daemon%s is stopping to make room for this dexter (%s)", pid, version.Version)

@@ -497,10 +497,7 @@ func indexExistsError(projectRoot string) error {
 
 // relToRoot spells path relative to the project root when it is below it.
 func relToRoot(root, path string) string {
-	if rel, err := filepath.Rel(root, path); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
-		return rel
-	}
-	return path
+	return store.DisplayPath(root, path)
 }
 
 // formatElapsed prints a duration with the precision that fits its size: a

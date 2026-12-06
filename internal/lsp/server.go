@@ -9737,12 +9737,7 @@ func (s *Server) unsavedErr(u *unsavedFiles) error {
 
 // displayPath is path relative to the project root when it is inside it.
 func (s *Server) displayPath(path string) string {
-	if s.projectRoot != "" {
-		if rel, err := filepath.Rel(s.projectRoot, path); err == nil && !strings.HasPrefix(rel, "..") {
-			return rel
-		}
-	}
-	return path
+	return store.DisplayPath(s.projectRoot, path)
 }
 
 // heldFiles collects the files that a rename puts into the requesting

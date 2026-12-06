@@ -52,7 +52,7 @@ func relError(root string, err error) string {
 }
 
 // indexPath is the index file relative to the project root.
-var indexPath = filepath.Join(".dexter", "dexter.db")
+var indexPath = store.DBRelPath()
 
 // damagedIndexMessage explains an index that was damaged and was deleted for
 // a rebuild.

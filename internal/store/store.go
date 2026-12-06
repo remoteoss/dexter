@@ -72,7 +72,26 @@ func (s *Store) wrote() { s.gen.Add(1) }
 // DBPath returns the canonical database path for a project root:
 // <root>/.dexter/dexter.db
 func DBPath(projectRoot string) string {
-	return filepath.Join(projectRoot, ".dexter", "dexter.db")
+	return filepath.Join(projectRoot, DBRelPath())
+}
+
+// DBRelPath is the database path relative to the project root, for messages.
+func DBRelPath() string {
+	return filepath.Join(".dexter", "dexter.db")
+}
+
+// DisplayPath is path relative to root when it is below root, for messages,
+// and path itself otherwise (also for root itself). Only ".." as a whole
+// path element leaves root: a directory named "..cache" is inside it.
+func DisplayPath(root, path string) string {
+	if root == "" {
+		return path
+	}
+	rel, err := filepath.Rel(root, path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return path
+	}
+	return rel
 }
 
 // DBDir returns the directory that holds the database: <root>/.dexter
