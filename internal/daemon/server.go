@@ -621,7 +621,7 @@ func otherClientsMessage(others int64) string {
 func (s *server) indexFileChanged(rt *workspace.Runtime, what string) {
 	path := store.DBRelPath()
 	message := fmt.Sprintf(
-		"Dexter: another process %s %s (for example `git clean`, or Dexter 0.7.x in an editor). Dexter reopened the index and brings it up to date.",
+		"Dexter: another process %s %s (for example `git clean`, or Dexter 0.7.x in an editor). Dexter reopened the index and brings it up to date. If an editor or terminal still runs an older dexter, upgrade it (`mise upgrade aqua:remoteoss/dexter` or `brew upgrade dexter-lsp`) and restart that editor.",
 		what, path)
 	restarted := s.restartRuntime("index file "+what, "the index file was "+what, func(r *notify.Reporter) {
 		r.Set(CondIndexReplaced, notify.Warning, message)
