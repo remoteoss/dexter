@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- **A formatter plugin that cannot load no longer stops the formatter BEAM.** When another Erlang/OTP compiled a plugin, the VM's "Error loading module" log went to the BEAM's protocol stream, and every format request restarted the BEAM. Logs now go to Dexter's log, and the warning names the cause.
 - **The formatter BEAM and `mix format` run in the project's environment.** The daemon keeps the environment of the client that started it. When an editor that was opened outside the project started it, Dexter found the project's Elixir but ran it without the project's Erlang on the `PATH`, so the BEAM failed with `erl: not found` and the `mix format` fallback with `env: elixir: No such file or directory`. Dexter now runs both with the found Elixir on the `PATH` and takes Erlang from the first of: the project's `mise env` (which also carries the `[env]` section of its `mise.toml`), the asdf shims, the `erl` already on the `PATH`, Homebrew, and the login shell.
 
 ## [0.8.0] - 2026-12-06

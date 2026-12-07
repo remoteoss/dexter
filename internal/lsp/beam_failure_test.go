@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.lsp.dev/protocol"
+	"go.lsp.dev/uri"
 )
 
 // failingBeamProject makes a fake Elixir install whose elixir binary fails at
@@ -384,4 +385,46 @@ func TestBeamStampIsReadAtMostOncePerInterval(t *testing.T) {
 // its content, and returns the path; see installScript.
 func writeBeamServerScript(dir, script string) (string, error) {
 	return installScript(dir, "beam_server", ".exs", script)
+}
+
+// A formatter plugin whose beam this Erlang cannot load, such as one that
+// another OTP compiled, makes the VM log "Error loading module". The default
+// logger wrote that to stdout, the protocol stream: Go read its first byte as
+// a frame type, and every format request killed and restarted the BEAM.
+func TestBeamSurvivesAPluginThatCannotLoad(t *testing.T) {
+	mix, err := exec.LookPath("mix")
+	if err != nil {
+		t.Skip("mix not available in PATH")
+	}
+	server, cleanup := setupTestServer(t)
+	t.Cleanup(cleanup)
+	server.mixBin = mix
+	root := server.projectRoot
+	writeTestFile(t, root, "mix.exs", "defmodule MyApp.MixProject do\n  use Mix.Project\n  def project, do: [app: :my_app, version: \"0.1.0\"]\nend\n")
+	writeTestFile(t, root, ".formatter.exs", "[plugins: [MyApp.BrokenPlugin], inputs: [\"lib/**/*.ex\"]]\n")
+	writeTestFile(t, root, "_build/dev/lib/broken_plugin/ebin/Elixir.MyApp.BrokenPlugin.beam", "not a beam file")
+	path := filepath.Join(root, "lib", "my_app.ex")
+	docURI := string(uri.File(path))
+	server.docs.Set(docURI, "defmodule MyApp do\ndef hello, do: :world\nend\n")
+
+	var first *beamProcess
+	for i := 0; i < 2; i++ {
+		edits, err := server.Formatting(context.Background(), &protocol.DocumentFormattingParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(docURI)},
+		})
+		if err != nil || len(edits) == 0 {
+			t.Fatalf("format %d: edits %v, err %v; want the standard formatter's edits", i, edits, err)
+		}
+		server.beamMu.Lock()
+		bp := server.beams[root]
+		server.beamMu.Unlock()
+		if bp == nil {
+			t.Fatalf("format %d: the BEAM is gone", i)
+		}
+		if first == nil {
+			first = bp
+		} else if bp != first {
+			t.Fatalf("the BEAM was started again after format %d", i)
+		}
+	}
 }

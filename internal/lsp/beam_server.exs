@@ -55,6 +55,16 @@
 # corrupting our binary protocol framing.
 :io.setopts(:standard_io, encoding: :latin1)
 
+# The VM and libraries log through :logger, whose default handler writes to
+# stdout: the protocol stream. One log line there, such as "Error loading
+# module" for a plugin that another Erlang/OTP compiled, reads as a broken
+# frame and stops the BEAM. Logs go to stderr, which Dexter keeps in its log.
+with {:ok, %{config: %{type: :standard_io}} = handler} <- :logger.get_handler_config(:default),
+     :ok <- :logger.remove_handler(:default) do
+  config = Map.put(handler.config, :type, :standard_error)
+  :ok = :logger.add_handler(:default, handler.module, handler |> Map.drop([:id, :module]) |> Map.put(:config, config))
+end
+
 # Formatter plugins can call Mix APIs at format time. This starts Mix's own
 # lightweight supervisor tree, but does not load the user's mix.exs project.
 :ok = Mix.start()
@@ -205,12 +215,25 @@ defmodule Dexter.Formatter do
       raw_opts
       |> Keyword.put(:locals_without_parens, all_locals_without_parens)
 
-    active_plugins = Enum.filter(plugins, &Code.ensure_loaded?/1)
+    missing_plugins =
+      for plugin <- plugins, {:error, reason} <- [Code.ensure_loaded(plugin)], do: {plugin, reason}
 
-    missing_plugins = plugins -- active_plugins
+    active_plugins = plugins -- Keyword.keys(missing_plugins)
 
     if missing_plugins != [] do
-      IO.puts(:stderr, "Formatter: WARNING: could not load plugins: #{Enum.map_join(missing_plugins, ", ", &inspect/1)} (not compiled in _build?). Falling back to standard formatter.")
+      causes =
+        Enum.map_join(missing_plugins, ", ", fn
+          {plugin, :nofile} ->
+            "#{inspect(plugin)} (not compiled in _build?)"
+
+          {plugin, :badfile} ->
+            "#{inspect(plugin)} (this Erlang/OTP cannot load its compiled file: another OTP version compiled it? Run `mix deps.compile` with the project's Erlang)"
+
+          {plugin, reason} ->
+            "#{inspect(plugin)} (#{inspect(reason)})"
+        end)
+
+      IO.puts(:stderr, "Formatter: WARNING: could not load plugins: #{causes}. Falling back to standard formatter.")
     end
 
     if active_plugins != [] do

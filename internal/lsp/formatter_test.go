@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,10 +30,25 @@ func fixtureMonorepoPath(t *testing.T) string {
 	return filepath.Join(filepath.Dir(file), "testdata", "monorepo")
 }
 
+// checkedFixtures holds the fixtures whose build ensureFixtureDeps checked in
+// this test run.
+var checkedFixtures sync.Map
+
 func ensureFixtureDeps(t *testing.T, mixRoot string) {
 	t.Helper()
 	buildDir := filepath.Join(mixRoot, "_build")
 	if _, err := os.Stat(buildDir); err == nil {
+		if _, done := checkedFixtures.Load(mixRoot); done {
+			return
+		}
+		// A build that another Elixir or Erlang/OTP made cannot be loaded by
+		// this one. Mix compiles those deps again and does nothing otherwise.
+		cmd := exec.Command("mix", "deps.loadpaths")
+		cmd.Dir = mixRoot
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Skipf("could not check the deps of fixture %s: %v\n%s", mixRoot, err, out)
+		}
+		checkedFixtures.Store(mixRoot, true)
 		return
 	}
 	t.Logf("compiling fixture deps in %s (first run only)", mixRoot)
