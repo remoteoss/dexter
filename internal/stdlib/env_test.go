@@ -3,6 +3,7 @@ package stdlib
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -54,31 +55,54 @@ func (w *toolEnvWorld) asdfShims() string {
 	return w.erlIn(filepath.Join(w.home, ".asdf", "shims"))
 }
 
-// mise installs a fake mise whose environment puts erlBin first on the PATH.
-func (w *toolEnvWorld) mise(erlBin string) {
+// mise installs a fake mise. Its environment puts erlBin first on the
+// daemon's PATH, which it keeps, as mise does. `mise where erlang` answers
+// erlangInstall, or fails when it is "" (mise does not manage Erlang).
+func (w *toolEnvWorld) mise(erlBin, erlangInstall string) {
 	w.t.Helper()
 	mise := filepath.Join(w.t.TempDir(), "mise")
-	script := "#!/bin/sh\nprintf '{\"PATH\": \"" + erlBin + ":/usr/bin:/bin\"}'\n"
+	where := "exit 1"
+	if erlangInstall != "" {
+		where = "echo " + erlangInstall
+	}
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = where ]; then " + where + "; fi\n" +
+		"printf '{\"PATH\": \"%s\"}' \"" + erlBin + ":$PATH\"\n"
 	if err := os.WriteFile(mise, []byte(script), 0o755); err != nil {
 		w.t.Fatal(err)
 	}
 	findMise = func() (string, bool) { return mise, true }
 }
 
-// firstErl is the directory of the erl that a shell with env would run.
-func firstErl(env []string) string {
+// tool makes a directory that holds the named executables.
+func (w *toolEnvWorld) tool(names ...string) string {
+	w.t.Helper()
+	dir := w.t.TempDir()
+	for _, n := range names {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			w.t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// firstIn is the directory of the named tool that a shell with env would run.
+func firstIn(env []string, name string) string {
 	for _, d := range filepath.SplitList(envValue(env, "PATH")) {
-		if onPath("erl", d) {
+		if onPath(name, d) {
 			return d
 		}
 	}
 	return ""
 }
 
+// firstErl is the directory of the erl that a shell with env would run.
+func firstErl(env []string) string { return firstIn(env, "erl") }
+
 func TestToolEnvPrefersMiseErlOverAsdf(t *testing.T) {
 	w := newToolEnvWorld(t)
 	miseErl := w.erlDir()
-	w.mise(miseErl)
+	w.mise(miseErl, "")
 	w.asdfShims()
 
 	if got := firstErl(ToolEnv(t.TempDir(), "")); got != miseErl {
@@ -142,8 +166,8 @@ func TestToolEnvFallsBackToHomebrew(t *testing.T) {
 	if got := firstErl(env); got != brew {
 		t.Errorf("erl comes from %q, want Homebrew's %q", got, brew)
 	}
-	if path := filepath.SplitList(envValue(env, "PATH")); path[1] != elixirBin {
-		t.Errorf("PATH %v does not hold the Elixir install of mix", path)
+	if path := filepath.SplitList(envValue(env, "PATH")); path[0] != elixirBin {
+		t.Errorf("PATH %v does not start with the Elixir install of mix", path)
 	}
 }
 
@@ -184,5 +208,97 @@ func TestToolEnvSetsPWDToTheToolDirectory(t *testing.T) {
 
 	if got := envValue(ToolEnv(dir, ""), "PWD"); got != dir {
 		t.Errorf("PWD = %q, want the tool directory %q", got, dir)
+	}
+}
+
+// mise env keeps the daemon's PATH after its own directories, so an erl there
+// is not the project's Erlang: when mise does not manage Erlang, the asdf shim
+// still wins over it.
+func TestToolEnvPrefersAsdfOverAnErlThatMiseOnlyKept(t *testing.T) {
+	w := newToolEnvWorld(t)
+	t.Setenv("PATH", w.erlDir()+":/usr/bin:/bin")
+	w.mise(w.tool("node"), "")
+	shims := w.asdfShims()
+
+	if got := firstErl(ToolEnv(t.TempDir(), "")); got != shims {
+		t.Errorf("erl comes from %q, want the asdf shims %q", got, shims)
+	}
+}
+
+// In a shell where mise is active, mise's Erlang is on the daemon's PATH
+// before mise env runs. It is still mise's, so it wins over the asdf shim.
+func TestToolEnvPrefersMiseErlInAShellWhereMiseIsActive(t *testing.T) {
+	w := newToolEnvWorld(t)
+	miseErl := w.erlDir()
+	t.Setenv("PATH", miseErl+":/usr/bin:/bin")
+	w.mise(miseErl, filepath.Dir(miseErl))
+	w.asdfShims()
+
+	if got := firstErl(ToolEnv(t.TempDir(), "")); got != miseErl {
+		t.Errorf("erl comes from %q, want mise's %q", got, miseErl)
+	}
+}
+
+// mix runs `#!/usr/bin/env elixir`. The asdf shims, Homebrew and mise's PATH
+// can each hold another elixir, so the Elixir install of mix goes first.
+func TestToolEnvPutsTheElixirOfMixFirst(t *testing.T) {
+	t.Run("asdf", func(t *testing.T) {
+		w := newToolEnvWorld(t)
+		shims := w.asdfShims()
+		if err := os.WriteFile(filepath.Join(shims, "elixir"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		elixirBin := w.tool("elixir", "mix")
+
+		env := ToolEnv(t.TempDir(), elixirBin)
+
+		if got := firstIn(env, "elixir"); got != elixirBin {
+			t.Errorf("elixir comes from %q, want mix's %q", got, elixirBin)
+		}
+		if got := firstErl(env); got != shims {
+			t.Errorf("erl comes from %q, want the asdf shims %q", got, shims)
+		}
+	})
+	t.Run("mise", func(t *testing.T) {
+		w := newToolEnvWorld(t)
+		miseTools := w.tool("erl", "elixir")
+		w.mise(miseTools, "")
+		elixirBin := w.tool("elixir", "mix")
+
+		env := ToolEnv(t.TempDir(), elixirBin)
+
+		if got := firstIn(env, "elixir"); got != elixirBin {
+			t.Errorf("elixir comes from %q, want mix's %q", got, elixirBin)
+		}
+		if got := firstErl(env); got != miseTools {
+			t.Errorf("erl comes from %q, want mise's %q", got, miseTools)
+		}
+	})
+}
+
+// Windows names are not case-sensitive and its PATH is usually "Path": it is
+// read and replaced, not shadowed by a second variable that holds only the
+// added directories.
+func TestToolEnvReadsAPathOfAnyCase(t *testing.T) {
+	newToolEnvWorld(t)
+	prev := envNamesFold
+	t.Cleanup(func() { envNamesFold = prev })
+	envNamesFold = true
+	if err := os.Unsetenv("PATH"); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("Path", "/system/bin")
+	elixirBin := t.TempDir()
+
+	var paths []string
+	for _, kv := range ToolEnv(t.TempDir(), elixirBin) {
+		if name, value, _ := strings.Cut(kv, "="); strings.EqualFold(name, "PATH") {
+			paths = append(paths, value)
+		}
+	}
+
+	want := elixirBin + string(filepath.ListSeparator) + "/system/bin"
+	if len(paths) != 1 || paths[0] != want {
+		t.Errorf("path variables %q, want one with %q", paths, want)
 	}
 }

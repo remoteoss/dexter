@@ -11,6 +11,10 @@ import (
 	"strings"
 )
 
+// envNamesFold is whether environment names ignore case, as on Windows. A
+// variable so tests can turn it on.
+var envNamesFold = runtime.GOOS == "windows"
+
 // findMise locates mise. A variable so tests can hide the real one.
 var findMise = func() (string, bool) { return FindExecutable("mise") }
 
@@ -45,19 +49,19 @@ var findErlViaLoginShell = func() (string, bool) { return FindViaLoginShell("erl
 //  5. The login shell.
 func ToolEnv(dir, elixirBinDir string) []string {
 	env := os.Environ()
+	before := envValue(env, "PATH")
 	vars, miseOK := miseEnv(dir)
 	for name, value := range vars {
 		env = setEnv(env, name, value)
 	}
 	path := envValue(env, "PATH")
-	// mise reads .tool-versions too, so an erl in its environment is the
-	// project's Erlang for asdf-style projects as well.
-	miseGaveErl := miseOK && onPath("erl", path)
-	if elixirBinDir != "" {
-		path = prependPath(path, elixirBinDir)
-	}
-	if !miseGaveErl {
+	if !miseOK || !miseGaveErl(dir, before, path) {
 		path = withProjectErl(path)
+	}
+	// Last, so that no Erlang directory (the asdf shims, Homebrew, mise's
+	// PATH) puts another elixir before it.
+	if elixirBinDir != "" {
+		path = putFirst(path, elixirBinDir)
 	}
 	env = setEnv(env, "PATH", path)
 	if runtime.GOOS != "windows" {
@@ -65,6 +69,28 @@ func ToolEnv(dir, elixirBinDir string) []string {
 		env = setEnv(env, "PWD", dir)
 	}
 	return env
+}
+
+// miseGaveErl reports whether the erl on path, the PATH that mise env gave,
+// is the project's Erlang from mise. mise env keeps the daemon's PATH
+// (before) after its own directories, so an erl there does not count. mise
+// gave it when mise manages Erlang for dir (`mise where erlang`; mise reads
+// .tool-versions too), or when a directory that mise added holds erl, such as
+// a path in the [env] section of mise.toml.
+func miseGaveErl(dir, before, path string) bool {
+	if !onPath("erl", path) {
+		return false
+	}
+	if _, ok := miseWhere("erlang", dir); ok {
+		return true
+	}
+	kept := filepath.SplitList(before)
+	for _, d := range filepath.SplitList(path) {
+		if !slices.Contains(kept, d) && onPath("erl", d) {
+			return true
+		}
+	}
+	return false
 }
 
 // withProjectErl puts the Erlang that steps 2 to 5 of ToolEnv choose on path.
@@ -121,10 +147,23 @@ func miseEnv(dir string) (map[string]string, bool) {
 	return vars, true
 }
 
+// envName reports whether kv sets the variable name: on Windows in any case,
+// where PATH is usually "Path".
+func envName(kv, name string) (string, bool) {
+	k, v, ok := strings.Cut(kv, "=")
+	if !ok {
+		return "", false
+	}
+	if envNamesFold {
+		return v, strings.EqualFold(k, name)
+	}
+	return v, k == name
+}
+
 func envValue(env []string, name string) string {
 	value := ""
 	for _, kv := range env {
-		if v, ok := strings.CutPrefix(kv, name+"="); ok {
+		if v, ok := envName(kv, name); ok {
 			value = v
 		}
 	}
@@ -132,7 +171,10 @@ func envValue(env []string, name string) string {
 }
 
 func setEnv(env []string, name, value string) []string {
-	env = slices.DeleteFunc(env, func(kv string) bool { return strings.HasPrefix(kv, name+"=") })
+	env = slices.DeleteFunc(env, func(kv string) bool {
+		_, ok := envName(kv, name)
+		return ok
+	})
 	return append(env, name+"="+value)
 }
 
