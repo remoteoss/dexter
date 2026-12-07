@@ -722,7 +722,7 @@ If the persistent process can't start, dexter falls back to running `mix format`
 
 **Nested `.formatter.exs`:** Dexter walks up from the file to the mix root and uses the nearest `.formatter.exs`. A file in `config/` uses `config/.formatter.exs` if it exists (for projects using `subdirectories:`), falling back to the root config.
 
-**Elixir detection:** The `mix` and `elixir` binaries are derived from the same Elixir install used for stdlib detection, so the correct version is always used regardless of which tool manager you use (mise, asdf, etc.).
+**Elixir detection:** The `mix` and `elixir` binaries are derived from the same Elixir install used for stdlib detection, so the correct version is always used regardless of which tool manager you use (mise, asdf, etc.). Dexter runs them, and the formatter BEAM, in the project's environment, so it does not matter which editor or directory started the Dexter daemon. Erlang comes from the first of: the project's `mise env` (with the `[env]` section of its `mise.toml`), the asdf shims, the `erl` already on your `PATH`, Homebrew, and your login shell.
 
 ## LSP options
 

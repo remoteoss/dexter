@@ -90,15 +90,17 @@ func FindExecutable(name string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	for _, candidate := range []string{
+	candidates := []string{
 		filepath.Join(home, ".local", "bin", name),
 		filepath.Join(home, ".local", "share", "mise", "bin", name),
 		filepath.Join(home, ".local", "share", "mise", "shims", name),
 		filepath.Join(home, ".asdf", "bin", name),
 		filepath.Join(home, ".asdf", "shims", name),
-		filepath.Join("/opt/homebrew", "bin", name),
-		filepath.Join("/usr/local", "bin", name),
-	} {
+	}
+	for _, dir := range homebrewBinDirs() {
+		candidates = append(candidates, filepath.Join(dir, name))
+	}
+	for _, candidate := range candidates {
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 			return candidate, true
 		}
@@ -141,22 +143,8 @@ func deriveFromVersionManager(projectRoot string) (string, bool) {
 
 // deriveFromMise asks mise for the active Elixir install path for the project.
 func deriveFromMise(projectRoot string) (string, bool) {
-	mise, ok := FindExecutable("mise")
+	installDir, ok := miseWhere("elixir", projectRoot)
 	if !ok {
-		return "", false
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), detectionTimeout)
-	defer cancel()
-	args := []string{"where", "elixir"}
-	if projectRoot != "" {
-		args = append(args, "-C", projectRoot)
-	}
-	out, err := exec.CommandContext(ctx, mise, args...).Output()
-	if err != nil {
-		return "", false
-	}
-	installDir := strings.TrimSpace(string(out))
-	if installDir == "" {
 		return "", false
 	}
 	candidate := filepath.Join(installDir, "lib")
@@ -164,6 +152,27 @@ func deriveFromMise(projectRoot string) (string, bool) {
 		return candidate, true
 	}
 	return "", false
+}
+
+// miseWhere asks mise for the install of tool that dir uses. It fails when
+// mise is missing or does not manage tool for dir.
+func miseWhere(tool, dir string) (string, bool) {
+	mise, ok := findMise()
+	if !ok {
+		return "", false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), detectionTimeout)
+	defer cancel()
+	args := []string{"where", tool}
+	if dir != "" {
+		args = append(args, "-C", dir)
+	}
+	out, err := exec.CommandContext(ctx, mise, args...).Output()
+	if err != nil {
+		return "", false
+	}
+	installDir := strings.TrimSpace(string(out))
+	return installDir, installDir != ""
 }
 
 // deriveFromAsdf asks asdf for the active Elixir install path for the project.

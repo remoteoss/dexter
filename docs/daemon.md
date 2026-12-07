@@ -272,6 +272,13 @@ Workspace state is shared:
   explicit `stdlibPath` sets the standard library for the life of the
   workspace; two spellings of one directory (a trailing slash, a symlink) are
   one path, and an editor that asks for another directory is warned
+- the environment of the project's tools (`stdlib.ToolEnv`): mix, elixir and
+  the formatter BEAM do not run in the daemon's environment, which is that of
+  the frontend that started it, but in the project's: `mise env` for the build
+  directory, the Elixir install of mix on the `PATH`, and Erlang from mise,
+  the asdf shims, the `PATH`, Homebrew, or the login shell, in that order. The
+  coordinator keeps it for each build directory and mix on the same terms as
+  the standard library
 - use-chain, generated-function, compiled-module, and dependency caches: they
   read only the disk and the shared index, so they live on the coordinator and
   every session uses the same ones

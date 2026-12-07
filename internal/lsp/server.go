@@ -2152,6 +2152,7 @@ func (s *Server) mixCommand(ctx context.Context, dir string, args ...string) *ex
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Dir = dir
+	cmd.Env = s.index.toolEnv(dir, s.mixBin)
 	return cmd
 }
 
