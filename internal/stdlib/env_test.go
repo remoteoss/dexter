@@ -17,14 +17,15 @@ type toolEnvWorld struct {
 
 func newToolEnvWorld(t *testing.T) *toolEnvWorld {
 	t.Helper()
-	prevMise, prevAsdf, prevShell, prevBrew := findMise, findAsdf, findErlViaLoginShell, homebrewBinDirs
+	prevMise, prevAsdf, prevShell, prevBrew := findMise, findAsdf, findErlViaLoginShell, homebrewPrefixes
 	t.Cleanup(func() {
-		findMise, findAsdf, findErlViaLoginShell, homebrewBinDirs = prevMise, prevAsdf, prevShell, prevBrew
+		findMise, findAsdf, findErlViaLoginShell, homebrewPrefixes = prevMise, prevAsdf, prevShell, prevBrew
 	})
 	findMise = func() (string, bool) { return "", false }
 	findAsdf = func() (string, bool) { return "", false }
 	findErlViaLoginShell = func() (string, bool) { return "", false }
-	homebrewBinDirs = nil
+	homebrewPrefixes = nil
+	t.Setenv("HOMEBREW_PREFIX", "")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("ASDF_DATA_DIR", "")
@@ -148,7 +149,9 @@ func TestToolEnvKeepsThePathErlOverHomebrew(t *testing.T) {
 	w := newToolEnvWorld(t)
 	chosen := w.erlDir()
 	t.Setenv("PATH", chosen+":/usr/bin:/bin")
-	homebrewBinDirs = []string{w.erlDir()}
+	brew := t.TempDir()
+	w.erlIn(filepath.Join(brew, "bin"))
+	homebrewPrefixes = []string{brew}
 
 	if got := firstErl(ToolEnv(t.TempDir(), "")); got != chosen {
 		t.Errorf("erl comes from %q, want the one on the PATH %q", got, chosen)
@@ -157,8 +160,9 @@ func TestToolEnvKeepsThePathErlOverHomebrew(t *testing.T) {
 
 func TestToolEnvFallsBackToHomebrew(t *testing.T) {
 	w := newToolEnvWorld(t)
-	brew := w.erlDir()
-	homebrewBinDirs = []string{t.TempDir(), brew}
+	prefix := t.TempDir()
+	brew := w.erlIn(filepath.Join(prefix, "bin"))
+	homebrewPrefixes = []string{t.TempDir(), prefix}
 	elixirBin := t.TempDir()
 
 	env := ToolEnv(t.TempDir(), elixirBin)
@@ -300,5 +304,38 @@ func TestToolEnvReadsAPathOfAnyCase(t *testing.T) {
 	want := elixirBin + string(filepath.ListSeparator) + "/system/bin"
 	if len(paths) != 1 || paths[0] != want {
 		t.Errorf("path variables %q, want one with %q", paths, want)
+	}
+}
+
+// A custom Homebrew prefix, from HOMEBREW_PREFIX, goes before the defaults.
+func TestToolEnvPrefersHOMEBREW_PREFIX(t *testing.T) {
+	w := newToolEnvWorld(t)
+	custom := t.TempDir()
+	customBin := w.erlIn(filepath.Join(custom, "bin"))
+	t.Setenv("HOMEBREW_PREFIX", custom)
+	defaults := t.TempDir()
+	w.erlIn(filepath.Join(defaults, "bin"))
+	homebrewPrefixes = []string{defaults}
+
+	if got := firstErl(ToolEnv(t.TempDir(), "")); got != customBin {
+		t.Errorf("erl comes from %q, want the one in HOMEBREW_PREFIX %q", got, customBin)
+	}
+}
+
+// FindExecutable searches the same Homebrew directories as ToolEnv.
+func TestFindExecutableSearchesHOMEBREW_PREFIX(t *testing.T) {
+	newToolEnvWorld(t)
+	custom := t.TempDir()
+	mix := filepath.Join(custom, "bin", "mix")
+	if err := os.MkdirAll(filepath.Dir(mix), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mix, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOMEBREW_PREFIX", custom)
+
+	if got, ok := FindExecutable("mix"); !ok || got != mix {
+		t.Errorf("FindExecutable(mix) = %q, %v; want %q", got, ok, mix)
 	}
 }

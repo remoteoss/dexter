@@ -18,9 +18,26 @@ var envNamesFold = runtime.GOOS == "windows"
 // findMise locates mise. A variable so tests can hide the real one.
 var findMise = func() (string, bool) { return FindExecutable("mise") }
 
-// homebrewBinDirs are where Homebrew links its tools: Apple silicon, then
+// homebrewPrefixes are Homebrew's default prefixes: Apple silicon, then
 // Intel. A variable so tests can replace them.
-var homebrewBinDirs = []string{"/opt/homebrew/bin", "/usr/local/bin"}
+var homebrewPrefixes = []string{"/opt/homebrew", "/usr/local"}
+
+// homebrewBinDirs are where Homebrew links its tools: $HOMEBREW_PREFIX/bin
+// first, for a custom prefix, then the default prefixes. An editor-launched
+// process often lacks HOMEBREW_PREFIX, which `brew shellenv` sets in the
+// shell, so the defaults stay.
+func homebrewBinDirs() []string {
+	var dirs []string
+	if prefix := os.Getenv("HOMEBREW_PREFIX"); prefix != "" {
+		dirs = append(dirs, filepath.Join(prefix, "bin"))
+	}
+	for _, prefix := range homebrewPrefixes {
+		if dir := filepath.Join(prefix, "bin"); !slices.Contains(dirs, dir) {
+			dirs = append(dirs, dir)
+		}
+	}
+	return dirs
+}
 
 // findAsdf locates the asdf command, which asdf shims can call from the PATH.
 // A variable so tests can hide the real one.
@@ -104,7 +121,7 @@ func withProjectErl(path string) string {
 	if onPath("erl", path) {
 		return path
 	}
-	for _, d := range homebrewBinDirs {
+	for _, d := range homebrewBinDirs() {
 		if onPath("erl", d) {
 			return prependPath(path, d)
 		}

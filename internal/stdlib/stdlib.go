@@ -90,15 +90,17 @@ func FindExecutable(name string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	for _, candidate := range []string{
+	candidates := []string{
 		filepath.Join(home, ".local", "bin", name),
 		filepath.Join(home, ".local", "share", "mise", "bin", name),
 		filepath.Join(home, ".local", "share", "mise", "shims", name),
 		filepath.Join(home, ".asdf", "bin", name),
 		filepath.Join(home, ".asdf", "shims", name),
-		filepath.Join("/opt/homebrew", "bin", name),
-		filepath.Join("/usr/local", "bin", name),
-	} {
+	}
+	for _, dir := range homebrewBinDirs() {
+		candidates = append(candidates, filepath.Join(dir, name))
+	}
+	for _, candidate := range candidates {
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 			return candidate, true
 		}
