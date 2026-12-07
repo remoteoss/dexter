@@ -138,6 +138,11 @@ func toolSpecs() []toolSpec {
 			Description: "Implementations of an Elixir behaviour (@behaviour/use) or protocol (defimpl, and @derive in a module or in what its use injects), optionally locating one callback in each implementor. Grep cannot resolve these relationships.",
 		}, (*Handler).implementations),
 		newToolSpec(mcp.Tool{
+			Name:        "dexter_unused",
+			Annotations: readOnly,
+			Description: "Public Elixir functions that only tests call, and those that nothing calls: candidates for dead code. Checks local calls, defdelegate, callbacks, use-chain injection, and {Mod, :fun} atoms, which the compiler and grep do not. Pass path to limit it to a directory. Confirm each result before you remove it.",
+		}, (*Handler).unused),
+		newToolSpec(mcp.Tool{
 			Name:        "dexter_reindex",
 			Annotations: &mcp.ToolAnnotations{DestructiveHint: new(bool), IdempotentHint: true, OpenWorldHint: new(bool)},
 			Description: "Reindex now. Needed only when dexter_workspace says file watching is not active; the index otherwise follows file changes.",

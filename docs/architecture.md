@@ -4,7 +4,7 @@ Dexter is fast code intelligence for Elixir. It indexes the modules, functions, 
 
 ## Module structure
 
-- `cmd/` — the CLI: `init`, `reindex`, `lookup`, `references`, `stop`, `log` (`log.go`), `prune` (`prune.go`), `lsp`, `mcp`, `version`, and the hidden `daemon` subcommand.
+- `cmd/` — the CLI: `init`, `reindex`, `lookup`, `references`, `unused` (`unused.go`), `stop`, `log` (`log.go`), `prune` (`prune.go`), `lsp`, `mcp`, `version`, and the hidden `daemon` subcommand.
   - `lsp`, `mcp`, `lookup`, `references`, and `reindex` are frontends to the workspace daemon. `lsp` is a stdio proxy: it sends each file to the daemon of its own project, and carries the editor's session to a new daemon when a daemon stops.
   - Only `init` opens the store itself. It holds the same ownership lock that the daemon takes, because it needs the workspace to itself.
   - `log` prints the path of the project's daemon log. `prune` lists, or with `--delete` deletes, the stray indexes that no session uses (see "Project roots").

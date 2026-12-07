@@ -131,7 +131,7 @@ func lookupMethod(name string) (MethodHandler, bool) {
 func isBuiltinMethod(name string) bool {
 	switch name {
 	case MethodStatus, MethodShutdown, MethodWorkspaceStatus, MethodLookup,
-		MethodReferences, MethodReindex, MethodWatch, MethodUnwatch, MethodCancel:
+		MethodReferences, MethodUnused, MethodReindex, MethodWatch, MethodUnwatch, MethodCancel:
 		return true
 	}
 	return false

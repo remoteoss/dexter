@@ -648,6 +648,7 @@ Built-in control surface:
 | `workspace/status` | readiness, watcher state, stdlib root, index version and size, attached sessions, active failure and degraded conditions; `waitReadyMs` turns it into an index barrier |
 | `workspace/lookup` | module/function lookup with the CLI's non-strict module fallback |
 | `workspace/references` | semantic references through the shared language service |
+| `workspace/unused` | public functions that only tests call, and those that nothing calls; `ignore` takes `Module.function` patterns |
 | `workspace/reindex` | whole workspace or one path, returning after the barrier |
 | `workspace/watch`, `workspace/unwatch` | subscribe to coalesced index changes, pushed as `workspace/changed` notifications |
 | `$/cancel` | cancel one in-flight request of this connection; sent with id 0, no response |

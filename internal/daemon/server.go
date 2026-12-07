@@ -86,6 +86,7 @@ const (
 	MethodWorkspaceStatus = "workspace/status"
 	MethodLookup          = "workspace/lookup"
 	MethodReferences      = "workspace/references"
+	MethodUnused          = "workspace/unused"
 	MethodReindex         = "workspace/reindex"
 	MethodWatch           = "workspace/watch"
 	MethodUnwatch         = "workspace/unwatch"
@@ -202,6 +203,22 @@ type ReferencesParams struct {
 	Module      string `json:"module"`
 	Function    string `json:"function,omitempty"`
 	WaitReadyMs int    `json:"waitReadyMs,omitempty"`
+}
+
+// UnusedParams configures workspace/unused. Ignore holds path.Match patterns
+// against "Module.function"; Path, an absolute file or directory, limits the
+// report to the functions defined there.
+type UnusedParams struct {
+	Ignore      []string `json:"ignore,omitempty"`
+	Path        string   `json:"path,omitempty"`
+	WaitReadyMs int      `json:"waitReadyMs,omitempty"`
+}
+
+// UnusedResult is the unused-function report, with the index state.
+type UnusedResult struct {
+	Report lsp.UnusedReport `json:"report"`
+	Ready  bool             `json:"ready"`
+	Notes  []Note           `json:"notes,omitempty"`
 }
 
 // ReferencesResult travels in the location encoding described at
@@ -1312,6 +1329,21 @@ func (s *server) handleRequest(c *conn, mc MethodContext, req request) (any, err
 			return nil, err
 		}
 		return ReferencesResult{Locations: locations, Ready: s.runtime.IsReady(), Notes: notesFrom(s.runtime.IndexConditions())}, err
+	case MethodUnused:
+		var params UnusedParams
+		if err := json.Unmarshal(req.Params, &params); err != nil {
+			return nil, err
+		}
+		s.waitReady(mc.Context, req.Method, params.WaitReadyMs)
+		report, err := mc.LSP().UnusedFunctions(lsp.UnusedOptions{
+			Context: mc.Context, // a client that disconnects stops the report
+			Ignore:  params.Ignore,
+			Path:    params.Path,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return UnusedResult{Report: *report, Ready: s.runtime.IsReady(), Notes: notesFrom(s.runtime.IndexConditions())}, nil
 	case MethodReindex:
 		var params ReindexParams
 		if err := json.Unmarshal(req.Params, &params); err != nil {

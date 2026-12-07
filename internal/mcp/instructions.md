@@ -17,6 +17,9 @@ Which tool for which question:
   function calls)
 - Implementations of a behaviour or protocol: `dexter_implementations`
 - What a specific file defines: `dexter_file_outline`
+- Dead code: public functions that only tests call, or that nothing calls:
+  `dexter_unused` (pass `path` for one directory; confirm each result with
+  `dexter_references` before you remove it)
 - Project layout and index freshness: `dexter_workspace`
 - Rename a module or function everywhere: `dexter_rename_symbol` (writes the
   changes; review with `git diff`)
