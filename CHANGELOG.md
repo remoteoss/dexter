@@ -1,6 +1,10 @@
 # Changelog
 
-## [Unreleased]
+## [0.8.1] - 2026-12-06
+
+### Upgrading from 0.8.0
+
+- The new `dexter` stops a running v0.8.0 daemon by itself the first time it connects, so the fixes below apply without `dexter stop`. A client that still runs v0.8.0, such as an editor or a `dexter mcp` started before the upgrade, can no longer connect and says to use the newer binary: restart it.
 
 ### Fixed
 
