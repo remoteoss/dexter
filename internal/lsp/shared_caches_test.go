@@ -314,7 +314,13 @@ func TestStartWarmUsingCacheIsInProgressAtOnce(t *testing.T) {
 		if end, ok := server.usingCache.beginWarm(); ok {
 			end()
 			server.WaitForIndexWork()
-			t.Fatalf("run %d: no warm-up in progress right after startWarmUsingCache", i)
+			// One small file can be warmed before this line runs. A
+			// warm-up that ran filled the entry; one that never started did
+			// not.
+			if mustUsingOrNil(server) == nil {
+				t.Fatalf("run %d: no warm-up in progress right after startWarmUsingCache", i)
+			}
+			continue
 		}
 		server.usingCache.waitWarm()
 		mustUsing(t, server)
