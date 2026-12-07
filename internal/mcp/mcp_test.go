@@ -186,6 +186,7 @@ func TestListTools(t *testing.T) {
 		"dexter_reindex",
 		"dexter_rename_symbol",
 		"dexter_search",
+		"dexter_unused",
 		"dexter_workspace",
 	}
 	if len(res.Tools) != len(want) {

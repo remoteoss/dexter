@@ -258,7 +258,7 @@ func main() {
 		},
 	}
 
-	rootCmd.AddCommand(initCmd, reindexCmd, lookupCmd, referencesCmd, stopCmd, pruneCmd, logCmd, lspCmd, mcpCmd, daemonCmd, versionCmd)
+	rootCmd.AddCommand(initCmd, reindexCmd, lookupCmd, referencesCmd, newUnusedCmd(&allowNonProject), stopCmd, pruneCmd, logCmd, lspCmd, mcpCmd, daemonCmd, versionCmd)
 
 	if cmd, err := rootCmd.ExecuteC(); err != nil {
 		if !started {

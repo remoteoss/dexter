@@ -29,6 +29,7 @@ A fast, full-featured Elixir LSP optimized for large Elixir codebases.
   - [Index a project](#index-a-project)
   - [Look up definitions](#look-up-definitions)
   - [Find references](#find-references)
+  - [Find unused functions](#find-unused-functions)
   - [Reindexing files manually](#reindexing-files-manually)
 - [MCP server](#mcp-server)
 - [Hover documentation](#hover-documentation)
@@ -499,7 +500,7 @@ dexter lookup --strict MyApp.Accounts nonexistent
 # => (exit code 1)
 ```
 
-The first query in a project starts the [workspace daemon](#workspace-daemon), which builds the index if there is none. By default, a query answers at once from what is indexed, and prints a note to stderr while the index is still building. `lookup` and `references` accept two flags for this:
+The first query in a project starts the [workspace daemon](#workspace-daemon), which builds the index if there is none. By default, a query answers at once from what is indexed, and prints a note to stderr while the index is still building. `lookup`, `references`, and `unused` accept two flags for this:
 
 - `--wait <duration>` (for example `--wait 30s`): wait up to this long for the index to finish before answering.
 - `-q`/`--quiet`: do not print notes on stderr (also the note about old indexes above the project). Setting the `DEXTER_QUIET=1` environment variable does the same.
@@ -518,6 +519,40 @@ dexter references MyApp.Accounts fetch_user
 ```
 
 Exits 1 with a message to stderr if no references are found.
+
+### Find unused functions
+
+```sh
+# Public functions that only tests call, and public functions that nothing calls
+dexter unused
+# => Only tests call 2 functions:
+# =>
+# => lib/my_app/accounts.ex
+# =>   42: MyApp.Accounts.legacy_lookup/1  (3 test files)
+# => ...
+
+# Only one group: tests (only tests call them) or none (nothing calls them)
+dexter unused --only tests
+
+# Only the functions defined in a directory or file
+dexter unused lib/my_app/billing
+
+# Leave out functions that match a Module.function pattern (repeatable)
+dexter unused --ignore 'MyApp.Scripts.*' --ignore '*.run'
+```
+
+The compiler warns about an unused private function, but not about a public one. `dexter unused` finds the public functions that no code outside tests calls. A file is a test file when it is in a `test/` directory or its name ends in `_test.exs`. Functions that are defined in `test/` (for example, in `test/support`) are not in the report.
+
+The index does not record every call, so the report also checks the source for these calls:
+
+- a bare call in the module that defines the function (`helper(x)`, `|> helper()`, `&helper/1`, `__MODULE__.helper(x)`), but not a recursive call;
+- a call through a `defdelegate`;
+- a callback of a behaviour that the module uses or names in `@behaviour` (also through the `use` chain), and a callback of the project with the same name and arity;
+- a call or a definition of the name in the `__using__` of a module that the file uses;
+- the atom `:name` in a file that refers to the module (`{MyApp.Hooks, :after_save}`, `apply/3`);
+- a family: three or more modules in one namespace with the same unused function, which code calls through a variable.
+
+Some calls are still not visible: a module held in a variable or in config, and code that a macro generates. Use the report as a starting point, and check each function before you delete it. On a large monorepo (100,000 indexed files), the whole report takes less than 2 seconds; with a path, it is faster.
 
 ### Reindexing files manually
 
@@ -540,7 +575,7 @@ While the workspace daemon runs, it automatically:
 
 ## MCP server
 
-Dexter includes a built-in [Model Context Protocol](https://modelcontextprotocol.io) server, modeled on `gopls mcp`. With it, AI agents navigate Elixir code through the index instead of grep. It has nine tools:
+Dexter includes a built-in [Model Context Protocol](https://modelcontextprotocol.io) server, modeled on `gopls mcp`. With it, AI agents navigate Elixir code through the index instead of grep. It has ten tools:
 
 | Tool | What it does |
 | --- | --- |
@@ -551,6 +586,7 @@ Dexter includes a built-in [Model Context Protocol](https://modelcontextprotocol
 | `dexter_module_api` | The public API of a module, including what a `use` injects |
 | `dexter_file_outline` | What a file defines, with line numbers |
 | `dexter_implementations` | Implementations of a behaviour or a protocol (including `@derive`) |
+| `dexter_unused` | Public functions that only tests call, and those that nothing calls (see [Find unused functions](#find-unused-functions)) |
 | `dexter_reindex` | Reindex now (only needed when file watching is not active) |
 | `dexter_rename_symbol` | Rename a module or function in the whole project |
 

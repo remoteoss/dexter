@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Find unused functions.** `dexter unused` and the MCP tool `dexter_unused` list the public functions that only tests call, and the public functions that nothing calls. The report also checks calls that the index does not record: bare calls in the module, `defdelegate`, callbacks, code that `use` injects, and `{Module, :name}` atoms. Give a path to limit the report to a directory, and `--ignore` to leave out functions that match a pattern. See [Find unused functions](README.md#find-unused-functions).
+
 ## [0.8.1] - 2026-12-06
 
 ### Upgrading from 0.8.0
