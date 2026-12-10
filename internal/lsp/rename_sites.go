@@ -852,15 +852,18 @@ func quoteLines(src []byte, toks []parser.Token) map[int]bool {
 		if toks[i].Kind != parser.TokIdent || parser.TokenText(src, toks[i]) != "quote" {
 			continue
 		}
-		if _, _, hasDo := parser.ScanForwardToBlockDo(toks, n, i+1); hasDo {
-			end := blockEnd(toks, i) // the token after the quote's end
+		do := parser.ScanQuoteHead(src, toks, i+1)
+		if do >= 0 && toks[do].Kind == parser.TokDo {
+			end := parser.ScanBlockEnd(toks, do)
 			last := toks[min(end, n)-1].Line
 			for l := toks[i].Line; l <= last; l++ {
 				lines[l] = true
 			}
 			continue
 		}
-		lines[toks[i].Line] = true
+		if do >= 0 {
+			lines[toks[do].Line] = true
+		}
 	}
 	return lines
 }

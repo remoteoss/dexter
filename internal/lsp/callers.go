@@ -176,7 +176,8 @@ func scanCallerSpans(source []byte) *fileCallers {
 		tok := tokens[i]
 		switch tok.Kind {
 		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop:
-			end := blockEnd(tokens, i)
+			headEnd := parser.ScanFunctionHeadEnd(source, tokens, i+1)
+			_, end := parser.ScanDeclarationBody(source, tokens, headEnd)
 			fc.defs = append(fc.defs, lineSpan{start: tok.Line, end: lastLine(end)})
 			if end > i {
 				i = end - 1
@@ -206,86 +207,11 @@ func scanCallerSpans(source []byte) *fileCallers {
 					label += " " + strings.TrimSpace(parser.TokenText(source, tokens[a]))
 				}
 			}
-			depth := 1
-			j := next
-			for ; j < n && depth > 0; j++ {
-				switch tokens[j].Kind {
-				case parser.TokDo, parser.TokFn, parser.TokEnd:
-					parser.TrackBlockDepth(tokens[j].Kind, &depth)
-				}
-			}
-			fc.blocks = append(fc.blocks, lineSpan{start: tok.Line, end: lastLine(j), label: label})
+			fc.blocks = append(fc.blocks, lineSpan{start: tok.Line, end: lastLine(parser.ScanBlockEnd(tokens, next-1)), label: label})
 			// Blocks nest (describe > test): keep walking inside this one.
 		}
 	}
 	return fc
-}
-
-// bodyStart returns the index of the first token of the body of the
-// definition at tokens[i]: after its `do`, or after the comma before `do:`.
-func bodyStart(tokens []parser.Token, i int) int {
-	brackets := 0
-	for k := i + 1; k < len(tokens); k++ {
-		switch tokens[k].Kind {
-		case parser.TokOpenParen, parser.TokOpenBracket, parser.TokOpenBrace:
-			brackets++
-		case parser.TokCloseParen, parser.TokCloseBracket, parser.TokCloseBrace:
-			brackets--
-		case parser.TokDo, parser.TokComma:
-			if brackets <= 0 {
-				return k + 1
-			}
-		case parser.TokEOL, parser.TokEOF:
-			if brackets <= 0 && tokens[k-1].Kind != parser.TokWhen {
-				return k
-			}
-		}
-	}
-	return len(tokens)
-}
-
-// blockEnd returns the index after the end of the definition that starts at
-// tokens[i]: its do-block's `end`, the end of a `, do:` statement, or the end
-// of the line for a bodiless head (`def f(a, b \\ 1)`).
-func blockEnd(tokens []parser.Token, i int) int {
-	n := len(tokens)
-	brackets := 0
-	last := tokens[i].Kind
-	for k := i + 1; k < n; k++ {
-		switch kind := tokens[k].Kind; kind {
-		case parser.TokOpenParen, parser.TokOpenBracket, parser.TokOpenBrace:
-			brackets++
-		case parser.TokCloseParen, parser.TokCloseBracket, parser.TokCloseBrace:
-			brackets--
-		case parser.TokDo:
-			if brackets <= 0 {
-				depth := 1
-				j := k + 1
-				for ; j < n && depth > 0; j++ {
-					switch tokens[j].Kind {
-					case parser.TokDo, parser.TokFn, parser.TokEnd:
-						parser.TrackBlockDepth(tokens[j].Kind, &depth)
-					}
-				}
-				return j
-			}
-		case parser.TokComma:
-			if brackets <= 0 {
-				return skipToEndOfStatement(tokens, n, k)
-			}
-		case parser.TokEOL:
-			if brackets <= 0 && last != parser.TokWhen {
-				return k
-			}
-			continue
-		case parser.TokComment:
-			continue
-		case parser.TokEOF:
-			return k
-		}
-		last = tokens[k].Kind
-	}
-	return n
 }
 
 // Callee is a function that a function calls.
@@ -380,7 +306,8 @@ func (s *Server) CalleesOf(module, function string) ([]Callee, error) {
 		if start < 0 {
 			continue
 		}
-		end := blockEnd(tokens, start)
+		headEnd := parser.ScanFunctionHeadEnd(fi.tf.source, tokens, start+1)
+		bodyFrom, end := parser.ScanDeclarationBody(fi.tf.source, tokens, headEnd)
 		endLine := d.Line
 		if end > start && end <= n {
 			endLine = tokens[end-1].Line
@@ -396,7 +323,6 @@ func (s *Server) CalleesOf(module, function string) ([]Callee, error) {
 
 		// Unqualified calls: `helper(x)`, `x |> helper`, and `helper x` at
 		// the start of a statement. The head of the definition is skipped.
-		bodyFrom := bodyStart(tokens, start)
 		resolved := make(map[string]string)
 		for k := bodyFrom; k < end && k+1 < n; k++ {
 			tok := tokens[k]

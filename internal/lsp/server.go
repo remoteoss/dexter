@@ -5126,7 +5126,7 @@ func (s *Server) resolveBareFunctionModuleWithOrigin(filePath, text string, tf *
 
 	// Use chains — use opts-aware resolution so `import unquote(mod)` patterns
 	// resolve to the consumer-provided module rather than always using the default.
-	useCalls := usesVisibleAt(tf.tokens, tf.ExtractUsesWithOpts(aliases), lineNum+1)
+	useCalls := usesVisibleAt(tf.source, tf.tokens, tf.ExtractUsesWithOpts(aliases), lineNum+1)
 	for i := len(useCalls) - 1; i >= 0; i-- {
 		uc := useCalls[i]
 		if mod := s.resolveModuleViaUseChainFor(uc.Module, functionName, uc.dispatchAtom(), uc.Opts, map[string]bool{}); mod != "" {
@@ -5866,6 +5866,7 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 		name     string
 		depth    int
 		entryIdx int
+		end      int // exclusive token boundary of a function with an inline body
 	}
 
 	var entries []symbolEntry
@@ -5920,6 +5921,11 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 
 	for i := 0; i < n; i++ {
 		tok := tokens[i]
+		if len(funcStack) > 0 {
+			if end := funcStack[len(funcStack)-1].end; end > 0 && i >= end {
+				funcStack = funcStack[:len(funcStack)-1]
+			}
+		}
 
 		switch tok.Kind {
 		case parser.TokEnd:
@@ -5948,7 +5954,7 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 			indent := tokCol(tok)
 
 			j := nextSig(i + 1)
-			name, _ := parser.CollectModuleName(source, tokens, n, j)
+			name, afterName := parser.CollectModuleName(source, tokens, n, j)
 			if name == "" {
 				continue
 			}
@@ -5969,6 +5975,15 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 				nameCol = indent
 			}
 
+			headEnd := parser.ScanModuleHeadEnd(source, tokens, afterName)
+			hasDoBlock := headEnd < n && tokens[headEnd].Kind == parser.TokDo
+			rangeEnd := protocol.Position{Line: uint32(lastLine), Character: 0}
+			if !hasDoBlock {
+				_, end := parser.ScanDeclarationBody(source, tokens, headEnd)
+				endLine := tokens[end-1].Line - 1
+				rangeEnd = s.outPos(lines, endLine, lineEndChar(endLine))
+				i = end - 1
+			}
 			entryIdx := len(entries)
 			moduleParentIdx := -1
 			if len(moduleStack) > 0 {
@@ -5981,7 +5996,7 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 					Kind:   kind,
 					Range: protocol.Range{
 						Start: protocol.Position{Line: uint32(lineIdx), Character: 0},
-						End:   protocol.Position{Line: uint32(lastLine), Character: 0},
+						End:   rangeEnd,
 					},
 					SelectionRange: protocol.Range{
 						Start: s.outPos(lines, lineIdx, nameCol),
@@ -5991,11 +6006,10 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 				module:    curMod,
 				parentIdx: moduleParentIdx,
 			})
-			_, nextPos, hasDoBlock := parser.ScanForwardToBlockDo(tokens, n, j)
 			if hasDoBlock {
 				depth++
 				moduleStack = append(moduleStack, blockFrame{name: fullName, depth: depth, entryIdx: entryIdx})
-				i = nextPos - 1
+				i = headEnd
 			}
 
 		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
@@ -6015,15 +6029,26 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 				continue
 			}
 			nameCol := tokCol(tokens[j])
-			j = nextSig(j + 1)
-			arity, _, _, _ := parser.CollectParams(source, tokens, n, j)
+			headFrom := j + 1
+			arity := 0
+			if start := nextSig(headFrom); start < n && tokens[start].Kind == parser.TokOpenParen {
+				arity, _, _, headFrom = parser.CollectParams(source, tokens, n, start)
+			}
 			nameWithArity := fmt.Sprintf("%s/%d", funcName, arity)
 
-			_, nextPos, hasDoBlock := parser.ScanForwardToBlockDo(tokens, n, j)
+			headEnd := parser.ScanFunctionHeadEnd(source, tokens, headFrom)
+			hasDoBlock := headEnd < n && tokens[headEnd].Kind == parser.TokDo
 
 			rangeEnd := s.outPos(lines, lineIdx, lineEndChar(lineIdx))
+			var bodyStart, bodyEnd int
 			if hasDoBlock {
 				rangeEnd = protocol.Position{Line: uint32(lastLine), Character: 0}
+			} else {
+				bodyStart, bodyEnd = parser.ScanDeclarationBody(source, tokens, headEnd)
+				if bodyEnd > i {
+					endLine := tokens[bodyEnd-1].Line - 1
+					rangeEnd = s.outPos(lines, endLine, lineEndChar(endLine))
+				}
 			}
 
 			entryIdx := len(entries)
@@ -6048,7 +6073,10 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 			if hasDoBlock {
 				depth++
 				funcStack = append(funcStack, blockFrame{depth: depth, entryIdx: entryIdx})
-				i = nextPos - 1
+				i = headEnd
+			} else if bodyStart < bodyEnd {
+				funcStack = append(funcStack, blockFrame{depth: -1, entryIdx: entryIdx, end: bodyEnd})
+				i = bodyStart - 1
 			}
 
 		case parser.TokDefstruct:
@@ -8472,12 +8500,12 @@ func (mr *moduleRename) aliasesAt(fp string, line int) map[string]string {
 				mr.multiModule = make(map[string]bool)
 			}
 			mr.multiModule[fp] = true
-		} else if !aliasInBody(tf.tokens) {
+		} else if !aliasInBody(tf.source, tf.tokens) {
 			a := tf.ExtractAliases()
 			mr.fileAliases[fp] = a
 			return a
 		}
-		if aliasInBody(tf.tokens) {
+		if aliasInBody(tf.source, tf.tokens) {
 			if mr.scoped == nil {
 				mr.scoped = make(map[string]bool)
 			}
@@ -8494,7 +8522,7 @@ func (mr *moduleRename) aliasesAt(fp string, line int) map[string]string {
 // body: an alias in another function's body does not reach the line. The
 // other bodies (each a whole def ... end) are left out of the tokens.
 func aliasesInBodyScope(tf *TokenizedFile, line int) map[string]string {
-	spans := functionBodySpans(tf.tokens)
+	spans := functionBodySpans(tf.source, tf.tokens)
 	tokens := make([]parser.Token, 0, len(tf.tokens))
 	next := 0
 	for _, b := range spans {
@@ -8511,8 +8539,8 @@ func aliasesInBodyScope(tf *TokenizedFile, line int) map[string]string {
 
 // aliasInBody reports whether an alias statement is inside a function body,
 // where its scope is that body and not the whole module.
-func aliasInBody(tokens []parser.Token) bool {
-	for _, b := range functionBodySpans(tokens) {
+func aliasInBody(source []byte, tokens []parser.Token) bool {
+	for _, b := range functionBodySpans(source, tokens) {
 		for i := b[0]; i < b[1] && i < len(tokens); i++ {
 			if tokens[i].Kind == parser.TokAlias {
 				return true

@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"context"
+	"maps"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -129,6 +130,116 @@ func TestOutgoingCalls_InjectedLocalAndImported(t *testing.T) {
 		if got[k] != v {
 			t.Errorf("%s = %q, want %q (all: %v)", k, got[k], v, got)
 		}
+	}
+}
+
+func TestCallHierarchy_MultilineFunctionHead(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+	indexFile(t, server.store, server.projectRoot, "lib/buffer.ex", `defmodule MyApp.Buffer do
+  defstruct [:size, :next_key, :items]
+
+  def slice(%__MODULE__{} = buffer, offset, count)
+      when is_integer(offset) and offset >= 0 and is_integer(count) and count >= 1 do
+    if offset >= buffer.size do
+      []
+    else
+      first_key = buffer.next_key - buffer.size + offset
+      iterator = :gb_trees.iterator_from(first_key, buffer.items)
+      collect(iterator, min(count, buffer.size - offset), [])
+    end
+  end
+
+  defp collect(_iterator, _count, acc), do: acc
+end
+`)
+	ctx := context.Background()
+	outgoing, err := server.OutgoingCalls(ctx, &protocol.CallHierarchyOutgoingCallsParams{
+		Item: protocol.CallHierarchyItem{Data: map[string]string{"module": "MyApp.Buffer", "function": "slice"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outgoing) != 1 || outgoing[0].To.Name != "MyApp.Buffer.collect" ||
+		len(outgoing[0].FromRanges) != 1 || outgoing[0].FromRanges[0].Start.Line != 10 {
+		t.Errorf("outgoing calls = %+v, want collect on line 11", outgoing)
+	}
+	incoming, err := server.IncomingCalls(ctx, &protocol.CallHierarchyIncomingCallsParams{
+		Item: protocol.CallHierarchyItem{Data: map[string]string{"module": "MyApp.Buffer", "function": "collect"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(incoming) != 1 || incoming[0].From.Name != "MyApp.Buffer.slice/3" || incoming[0].From.Range.Start.Line != 3 {
+		t.Errorf("incoming calls = %+v, want slice/3 on line 4", incoming)
+	}
+}
+
+func TestCalleesOf_ConditionalPrivateDefinitions(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+	indexFile(t, server.store, server.projectRoot, "lib/dispatch.ex", `defmodule MyApp.Dispatch do
+  def dispatch(message, opts) do
+    opts = check_options(opts)
+    deliver(message, opts)
+  end
+
+  defp check_options(opts), do: opts
+
+  if Application.compile_env(:my_app, :remote) do
+    @compile {:inline, deliver: 2}
+    defp deliver(message, opts), do: GenServer.call(__MODULE__, {message, opts})
+  else
+    defp deliver(message, opts) do
+      {:ok, message, opts}
+    end
+  end
+end
+`)
+	callees, err := server.CalleesOf("MyApp.Dispatch", "dispatch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]int)
+	for _, c := range callees {
+		if len(c.Calls) != 1 {
+			t.Fatalf("callee %s has call lines %v, want one line", c.Function, c.Calls)
+		}
+		got[c.Module+"."+c.Function] = c.Calls[0]
+	}
+	want := map[string]int{"MyApp.Dispatch.check_options": 3, "MyApp.Dispatch.deliver": 4}
+	if !maps.Equal(got, want) {
+		t.Errorf("callees = %v, want %v", got, want)
+	}
+}
+
+func TestCalleesOf_SplitBodyOpeners(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+	indexFile(t, server.store, server.projectRoot, "lib/worker.ex", `defmodule MyApp.Worker do
+  def block(value)
+  do
+    process(value)
+  end
+
+  def keyword(value),
+    do:
+      value
+      |> process()
+
+  defp process(value), do: {:ok, value}
+end
+`)
+	for name, wantLine := range map[string]int{"block": 4, "keyword": 10} {
+		t.Run(name, func(t *testing.T) {
+			callees, err := server.CalleesOf("MyApp.Worker", name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(callees) != 1 || callees[0].Function != "process" || len(callees[0].Calls) != 1 || callees[0].Calls[0] != wantLine {
+				t.Errorf("callees = %+v, want process on line %d", callees, wantLine)
+			}
+		})
 	}
 }
 

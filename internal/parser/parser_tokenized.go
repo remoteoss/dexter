@@ -71,10 +71,8 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	quoteDepth, quoteLine := 0, 0
 	// quoteInMacro is whether the open quote is in a macro's body.
 	quoteInMacro := false
-	// inlineMacroLine is the line of the last function written with `, do:`,
-	// whose quote can follow on the next line; inlineMacro is whether that
-	// function is a macro.
-	inlineMacroLine, inlineMacro := 0, false
+	// An inline body can start with a quote on a separate line from its head.
+	inlineBodyStart, inlineMacro := -1, false
 	inQuote := func(line int) bool {
 		return (quoteDepth > 0 && depth >= quoteDepth) || (quoteLine != 0 && quoteLine == line)
 	}
@@ -84,14 +82,17 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	var quoteInjectors map[string]bool
 	var quoteFilters map[string]importFilter
 	markQuote := func(at, depthAt int, macro bool) {
+		do := ScanQuoteHead(source, tokens, at+1)
+		if do < 0 {
+			return
+		}
 		quoteInMacro = macro
-		switch form, line := quoteForm(source, tokens, n, at+1); form {
-		case quoteBlock:
+		if tokens[do].Kind == TokDo {
 			// The do is counted when the walk reaches it.
 			quoteDepth = depthAt + 1
 			quoteInjectors, quoteFilters = copyBoolMap(injectors), copyImportFilters(importFilters)
-		case quoteInline:
-			quoteLine = line
+		} else {
+			quoteLine = tokens[do].Line
 		}
 	}
 	leaveBlocks := func() {
@@ -202,18 +203,12 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			})
 		}
 
-		// Scan forward to find and consume TokDo (skipping "for: Module" etc.).
-		// Do not stop at TokEOL — Elixir allows `defmodule Name` then `do` on the
-		// next line; stopping at EOL left TokDo to the main loop (double-counting
-		// depth) so inner `end` did not pop the inner module frame.
-		// Stop at statement-boundary tokens to avoid stealing a later module's TokDo
-		// when the current module uses the `, do:` keyword form.
-		_, scanPos, hasDo := ScanForwardToBlockDo(tokens, n, j)
+		headEnd := ScanModuleHeadEnd(source, tokens, j)
 		if kind == "defimpl" {
 			// `defimpl Proto, for: Mod` (or `for: [A, B]`) references each
 			// module it implements the protocol for; the walk below skips
 			// these tokens.
-			for k := j; k+1 < scanPos; k++ {
+			for k := j; k+1 < headEnd; k++ {
 				if tokens[k].Kind != TokIdent || tokenText(tokens[k]) != "for" || tokens[k+1].Kind != TokColon {
 					continue
 				}
@@ -222,7 +217,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				if inList {
 					m = nextSig(m + 1)
 				}
-				for m < scanPos {
+				for m < headEnd {
 					mod, next := collectModuleName(m)
 					if mod == "" {
 						break
@@ -243,7 +238,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				break
 			}
 		}
-		if hasDo {
+		if headEnd < n && tokens[headEnd].Kind == TokDo {
 			depth++
 			moduleStack = append(moduleStack, moduleFrame{
 				name:           name,
@@ -252,8 +247,10 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				savedInjectors: copyBoolMap(injectors),
 				savedFilters:   copyImportFilters(importFilters),
 			})
+			return headEnd + 1
 		}
-		return scanPos
+		_, end := ScanDeclarationBody(source, tokens, headEnd)
+		return end
 	}
 
 	// Module references inside a typespec name types, not functions:
@@ -482,12 +479,14 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				j++
 
 				pj := nextSig(j)
+				headFrom := j
 				maxArity := 0
 				defaultCount := 0
 				var paramNames []string
 				if pj < n && tokens[pj].Kind == TokOpenParen {
 					maxArity, defaultCount, paramNames, pj = collectParamsFromTokens(pj)
 					paramNames = fixParamNames(paramNames)
+					headFrom = pj
 				}
 
 				var delegateTo, delegateAs string
@@ -500,12 +499,12 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				insideQuote := inQuote(defLine)
 				if kind == "def" || kind == "defp" || kind == "defmacro" || kind == "defmacrop" {
 					macro := (kind == "defmacro" || kind == "defmacrop") && funcName != "__using__"
-					if opensDoBlock(tokens, n, pj) {
-						// The do on this line is counted when the line is walked
-						// below, so the body is one deeper than here.
+					headEnd := ScanFunctionHeadEnd(source, tokens, headFrom)
+					if headEnd < n && tokens[headEnd].Kind == TokDo {
+						// The do still has to be counted by the main walk.
 						macroBodies = append(macroBodies, functionBody{depth: depth + 1, macro: macro})
 					} else {
-						inlineMacroLine, inlineMacro = defLine, macro
+						inlineBodyStart, inlineMacro = InlineDeclarationBodyStart(source, tokens, headEnd), macro
 					}
 					// The walk below takes the rest of this line, so a quote on
 					// it (`, do: quote do`) is found here.
@@ -919,10 +918,10 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 
 		case TokIdent:
 			if quoteDepth == 0 && tok.End-tok.Start == 5 && string(source[tok.Start:tok.End]) == "quote" {
-				if len(macroBodies) > 0 {
-					markQuote(i, depth, macroBodies[len(macroBodies)-1].macro)
-				} else if followsInlineMacroHead(source, tokens, i, inlineMacroLine) {
+				if i == inlineBodyStart {
 					markQuote(i, depth, inlineMacro)
+				} else if len(macroBodies) > 0 {
+					markQuote(i, depth, macroBodies[len(macroBodies)-1].macro)
 				}
 			}
 			if len(injectors) > 0 {
@@ -1423,104 +1422,6 @@ func FixParamNames(names []string) []string {
 		}
 	}
 	return names
-}
-
-// opensDoBlock reports whether the declaration whose head ends before tokens[from]
-// opens a do-block, rather than taking `, do:` or having no body. The block
-// opens on the head's line, or after a guard that mix format puts on the next
-// line (`defmacro m(x)` then `when is_atom(x) do`).
-func opensDoBlock(tokens []Token, n, from int) bool {
-	parens := 0
-	for k := from; k < n; k++ {
-		switch tokens[k].Kind {
-		case TokDo:
-			return true
-		case TokOpenParen, TokOpenBracket, TokOpenBrace:
-			parens++
-		case TokCloseParen, TokCloseBracket, TokCloseBrace:
-			parens--
-		case TokComma:
-			if parens <= 0 {
-				return false
-			}
-		case TokEOL:
-			if parens > 0 || tokens[k-1].Kind == TokWhen {
-				continue
-			}
-			if next := NextSigToken(tokens, n, k); next < n && tokens[next].Kind == TokWhen {
-				continue
-			}
-			return false
-		case TokEOF:
-			return false
-		}
-	}
-	return false
-}
-
-type quoteShape int
-
-const (
-	quoteNone quoteShape = iota
-	quoteBlock
-	quoteInline
-)
-
-// quoteForm reads what follows a `quote` identifier: options such as
-// `location: :keep` or `bind_quoted: [...]`, which may span lines inside
-// brackets, then either a do-block or an inline `do:`. For the inline form it
-// also returns the line of the `do:`.
-func quoteForm(source []byte, tokens []Token, n, from int) (quoteShape, int) {
-	balance := 0
-	// A trailing comma carries the options on to the next line.
-	continued := false
-	for k := from; k < n; k++ {
-		kind := tokens[k].Kind
-		switch kind {
-		case TokOpenParen, TokOpenBracket, TokOpenBrace:
-			balance++
-		case TokCloseParen, TokCloseBracket, TokCloseBrace:
-			balance--
-			if balance < 0 {
-				return quoteNone, 0
-			}
-		case TokDo:
-			if balance == 0 {
-				return quoteBlock, 0
-			}
-		case TokIdent:
-			if TokenText(source, tokens[k]) == "do" && k+1 < n && tokens[k+1].Kind == TokColon {
-				return quoteInline, tokens[k].Line
-			}
-		case TokEOL:
-			if balance == 0 && !continued {
-				return quoteNone, 0
-			}
-		case TokEOF:
-			return quoteNone, 0
-		}
-		if kind != TokEOL && kind != TokComment {
-			continued = kind == TokComma
-		}
-	}
-	return quoteNone, 0
-}
-
-// followsInlineMacroHead reports whether the token at i comes right after the
-// `do:` that ends the head of a macro on line, as in
-//
-//	defmacro route(verb, path), do:
-//	  quote do
-func followsInlineMacroHead(source []byte, tokens []Token, i, line int) bool {
-	if line == 0 {
-		return false
-	}
-	k := i - 1
-	for k >= 0 && (tokens[k].Kind == TokEOL || tokens[k].Kind == TokComment) {
-		k--
-	}
-	return k >= 1 && tokens[k].Kind == TokColon && tokens[k-1].Kind == TokIdent &&
-		TokenText(source, tokens[k-1]) == "do" && tokens[k-1].Line == line
 }
 
 // isDefinitionToken reports whether kind starts a function definition.

@@ -50,6 +50,209 @@ func IsStatementBoundaryToken(kind TokenKind) bool {
 	return false
 }
 
+// ScanFunctionHeadEnd finds the block's `do`, the comma before keyword options
+// such as `do:`, or the end of a bodyless head. Start after the `def` or after
+// parsed parameters. Indexing can reuse its parameter scan and stop at the head.
+func ScanFunctionHeadEnd(source []byte, tokens []Token, from int) int {
+	return scanDeclarationHeadEnd(source, tokens, from, false)
+}
+
+// ScanModuleHeadEnd also reads options before the body (`defimpl P, for: T`).
+func ScanModuleHeadEnd(source []byte, tokens []Token, from int) int {
+	return scanDeclarationHeadEnd(source, tokens, from, true)
+}
+
+func scanDeclarationHeadEnd(source []byte, tokens []Token, from int, moduleOptions bool) int {
+	w := NewTokenWalker(source, tokens)
+	w.SetPos(from)
+	last := -1
+	guard := false
+	for w.More() {
+		kind := w.CurrentKind()
+		switch kind {
+		case TokDo:
+			if w.AtBalancedPoint() {
+				return w.Pos()
+			}
+		case TokComma:
+			if w.AtBalancedPoint() && (!moduleOptions || InlineDeclarationBodyStart(source, tokens, w.Pos()) >= 0) {
+				return w.Pos()
+			}
+		case TokWhen:
+			guard = guard || w.AtBalancedPoint()
+		case TokEOL:
+			if w.AtBalancedPoint() {
+				next := NextSigToken(tokens, w.N, w.Pos()+1)
+				continued := next < w.N && (tokens[next].Kind == TokDo || tokens[next].Kind == TokWhen ||
+					(guard || moduleOptions) && declarationExpressionContinues(source, tokens, last, next))
+				if !continued {
+					return w.Pos()
+				}
+				w.AdvanceTo(next)
+			} else {
+				w.Advance()
+			}
+			continue
+		case TokComment:
+			w.Advance()
+			continue
+		case TokEOF:
+			return w.Pos()
+		}
+		last = w.Pos()
+		w.Advance()
+	}
+	return w.Pos()
+}
+
+// InlineDeclarationBodyStart returns the first expression token after `, do:` or
+// -1 if the head terminator does not introduce an inline body.
+func InlineDeclarationBodyStart(source []byte, tokens []Token, headEnd int) int {
+	n := len(tokens)
+	if headEnd >= n || tokens[headEnd].Kind != TokComma {
+		return -1
+	}
+	do := NextSigToken(tokens, n, headEnd+1)
+	if do+1 < n && tokens[do].Kind == TokIdent && tokens[do+1].Kind == TokColon &&
+		TokenText(source, tokens[do]) == "do" {
+		return NextSigToken(tokens, n, do+2)
+	}
+	return -1
+}
+
+// ScanDeclarationBody returns the half-open token range of a body given the
+// result of a declaration head scan. For a block, end is just after its `end`.
+// An inline declaration with options but no body has an empty range at the
+// end of those options, so callers can still skip the entire declaration.
+func ScanDeclarationBody(source []byte, tokens []Token, headEnd int) (start, end int) {
+	if headEnd >= len(tokens) {
+		return headEnd, headEnd
+	}
+	switch tokens[headEnd].Kind {
+	case TokDo:
+		return headEnd + 1, ScanBlockEnd(tokens, headEnd)
+	case TokComma:
+		if start = InlineDeclarationBodyStart(source, tokens, headEnd); start >= 0 {
+			return start, scanDeclarationExpressionEnd(source, tokens, start)
+		}
+		end = scanDeclarationExpressionEnd(source, tokens, NextSigToken(tokens, len(tokens), headEnd+1))
+		return end, end
+	default:
+		return headEnd, headEnd
+	}
+}
+
+// ScanBlockEnd returns the token after the end of a block starting at an
+// opening `do` or `fn`, or the end of the stream for an incomplete block.
+func ScanBlockEnd(tokens []Token, open int) int {
+	w := NewTokenWalker(nil, tokens)
+	w.SetPos(open)
+	w.Advance()
+	for w.More() && w.BlockDepth() > 0 {
+		w.Advance()
+	}
+	return w.Pos()
+}
+
+func scanDeclarationExpressionEnd(source []byte, tokens []Token, from int) int {
+	w := NewTokenWalker(source, tokens)
+	w.SetPos(from)
+	last := -1
+	for w.More() {
+		tok := w.Current()
+		if w.AtBalancedPoint() {
+			switch tok.Kind {
+			case TokEOL:
+				next := NextSigToken(tokens, w.N, w.Pos()+1)
+				if !declarationExpressionContinues(source, tokens, last, next) {
+					return w.Pos()
+				}
+				w.AdvanceTo(next)
+				continue
+			case TokEnd, TokCloseParen, TokCloseBracket, TokCloseBrace, TokCloseAngle:
+				return w.Pos()
+			case TokOther:
+				if w.CurrentText() == ";" {
+					return w.Pos()
+				}
+			}
+		}
+		if tok.Kind == TokEOF {
+			return w.Pos()
+		}
+		if tok.Kind != TokEOL && tok.Kind != TokComment {
+			last = w.Pos()
+		}
+		w.Advance()
+	}
+	return w.Pos()
+}
+
+func declarationExpressionContinues(source []byte, tokens []Token, last, next int) bool {
+	if next >= len(tokens) || IsStatementBoundaryToken(tokens[next].Kind) {
+		return false
+	}
+	if last >= 0 {
+		prev := tokens[last]
+		switch prev.Kind {
+		case TokComma, TokColon, TokDot:
+			return true
+		}
+		if continuesExpression(source, prev) && TokenText(source, prev) != ";" {
+			return true
+		}
+	}
+	tok := tokens[next]
+	if tok.Kind == TokOther {
+		switch TokenText(source, tok) {
+		case "+", "-", "!", "^", ";":
+			return false
+		}
+	}
+	return continuesExpression(source, tok)
+}
+
+// ScanQuoteHead finds a quote's `do` or `do:` after its name and options.
+// A newline after the options permits a block opener as the next token.
+func ScanQuoteHead(source []byte, tokens []Token, from int) int {
+	w := NewTokenWalker(source, tokens)
+	w.SetPos(from)
+	last := TokEOF
+	for ; w.More(); w.Advance() {
+		kind := w.CurrentKind()
+		switch kind {
+		case TokDo:
+			if w.AtBalancedPoint() {
+				return w.Pos()
+			}
+		case TokIdent:
+			if w.PeekKind(1) == TokColon && w.CurrentText() == "do" {
+				return w.Pos()
+			}
+		case TokCloseParen, TokCloseBracket, TokCloseBrace, TokCloseAngle:
+			if w.Depth() == 0 {
+				return -1
+			}
+		case TokEOL:
+			if w.AtBalancedPoint() && last != TokComma {
+				if next := NextSigToken(tokens, w.N, w.Pos()+1); next < w.N && tokens[next].Kind == TokDo {
+					return next
+				}
+				return -1
+			}
+			continue
+		case TokComment:
+			continue
+		case TokEnd, TokEOF:
+			if w.AtBalancedPoint() || kind == TokEOF {
+				return -1
+			}
+		}
+		last = kind
+	}
+	return -1
+}
+
 // ScanTypespecEnd returns the first token outside the typespec that starts at
 // start. Typespecs commonly span lines inside brackets, after :: or a comma,
 // and before a trailing `when`; an ordinary newline at depth zero ends them.
@@ -122,29 +325,10 @@ func typespecContinuesAtLineBreak(source []byte, tokens []Token, n, last, next i
 	return false
 }
 
-// ScanForwardToBlockDo scans tokens[from:] for a block-opening TokDo.
-// It does not stop at EOL because Elixir allows split-line heads with `do`
-// on the next line. It stops at statement-boundary tokens so malformed or
-// inline `, do:` forms do not steal a later construct's block opener.
-func ScanForwardToBlockDo(tokens []Token, n, from int) (doIdx, nextPos int, hasDo bool) {
-	for j := from; j < n; j++ {
-		switch tokens[j].Kind {
-		case TokDo:
-			return j, j + 1, true
-		default:
-			if IsStatementBoundaryToken(tokens[j].Kind) {
-				return -1, j, false
-			}
-		}
-	}
-	return -1, n, false
-}
-
 // ScanForwardToMacroCallBlockDo reports whether a block-opening `do` follows a
 // bare macro call head starting at `from` (the token just after the macro name).
 //
-// Unlike ScanForwardToBlockDo, it does not blindly scan to the next statement
-// keyword. A bare macro call's `do` belongs to the same logical statement, so we
+// A bare macro call's `do` belongs to the same logical statement, so we
 // track bracket depth — a `do` nested inside parens/brackets/braces opens a
 // nested construct's block, not the macro's — and we treat an end-of-line at
 // bracket depth zero as a statement separator: once one is seen, any token other

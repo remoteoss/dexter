@@ -4329,12 +4329,20 @@ end
 	}
 }
 
-// An alias or import in a function body ends with the function.
+// An alias or import in a function body ends with the function regardless of
+// how its head wraps across lines.
 func TestParseText_FunctionScopedAliasAndImport(t *testing.T) {
-	src := `defmodule MyApp.User do
+	for _, tc := range []struct{ name, head string }{
+		{"single line", "def a(value) do"},
+		{"comment after when", "def a(value)\n      when # guard\n        is_atom(value) do"},
+		{"split guard", "def a(value) when is_integer(value) and\n        value >= 0 do"},
+		{"split do", "def a(value)\n      do"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := `defmodule MyApp.User do
   alias MyApp.Outer
 
-  def a do
+  ` + tc.head + `
     alias MyApp.Deep.Thing
     import MyApp.Helpers
     Thing.run()
@@ -4348,24 +4356,70 @@ func TestParseText_FunctionScopedAliasAndImport(t *testing.T) {
   end
 end
 `
-	_, refs, err := ParseText("/x.ex", src)
+			_, refs, err := ParseText("/x.ex", src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			extra := strings.Count(tc.head, "\n")
+			got := map[string]bool{}
+			for _, r := range refs {
+				if r.Line > 4+extra && r.Function != "" {
+					got[fmt.Sprintf("%s.%s:%d", r.Module, r.Function, r.Line-extra)] = true
+				}
+			}
+			want := map[string]bool{"MyApp.Deep.Thing.run:7": true, "MyApp.Helpers.helper:8": true, "Thing.run:12": true, "MyApp.Outer.go:14": true}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("normalized references = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestParseText_SplitInlineQuote(t *testing.T) {
+	src := `defmodule MyApp.Provider do
+  defmacro build(options)
+      when is_list(options),
+      do:
+        quote do
+          def injected, do: :ok
+        end
+
+  def ordinary, do: :ok
+end
+`
+	defs, _, err := ParseText("/x.ex", src)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := map[string]bool{}
-	for _, r := range refs {
-		got[fmt.Sprintf("%s.%s:%d", r.Module, r.Function, r.Line)] = true
-	}
-	for _, want := range []string{"MyApp.Deep.Thing.run:7", "MyApp.Helpers.helper:8", "Thing.run:12", "MyApp.Outer.go:14"} {
-		if !got[want] {
-			t.Errorf("missing ref %s; got %v", want, got)
+	var names []string
+	for _, d := range defs {
+		if d.Function != "" {
+			names = append(names, d.Function)
 		}
 	}
-	for _, notWant := range []string{"MyApp.Deep.Thing.run:12", "MyApp.Helpers.helper:13"} {
-		if got[notWant] {
-			t.Errorf("ref %s: the alias or import of a() leaked into b()", notWant)
+	if !reflect.DeepEqual(names, []string{"build", "ordinary"}) {
+		t.Errorf("module functions = %v, want [build ordinary]", names)
+	}
+}
+
+func TestParseText_InlineModuleDoesNotOwnFollowingBlock(t *testing.T) {
+	source := `defmodule MyApp.Outer do
+  defmodule Inner, do: :ok
+  if true do
+    def enabled, do: :ok
+  end
+end
+`
+	defs, _, err := ParseText("/x.ex", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range defs {
+		if d.Function == "enabled" && d.Module == "MyApp.Outer" {
+			return
 		}
 	}
+	t.Errorf("missing MyApp.Outer.enabled/0 in %v", defs)
 }
 
 // TestNestedModuleName follows Elixir: a nested defmodule is always nested and

@@ -237,7 +237,7 @@ func (s *Server) fileUseCalls(path string, mtime int64) []UseCall {
 		// The session keeps the buffer's tokens; uses in a function body
 		// (a quote) are not the module's.
 		if tf := s.docs.GetTokenizedFile(docURI); tf != nil {
-			return usesVisibleAt(tf.tokens, tf.ExtractUsesWithOpts(tf.ExtractAliases()), 0)
+			return usesVisibleAt(tf.source, tf.tokens, tf.ExtractUsesWithOpts(tf.ExtractAliases()), 0)
 		}
 		return ExtractModuleUsesWithOpts(text, ExtractAliases(text))
 	}
