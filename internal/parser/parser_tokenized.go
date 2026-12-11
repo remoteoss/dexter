@@ -22,6 +22,11 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	}
 
 	var moduleStack []moduleFrame
+	// An inline module is a lexical scope with an expression boundary instead
+	// of an end token. Bound every reader to its body until the walker returns.
+	type inlineScope struct{ outerLimit, moduleCount, outerDepth, outerStart int }
+	var inlineScopes []inlineScope
+	scopeStart := 0
 	depth := 0
 
 	aliases := map[string]string{}
@@ -71,10 +76,8 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	quoteDepth, quoteLine := 0, 0
 	// quoteInMacro is whether the open quote is in a macro's body.
 	quoteInMacro := false
-	// inlineMacroLine is the line of the last function written with `, do:`,
-	// whose quote can follow on the next line; inlineMacro is whether that
-	// function is a macro.
-	inlineMacroLine, inlineMacro := 0, false
+	// An inline body can start with a quote on a separate line from its head.
+	inlineBodyStart, inlineMacro := -1, false
 	inQuote := func(line int) bool {
 		return (quoteDepth > 0 && depth >= quoteDepth) || (quoteLine != 0 && quoteLine == line)
 	}
@@ -84,14 +87,17 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	var quoteInjectors map[string]bool
 	var quoteFilters map[string]importFilter
 	markQuote := func(at, depthAt int, macro bool) {
+		do := ScanQuoteHead(source, tokens, at+1)
+		if do < 0 {
+			return
+		}
 		quoteInMacro = macro
-		switch form, line := quoteForm(source, tokens, n, at+1); form {
-		case quoteBlock:
+		if tokens[do].Kind == TokDo {
 			// The do is counted when the walk reaches it.
 			quoteDepth = depthAt + 1
 			quoteInjectors, quoteFilters = copyBoolMap(injectors), copyImportFilters(importFilters)
-		case quoteInline:
-			quoteLine = line
+		} else {
+			quoteLine = tokens[do].Line
 		}
 	}
 	leaveBlocks := func() {
@@ -160,8 +166,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	// processModuleDef handles defmodule/defprotocol/defimpl.
 	// It collects the module name, scans forward to consume the TokDo token,
 	// increments depth, and pushes the module frame with the post-increment depth.
-	// For inline `, do:` modules the definition is still emitted but no frame is
-	// pushed (no do..end scope to track).
+	// An inline module closes at its expression boundary.
 	processModuleDef := func(i int, kind string) int {
 		kwLine := tokens[i-1].Line
 		quoted := inQuote(kwLine)
@@ -202,18 +207,12 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			})
 		}
 
-		// Scan forward to find and consume TokDo (skipping "for: Module" etc.).
-		// Do not stop at TokEOL — Elixir allows `defmodule Name` then `do` on the
-		// next line; stopping at EOL left TokDo to the main loop (double-counting
-		// depth) so inner `end` did not pop the inner module frame.
-		// Stop at statement-boundary tokens to avoid stealing a later module's TokDo
-		// when the current module uses the `, do:` keyword form.
-		_, scanPos, hasDo := ScanForwardToBlockDo(tokens, n, j)
+		headEnd := ScanModuleHeadEnd(source, tokens, j)
 		if kind == "defimpl" {
 			// `defimpl Proto, for: Mod` (or `for: [A, B]`) references each
 			// module it implements the protocol for; the walk below skips
 			// these tokens.
-			for k := j; k+1 < scanPos; k++ {
+			for k := j; k+1 < headEnd; k++ {
 				if tokens[k].Kind != TokIdent || tokenText(tokens[k]) != "for" || tokens[k+1].Kind != TokColon {
 					continue
 				}
@@ -222,7 +221,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				if inList {
 					m = nextSig(m + 1)
 				}
-				for m < scanPos {
+				for m < headEnd {
 					mod, next := collectModuleName(m)
 					if mod == "" {
 						break
@@ -243,17 +242,24 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				break
 			}
 		}
-		if hasDo {
-			depth++
-			moduleStack = append(moduleStack, moduleFrame{
-				name:           name,
-				depth:          depth,
-				savedAliases:   copyMap(aliases),
-				savedInjectors: copyBoolMap(injectors),
-				savedFilters:   copyImportFilters(importFilters),
-			})
+		body := headEnd + 1
+		frameDepth := depth + 1
+		if headEnd >= n || tokens[headEnd].Kind != TokDo {
+			start, end := ScanDeclarationBody(source, tokens, headEnd)
+			if start >= end {
+				return end
+			}
+			inlineScopes = append(inlineScopes, inlineScope{n, len(moduleStack), depth, scopeStart})
+			frameDepth = -1 // closed at the expression boundary
+			body, scopeStart, n = start, start, end
+			tokens = tokens[:n]
 		}
-		return scanPos
+		depth++
+		moduleStack = append(moduleStack, moduleFrame{
+			name: name, depth: frameDepth, savedAliases: copyMap(aliases),
+			savedInjectors: copyBoolMap(injectors), savedFilters: copyImportFilters(importFilters),
+		})
+		return body
 	}
 
 	// Module references inside a typespec name types, not functions:
@@ -409,7 +415,23 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 
 	// Main token walker
 	i := 0
-	for i < n {
+	for i < n || len(inlineScopes) > 0 {
+		if i >= n {
+			scope := inlineScopes[len(inlineScopes)-1]
+			inlineScopes = inlineScopes[:len(inlineScopes)-1]
+			i = n
+			tokens = tokens[:scope.outerLimit]
+			if interpPos < len(interp) && i > 0 {
+				flushInterpRefs(tokens[i-1].End)
+			}
+			depth = scope.outerDepth
+			leaveBlocks()
+			frame := moduleStack[scope.moduleCount]
+			aliases, injectors, importFilters = frame.savedAliases, frame.savedInjectors, frame.savedFilters
+			moduleStack = moduleStack[:scope.moduleCount]
+			n, scopeStart = scope.outerLimit, scope.outerStart
+			continue
+		}
 		tok := tokens[i]
 
 		if interpPos < len(interp) {
@@ -481,18 +503,12 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			{
 				j++
 
-				pj := nextSig(j)
-				maxArity := 0
-				defaultCount := 0
-				var paramNames []string
-				if pj < n && tokens[pj].Kind == TokOpenParen {
-					maxArity, defaultCount, paramNames, pj = collectParamsFromTokens(pj)
-					paramNames = fixParamNames(paramNames)
-				}
+				maxArity, defaultCount, paramNames, headFrom := CollectDeclarationParams(source, tokens, n, j)
+				paramNames = fixParamNames(paramNames)
 
 				var delegateTo, delegateAs string
 				if kind == "defdelegate" {
-					delegateTo, delegateAs = scanDelegateOpts(pj)
+					delegateTo, delegateAs = scanDelegateOpts(headFrom)
 				}
 
 				// Decided before the head is scanned below, which can mark a
@@ -500,18 +516,18 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				insideQuote := inQuote(defLine)
 				if kind == "def" || kind == "defp" || kind == "defmacro" || kind == "defmacrop" {
 					macro := (kind == "defmacro" || kind == "defmacrop") && funcName != "__using__"
-					if opensDoBlock(tokens, n, pj) {
-						// The do on this line is counted when the line is walked
-						// below, so the body is one deeper than here.
+					headEnd := ScanFunctionHeadEnd(source, tokens, headFrom)
+					if headEnd < n && tokens[headEnd].Kind == TokDo {
+						// The do still has to be counted by the main walk.
 						macroBodies = append(macroBodies, functionBody{depth: depth + 1, macro: macro})
 					} else {
-						inlineMacroLine, inlineMacro = defLine, macro
+						inlineBodyStart, inlineMacro = InlineDeclarationBodyStart(source, tokens, headEnd), macro
 					}
 					// The walk below takes the rest of this line, so a quote on
 					// it (`, do: quote do`) is found here.
 					if quoteDepth == 0 {
 						lineDepth := depth
-						for k := pj; k < n && tokens[k].Kind != TokEOL && tokens[k].Kind != TokEOF; k++ {
+						for k := headFrom; k < n && tokens[k].Kind != TokEOL && tokens[k].Kind != TokEOF; k++ {
 							switch tokens[k].Kind {
 							case TokDo, TokFn:
 								lineDepth++
@@ -880,15 +896,15 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			}
 
 			// Module.function call
-			if k < n && tokens[k].Kind == TokDot && k+1 < n && tokens[k+1].Kind == TokIdent {
-				funcName := tokenText(tokens[k+1])
+			if fn := remoteFunctionToken(tokens, n, k); fn >= 0 {
+				funcName := tokenText(tokens[fn])
 				if !elixirKeyword[funcName] {
 					resolved := ResolveModuleRef(modName, aliases, cm)
 					if resolved != "" {
-						refs = append(refs, Reference{Module: resolved, Function: funcName, Arity: callArity(source, tokens, n, k+1), Line: tok.Line, FilePath: path, Kind: callKind(i)})
+						refs = append(refs, Reference{Module: resolved, Function: funcName, Arity: callArity(source, tokens, n, fn), Line: tokens[fn].Line, FilePath: path, Kind: callKind(i)})
 					}
 				}
-				i = k + 2
+				i = fn + 1
 				continue
 			}
 
@@ -919,10 +935,10 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 
 		case TokIdent:
 			if quoteDepth == 0 && tok.End-tok.Start == 5 && string(source[tok.Start:tok.End]) == "quote" {
-				if len(macroBodies) > 0 {
-					markQuote(i, depth, macroBodies[len(macroBodies)-1].macro)
-				} else if followsInlineMacroHead(source, tokens, i, inlineMacroLine) {
+				if i == inlineBodyStart {
 					markQuote(i, depth, inlineMacro)
+				} else if len(macroBodies) > 0 {
+					markQuote(i, depth, macroBodies[len(macroBodies)-1].macro)
 				}
 			}
 			if len(injectors) > 0 {
@@ -1009,14 +1025,19 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		{
 			triggerLine := tok.Line
 			lineStart := i
-			for lineStart > 0 && tokens[lineStart-1].Line == triggerLine && tokens[lineStart-1].Kind != TokEOL {
+			for lineStart > scopeStart && tokens[lineStart-1].Line == triggerLine && tokens[lineStart-1].Kind != TokEOL && !isSemicolon(source, tokens[lineStart-1]) {
 				lineStart--
 			}
 			lineEnd := i
-			for lineEnd < n && tokens[lineEnd].Kind != TokEOL && tokens[lineEnd].Kind != TokEOF {
+			for lineEnd < n && tokens[lineEnd].Kind != TokEOL && tokens[lineEnd].Kind != TokEOF && !isSemicolon(source, tokens[lineEnd]) {
 				lineEnd++
 			}
 
+			if lineStart == lineEnd {
+				// A partially typed declaration can end exactly at its scope boundary.
+				i = lineEnd
+				continue
+			}
 			// Track depth changes (TokDo/TokFn/TokEnd) on this line so that
 			// def/defp/case/fn blocks that open here are properly counted.
 			trackLineDepth(lineStart, lineEnd)
@@ -1061,9 +1082,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			}
 
 			// Advance past this line
-			for i < n && tokens[i].Kind != TokEOL && tokens[i].Kind != TokEOF {
-				i++
-			}
+			i = lineEnd
 		}
 	}
 
@@ -1148,7 +1167,7 @@ func collectModuleRefs(source []byte, path string, toks []Token, from, to int, a
 		}
 
 		if tok.Kind == TokModule && TokenText(source, tok) == "__MODULE__" {
-			if ref, k, ok := selfModuleCall(source, toks, tn, j, selfModule); ok && k <= to {
+			if ref, k, ok := selfModuleCall(source, toks, tn, j, selfModule); ok && (interpSpans == nil || k <= to) {
 				ref.FilePath, ref.Kind = path, kindAt(j)
 				if interpSpans != nil {
 					ref.Arity = -1
@@ -1179,14 +1198,18 @@ func collectModuleRefs(source []byte, path string, toks []Token, from, to int, a
 		}
 
 		// Module.function call
-		if k < to && toks[k].Kind == TokDot && k+1 < to && toks[k+1].Kind == TokIdent {
-			funcName := TokenText(source, toks[k+1])
+		limit := tn
+		if interpSpans != nil {
+			limit = to
+		}
+		if fn := remoteFunctionToken(toks, limit, k); fn >= 0 {
+			funcName := TokenText(source, toks[fn])
 			if !elixirKeyword[funcName] {
 				if resolved := ResolveModuleRef(modName, aliases, cm); resolved != "" {
-					refs = append(refs, Reference{Module: resolved, Function: funcName, Arity: arityAt(k + 1), Line: tok.Line, FilePath: path, Kind: kindAt(j)})
+					refs = append(refs, Reference{Module: resolved, Function: funcName, Arity: arityAt(fn), Line: toks[fn].Line, FilePath: path, Kind: kindAt(j)})
 				}
 			}
-			j = k + 1
+			j = fn
 			continue
 		}
 
@@ -1316,7 +1339,39 @@ func CollectParams(source []byte, tokens []Token, n, i int) (int, int, []string,
 	if i >= n || tokens[i].Kind != TokOpenParen {
 		return 0, 0, nil, i
 	}
-	i++
+	return collectParamList(source, tokens, n, i+1, false)
+}
+
+// CollectDeclarationParams reads either spelling of a function head, starting
+// just after the name. The returned position precedes the guard or body.
+func CollectDeclarationParams(source []byte, tokens []Token, n, i int) (int, int, []string, int) {
+	if i > 0 && tokens[i-1].Kind == TokAtom && i < n && tokens[i].Kind == TokCloseParen {
+		i++
+	}
+	if i >= 2 {
+		if _, right, ok := declarationOperator(source, tokens[:n], i-1); ok {
+			_, defaults, names, end := collectParamList(source, tokens, n, right, true)
+			lhs := ""
+			if tokens[i-2].Kind == TokIdent {
+				lhs = TokenText(source, tokens[i-2])
+			}
+			rhs := ""
+			if len(names) > 0 {
+				rhs = names[0]
+			}
+			return 2, defaults, []string{lhs, rhs}, end
+		}
+	}
+	if i >= n || tokens[i].Kind == TokComma {
+		return 0, 0, nil, i
+	}
+	if tokens[i].Kind == TokOpenParen {
+		return CollectParams(source, tokens, n, i)
+	}
+	return collectParamList(source, tokens, n, i, true)
+}
+
+func collectParamList(source []byte, tokens []Token, n, i int, bare bool) (int, int, []string, int) {
 	bracketDepth := 1
 	commas := 0
 	defaults := 0
@@ -1327,8 +1382,23 @@ func CollectParams(source []byte, tokens []Token, n, i int) (int, int, []string,
 	first := NextSigToken(tokens, n, i)
 	inKeywords := first < n && isKeywordPairKey(tokens, first)
 
+params:
 	for i < n && bracketDepth > 0 {
 		tok := tokens[i]
+		if bare && bracketDepth == 1 {
+			switch tok.Kind {
+			case TokWhen, TokDo, TokEnd, TokEOF, TokEOL, TokComment, TokCloseParen, TokCloseBrace, TokCloseBracket:
+				break params
+			case TokComma:
+				if InlineDeclarationBodyStart(source, tokens[:n], i) >= 0 {
+					break params
+				}
+			case TokOther:
+				if TokenText(source, tok) == ";" {
+					break params
+				}
+			}
+		}
 		switch tok.Kind {
 		case TokOpenParen, TokOpenBracket, TokOpenBrace:
 			bracketDepth++
@@ -1363,7 +1433,7 @@ func CollectParams(source []byte, tokens []Token, n, i int) (int, int, []string,
 				next := NextSigToken(tokens, n, i+1)
 				if (inKeywords && next < n && isKeywordPairKey(tokens, next)) || (next < n && tokens[next].Kind == TokCloseParen) {
 					// The next keyword pair, or a trailing comma.
-					i++
+					i = next
 					continue
 				}
 				commas++
@@ -1376,6 +1446,8 @@ func CollectParams(source []byte, tokens []Token, n, i int) (int, int, []string,
 				if next < n && isKeywordPairKey(tokens, next) {
 					inKeywords = true
 				}
+				i = next
+				continue
 			}
 			i++
 		case TokBackslash:
@@ -1423,104 +1495,6 @@ func FixParamNames(names []string) []string {
 		}
 	}
 	return names
-}
-
-// opensDoBlock reports whether the declaration whose head ends before tokens[from]
-// opens a do-block, rather than taking `, do:` or having no body. The block
-// opens on the head's line, or after a guard that mix format puts on the next
-// line (`defmacro m(x)` then `when is_atom(x) do`).
-func opensDoBlock(tokens []Token, n, from int) bool {
-	parens := 0
-	for k := from; k < n; k++ {
-		switch tokens[k].Kind {
-		case TokDo:
-			return true
-		case TokOpenParen, TokOpenBracket, TokOpenBrace:
-			parens++
-		case TokCloseParen, TokCloseBracket, TokCloseBrace:
-			parens--
-		case TokComma:
-			if parens <= 0 {
-				return false
-			}
-		case TokEOL:
-			if parens > 0 || tokens[k-1].Kind == TokWhen {
-				continue
-			}
-			if next := NextSigToken(tokens, n, k); next < n && tokens[next].Kind == TokWhen {
-				continue
-			}
-			return false
-		case TokEOF:
-			return false
-		}
-	}
-	return false
-}
-
-type quoteShape int
-
-const (
-	quoteNone quoteShape = iota
-	quoteBlock
-	quoteInline
-)
-
-// quoteForm reads what follows a `quote` identifier: options such as
-// `location: :keep` or `bind_quoted: [...]`, which may span lines inside
-// brackets, then either a do-block or an inline `do:`. For the inline form it
-// also returns the line of the `do:`.
-func quoteForm(source []byte, tokens []Token, n, from int) (quoteShape, int) {
-	balance := 0
-	// A trailing comma carries the options on to the next line.
-	continued := false
-	for k := from; k < n; k++ {
-		kind := tokens[k].Kind
-		switch kind {
-		case TokOpenParen, TokOpenBracket, TokOpenBrace:
-			balance++
-		case TokCloseParen, TokCloseBracket, TokCloseBrace:
-			balance--
-			if balance < 0 {
-				return quoteNone, 0
-			}
-		case TokDo:
-			if balance == 0 {
-				return quoteBlock, 0
-			}
-		case TokIdent:
-			if TokenText(source, tokens[k]) == "do" && k+1 < n && tokens[k+1].Kind == TokColon {
-				return quoteInline, tokens[k].Line
-			}
-		case TokEOL:
-			if balance == 0 && !continued {
-				return quoteNone, 0
-			}
-		case TokEOF:
-			return quoteNone, 0
-		}
-		if kind != TokEOL && kind != TokComment {
-			continued = kind == TokComma
-		}
-	}
-	return quoteNone, 0
-}
-
-// followsInlineMacroHead reports whether the token at i comes right after the
-// `do:` that ends the head of a macro on line, as in
-//
-//	defmacro route(verb, path), do:
-//	  quote do
-func followsInlineMacroHead(source []byte, tokens []Token, i, line int) bool {
-	if line == 0 {
-		return false
-	}
-	k := i - 1
-	for k >= 0 && (tokens[k].Kind == TokEOL || tokens[k].Kind == TokComment) {
-		k--
-	}
-	return k >= 1 && tokens[k].Kind == TokColon && tokens[k-1].Kind == TokIdent &&
-		TokenText(source, tokens[k-1]) == "do" && tokens[k-1].Line == line
 }
 
 // isDefinitionToken reports whether kind starts a function definition.
@@ -1998,14 +1972,22 @@ func continuesExpression(source []byte, t Token) bool {
 // `conn.f`, or `:mod.f`, or pos itself when the name is not qualified.
 func qualifierStart(source []byte, tokens []Token, pos int) int {
 	start := pos
-	for start >= 2 && tokens[start-1].Kind == TokDot {
-		switch tokens[start-2].Kind {
+	for start >= 2 {
+		dot := prevSigToken(tokens, start-1)
+		if dot < 1 || tokens[dot].Kind != TokDot {
+			break
+		}
+		receiver := prevSigToken(tokens, dot-1)
+		if receiver < 0 {
+			break
+		}
+		switch tokens[receiver].Kind {
 		case TokModule, TokIdent, TokAtom, TokAttr:
-			start -= 2
+			start = receiver
 			continue
 		case TokCloseParen:
 			// A call's result: `Mix.shell().info()`.
-			if open := matchingOpen(tokens, start-2); open > 0 && tokens[open-1].Kind == TokIdent && tokens[open-1].End == tokens[open].Start {
+			if open := matchingOpen(tokens, receiver); open > 0 && tokens[open-1].Kind == TokIdent && tokens[open-1].End == tokens[open].Start {
 				start = open - 1
 				continue
 			}
@@ -2160,6 +2142,18 @@ func keywordArity(source []byte, toks []Token, n, key int) int {
 	return -1
 }
 
+// remoteFunctionToken accepts a line break on either side of the dot.
+func remoteFunctionToken(tokens []Token, n, afterModule int) int {
+	dot := NextSigToken(tokens, n, afterModule)
+	if dot < n && tokens[dot].Kind == TokDot {
+		fn := NextSigToken(tokens, n, dot+1)
+		if fn < n && tokens[fn].Kind == TokIdent {
+			return fn
+		}
+	}
+	return -1
+}
+
 // selfModuleCall reads `__MODULE__.fun` or `__MODULE__.Sub.fun` at toks[i],
 // a call of a function of cm (or of a module nested in it). k is the token
 // after the function name. ok is false outside a module and for a
@@ -2169,14 +2163,15 @@ func selfModuleCall(source []byte, toks []Token, n, i int, cm string) (ref Refer
 		return Reference{}, i, false
 	}
 	modName, k := CollectModuleName(source, toks, n, i)
-	if k+1 >= n || toks[k].Kind != TokDot || toks[k+1].Kind != TokIdent {
+	fn := remoteFunctionToken(toks, n, k)
+	if fn < 0 {
 		return Reference{}, i, false
 	}
-	funcName := TokenText(source, toks[k+1])
+	funcName := TokenText(source, toks[fn])
 	if elixirKeyword[funcName] {
 		return Reference{}, i, false
 	}
-	return Reference{Module: cm + strings.TrimPrefix(modName, "__MODULE__"), Function: funcName, Arity: callArity(source, toks, n, k+1), Line: toks[i].Line}, k + 2, true
+	return Reference{Module: cm + strings.TrimPrefix(modName, "__MODULE__"), Function: funcName, Arity: callArity(source, toks, n, fn), Line: toks[fn].Line}, fn + 1, true
 }
 
 // StructFunctions are the functions that defstruct and defexception define:

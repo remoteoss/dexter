@@ -5467,6 +5467,29 @@ end
 	}
 }
 
+func TestDocumentSymbol_FunctionHeadDoesNotOwnFollowingBlock(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+	const content = `defmodule MyApp.Worker do
+  def run(value \\ :default)
+  if true do
+    def run(value),
+      do: {:ok, value}
+  end
+end
+`
+	const docURI = "file:///test/bodyless_head.ex"
+	server.docs.Set(docURI, content)
+	symbols := documentSymbols(t, server, docURI)
+	if len(symbols) != 1 || len(symbols[0].Children) != 2 {
+		t.Fatalf("want two function symbols directly inside the module, got %+v", symbols)
+	}
+	head, clause := symbols[0].Children[0], symbols[0].Children[1]
+	if head.Range.Start.Line != 1 || head.Range.End.Line != 1 || clause.Range.Start.Line != 3 || clause.Range.End.Line != 4 {
+		t.Errorf("want a bodyless head on line 2 and a clause from lines 4–5, got %+v and %+v", head.Range, clause.Range)
+	}
+}
+
 // Verify capabilities are advertised
 func TestServer_Capabilities_DocumentSymbolAndWorkspaceSymbol(t *testing.T) {
 	server, cleanup := setupTestServer(t)
@@ -8569,5 +8592,21 @@ func TestDocumentWarmUpIsWaitedForAtClose(t *testing.T) {
 	case <-closed:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the workspace close did not return after the warm-up ended")
+	}
+}
+
+func TestDocumentSymbolInlineModuleMembers(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+	const uri = "file:///test/inline.ex"
+	const content = "defmodule MyApp.Worker do\n  defmodule Inner, do: (def value(), do: 1)\n  def sum left, right do\n    left + right\n  end\nend"
+	server.docs.Set(uri, content)
+	symbols := documentSymbols(t, server, uri)
+	if len(symbols) != 1 {
+		t.Fatal(symbols)
+	}
+	inner := findSymbol(symbols[0].Children, "Inner")
+	if inner == nil || findSymbol(inner.Children, "value/0") == nil || findSymbol(symbols[0].Children, "sum/2") == nil {
+		t.Fatalf("unexpected document symbols: %+v", symbols)
 	}
 }

@@ -1704,6 +1704,22 @@ end`
 	check("my_macro", 1, "defmacro")
 }
 
+func TestParseUsingBody_DoesNotReadPastInlineMacro(t *testing.T) {
+	text := `defmodule MyApp.Provider do
+  defmacro __using__(_opts), do: :ok
+
+  if true do
+    quote do
+      import SharedLib.Hidden
+    end
+  end
+end`
+	imports, _, _, _, _ := parseUsingBody(text)
+	if len(imports) != 0 {
+		t.Errorf("imports outside __using__ leaked into use: %v", imports)
+	}
+}
+
 func TestParseUsingBody_SkipsUnquoteUse(t *testing.T) {
 	text := `defmodule Remote.Oban.Worker do
   defmacro __using__(opts) do
@@ -2172,7 +2188,9 @@ func TestParseUsingBody_IgnoresHelperCallsInsideInlineDefBodies(t *testing.T) {
 
   defmacro __using__(opts) do
     quote do
-      def run(value) do
+      def run(value)
+          when is_integer(value) and
+               value >= 0 do
         helper_name(opts)
         value
       end
@@ -2190,7 +2208,8 @@ func TestParseHelperQuoteBlock_IgnoresInlineDefBodies(t *testing.T) {
 	text := `defmodule MyLib do
   def helper_name(_opts) do
     quote do
-      def run(value) do
+      def run(value)
+      do
         import SharedLib.Hidden
         value
       end
@@ -2202,6 +2221,25 @@ end`
 	imported, _, _, _, _ := parseHelperQuoteBlock(lines, "helper_name", nil)
 	if len(imported) != 0 {
 		t.Fatalf("expected no imports from inside inline def body, got %v", imported)
+	}
+}
+
+func TestParseHelperQuoteBlock_RespectsInlineBody(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want []string
+	}{
+		{"quote in body", ",\n    do:\n      quote do\n        import SharedLib.Visible\n      end", []string{"SharedLib.Visible"}},
+		{"quote outside body", ", do: :ok\n  if true do\n    quote do\n      import SharedLib.Hidden\n    end\n  end", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := "defmodule MyApp.Provider do\n  defp helper_name(_opts)" + tc.body + "\nend\n"
+			imports, _, _, _, _ := parseHelperQuoteBlock(strings.Split(text, "\n"), "helper_name", nil)
+			if !slices.Equal(imports, tc.want) {
+				t.Errorf("imports = %v, want %v", imports, tc.want)
+			}
+		})
 	}
 }
 
@@ -3531,6 +3569,21 @@ func TestCallContextNoParen_KeywordFilter(t *testing.T) {
 // Consistency tests - ensure similar functions handle edge cases the same way
 // =============================================================================
 
+func TestInlineModuleDoesNotOwnFollowingBlock(t *testing.T) {
+	text := `defmodule MyApp.Outer do
+  defmodule Inner, do: :ok
+  if true do
+    def enabled, do: :ok
+  end
+end
+`
+	source := []byte(text)
+	tokens := parser.Tokenize(source)
+	if got := extractEnclosingModuleFromTokens(source, tokens, 3); got != "MyApp.Outer" {
+		t.Errorf("enclosing module = %q, want MyApp.Outer", got)
+	}
+}
+
 // TestModuleScopeConsistency verifies that functions handling module scope
 // produce consistent results for tricky edge cases.
 func TestModuleScopeConsistency(t *testing.T) {
@@ -3545,6 +3598,19 @@ func TestModuleScopeConsistency(t *testing.T) {
 		wantInnerAlias string // alias only visible in inner
 		wantOuterAlias string // alias only visible in outer
 	}{
+		{
+			name: "inline module",
+			text: `defmodule MyApp.Outer do
+  alias MyApp.OuterOnly
+  defmodule Inner, do: (
+    alias MyApp.InnerOnly
+    def run, do: :ok
+  )
+  def call, do: :ok
+end`,
+			innerLine: 4, outerLine: 6, wantInnerMod: "MyApp.Outer.Inner", wantOuterMod: "MyApp.Outer",
+			wantInnerAlias: "InnerOnly", wantOuterAlias: "OuterOnly",
+		},
 		{
 			name: "nested modules basic",
 			text: `defmodule MyApp.Outer do
@@ -3877,5 +3943,21 @@ end`
 	_, _, body.transUses, _, _, _, _, _, body.optUses = parseUsingBodyDetailed(text)
 	if !slices.Contains(body.graphUses(), "PL.Second") || !slices.Contains(body.graphUses(), "PL.Wrapper") {
 		t.Errorf("graphUses = %v, want PL.Wrapper and PL.Second", body.graphUses())
+	}
+}
+
+func TestHelperQuoteDeclarationBoundaries(t *testing.T) {
+	for _, tc := range []struct{ name, head, quote string }{
+		{"unparenthesized parameters", "defp build a, b do", "quote do"},
+		{"keyword parameter", "defp build a, key: b do", "quote do"},
+		{"nested do option", "defp build() do", "quote bind_quoted: [opts: [do: :ok]] do"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := []string{"defmodule MyApp.Builder do", tc.head, tc.quote, "import MyApp.Shared", "end", "end", "end"}
+			imports, _, _, _, _ := parseHelperQuoteBlock(lines, "build", nil)
+			if !slices.Equal(imports, []string{"MyApp.Shared"}) {
+				t.Errorf("helper imports = %v, want MyApp.Shared", imports)
+			}
+		})
 	}
 }

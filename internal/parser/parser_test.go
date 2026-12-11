@@ -4329,12 +4329,20 @@ end
 	}
 }
 
-// An alias or import in a function body ends with the function.
+// An alias or import in a function body ends with the function regardless of
+// how its head wraps across lines.
 func TestParseText_FunctionScopedAliasAndImport(t *testing.T) {
-	src := `defmodule MyApp.User do
+	for _, tc := range []struct{ name, head string }{
+		{"single line", "def a(value) do"},
+		{"comment after when", "def a(value)\n      when # guard\n        is_atom(value) do"},
+		{"split guard", "def a(value) when is_integer(value) and\n        value >= 0 do"},
+		{"split do", "def a(value)\n      do"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := `defmodule MyApp.User do
   alias MyApp.Outer
 
-  def a do
+  ` + tc.head + `
     alias MyApp.Deep.Thing
     import MyApp.Helpers
     Thing.run()
@@ -4348,24 +4356,70 @@ func TestParseText_FunctionScopedAliasAndImport(t *testing.T) {
   end
 end
 `
-	_, refs, err := ParseText("/x.ex", src)
+			_, refs, err := ParseText("/x.ex", src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			extra := strings.Count(tc.head, "\n")
+			got := map[string]bool{}
+			for _, r := range refs {
+				if r.Line > 4+extra && r.Function != "" {
+					got[fmt.Sprintf("%s.%s:%d", r.Module, r.Function, r.Line-extra)] = true
+				}
+			}
+			want := map[string]bool{"MyApp.Deep.Thing.run:7": true, "MyApp.Helpers.helper:8": true, "Thing.run:12": true, "MyApp.Outer.go:14": true}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("normalized references = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+func TestParseText_SplitInlineQuote(t *testing.T) {
+	src := `defmodule MyApp.Provider do
+  defmacro build(options)
+      when is_list(options),
+      do:
+        quote do
+          def injected, do: :ok
+        end
+
+  def ordinary, do: :ok
+end
+`
+	defs, _, err := ParseText("/x.ex", src)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := map[string]bool{}
-	for _, r := range refs {
-		got[fmt.Sprintf("%s.%s:%d", r.Module, r.Function, r.Line)] = true
-	}
-	for _, want := range []string{"MyApp.Deep.Thing.run:7", "MyApp.Helpers.helper:8", "Thing.run:12", "MyApp.Outer.go:14"} {
-		if !got[want] {
-			t.Errorf("missing ref %s; got %v", want, got)
+	var names []string
+	for _, d := range defs {
+		if d.Function != "" {
+			names = append(names, d.Function)
 		}
 	}
-	for _, notWant := range []string{"MyApp.Deep.Thing.run:12", "MyApp.Helpers.helper:13"} {
-		if got[notWant] {
-			t.Errorf("ref %s: the alias or import of a() leaked into b()", notWant)
+	if !reflect.DeepEqual(names, []string{"build", "ordinary"}) {
+		t.Errorf("module functions = %v, want [build ordinary]", names)
+	}
+}
+
+func TestParseText_InlineModuleDoesNotOwnFollowingBlock(t *testing.T) {
+	source := `defmodule MyApp.Outer do
+  defmodule Inner, do: :ok
+  if true do
+    def enabled, do: :ok
+  end
+end
+`
+	defs, _, err := ParseText("/x.ex", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range defs {
+		if d.Function == "enabled" && d.Module == "MyApp.Outer" {
+			return
 		}
 	}
+	t.Errorf("missing MyApp.Outer.enabled/0 in %v", defs)
 }
 
 // TestNestedModuleName follows Elixir: a nested defmodule is always nested and
@@ -4524,4 +4578,76 @@ func TestParseText_DefaultWithBlockArity(t *testing.T) {
 	if len(got) != len(want) {
 		t.Errorf("got %v, want only %v", got, want)
 	}
+}
+
+func TestCompilerDeclarationAritiesAndInlineModules(t *testing.T) {
+	defs, _, err := ParseText("worker.ex", `defmodule MyApp.Worker do
+  def sum left, right do
+    left + right
+  end
+  def transform value, opts \\ [] do
+    {value, opts}
+  end
+  defmodule Inner, do: (def value(), do: 1; def other(), do: 2)
+  defdelegate ready, to: MyApp.Service
+  def after_inner(), do: :ok
+end`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, d := range defs {
+		if d.Function != "" {
+			got = append(got, fmt.Sprintf("%s.%s/%d", d.Module, d.Function, d.Arity))
+		}
+	}
+	want := []string{"MyApp.Worker.sum/2", "MyApp.Worker.transform/1", "MyApp.Worker.transform/2", "MyApp.Worker.Inner.value/0", "MyApp.Worker.Inner.other/0", "MyApp.Worker.ready/0", "MyApp.Worker.after_inner/0"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("indexed functions = %v, want %v", got, want)
+	}
+}
+
+func TestParseTextPartialInlineModule(t *testing.T) {
+	const source = "defmodule MyApp.Worker, do: (\n  def\n    value(x), do: x\n)"
+	for end := 0; end <= len(source); end++ {
+		if _, _, err := ParseText("worker.ex", source[:end]); err != nil {
+			t.Fatalf("at byte %d: %v", end, err)
+		}
+	}
+}
+
+func TestAlternativeDefinitionHeads(t *testing.T) {
+	defs, _, err := ParseText("sample.ex", `defmodule MyApp.Worker do
+  def left ~>> right, do: left + right
+  def(sum(a, b), do: a + b)
+  def unquote(:fixed)(x), do: x
+end`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, d := range defs {
+		if d.Function != "" {
+			got = append(got, fmt.Sprintf("%s/%d", d.Function, d.Arity))
+		}
+	}
+	if !reflect.DeepEqual(got, []string{"~>>/2", "sum/2", "fixed/1"}) {
+		t.Errorf("indexed definitions = %v", got)
+	}
+}
+
+func TestSplitRemoteCallArity(t *testing.T) {
+	defs, refs, err := ParseText("sample.ex", `defmodule MyApp.Worker do
+  def format(value), do: value |> MyApp.Target
+    .format()
+end`)
+	if err != nil || len(defs) != 2 {
+		t.Fatalf("defs=%v err=%v", defs, err)
+	}
+	for _, r := range refs {
+		if r.Module == "MyApp.Target" && r.Function == "format" && r.Arity == 1 && r.Line == 3 {
+			return
+		}
+	}
+	t.Fatalf("missing piped format/1 on line 3: %+v", refs)
 }

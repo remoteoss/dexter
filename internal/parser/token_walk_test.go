@@ -35,6 +35,65 @@ func TestTrackBlockDepth(t *testing.T) {
 	}
 }
 
+func TestScanFunctionHeadEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+		kind   TokenKind
+		line   int
+	}{
+		{"guard after newline", "def run(x)\n  when is_atom(x) do\n  x\nend", TokDo, 2},
+		{"comment after when", "def run(x)\n  when # guard\n    is_atom(x) do\n  x\nend", TokDo, 3},
+		{"trailing guard operator", "def run(x) when is_integer(x) and\n    x > 0 do\n  x\nend", TokDo, 2},
+		{"leading guard operator", "def run(x) when is_integer(x)\n    and x > 0, do: x", TokComma, 2},
+		{"split do", "def run(x)\n  do\n  x\nend", TokDo, 2},
+		{"semicolon after bodyless head", "def run(x); def run(x) do\n x\nend", TokOther, 1},
+		{"bodyless head", "def run(x \\\\ 0)\nif true do\n  def run(x), do: x\nend", TokEOL, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := []byte(tc.source)
+			tokens := Tokenize(source)
+			end := tokens[ScanFunctionHeadEnd(source, tokens, 1)]
+			if end.Kind != tc.kind || end.Line != tc.line {
+				t.Errorf("head ended on %q at line %d, want %v on line %d", tc.source[end.Start:end.End], end.Line, tc.kind, tc.line)
+			}
+		})
+	}
+}
+
+func TestScanDeclarationBody_StopsBeforeUnaryExpression(t *testing.T) {
+	source := []byte("def run(value), do: value\n  + helper()\n")
+	tokens := Tokenize(source)
+	headEnd := ScanFunctionHeadEnd(source, tokens, 1)
+	_, end := ScanDeclarationBody(source, tokens, headEnd)
+	if tokens[end].Kind != TokEOL || tokens[end].Line != 1 {
+		t.Errorf("body ends at %v on line %d, want the first newline", tokens[end].Kind, tokens[end].Line)
+	}
+}
+
+func TestScanModuleHeadEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		source string
+		kind   TokenKind
+		line   int
+	}{
+		{"split do", "defmodule MyApp.Worker\n  do\nend", TokDo, 2},
+		{"protocol target", "defimpl MyApp.Protocol,\n  for: [MyApp.Worker, MyApp.Other]\n  do\nend", TokDo, 3},
+		{"inline protocol target", "defimpl MyApp.Protocol,\n  for: MyApp.Worker,\n  do: :ok", TokComma, 2},
+		{"inline module", "defmodule MyApp.Worker, do: :ok\nif true do\n  :ok\nend", TokComma, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := []byte(tc.source)
+			tokens := Tokenize(source)
+			end := tokens[ScanModuleHeadEnd(source, tokens, 1)]
+			if end.Kind != tc.kind || end.Line != tc.line {
+				t.Errorf("head ended on %q at line %d, want %v on line %d", tc.source[end.Start:end.End], end.Line, tc.kind, tc.line)
+			}
+		})
+	}
+}
+
 func TestAliasShortName(t *testing.T) {
 	tests := []struct {
 		in   string
@@ -49,54 +108,6 @@ func TestAliasShortName(t *testing.T) {
 		if got := AliasShortName(tt.in); got != tt.want {
 			t.Fatalf("AliasShortName(%q) = %q, want %q", tt.in, got, tt.want)
 		}
-	}
-}
-
-func TestScanForwardToBlockDo(t *testing.T) {
-	// Split-line do should still be found.
-	source := []byte("def foo(\n  x\n)\ndo\n  x\nend\n")
-	tokens := Tokenize(source)
-	n := len(tokens)
-
-	defIdx := -1
-	for i, tok := range tokens {
-		if tok.Kind == TokDef {
-			defIdx = i
-			break
-		}
-	}
-	if defIdx < 0 {
-		t.Fatal("missing TokDef in test source")
-	}
-
-	doIdx, _, hasDo := ScanForwardToBlockDo(tokens, n, defIdx+1)
-	if !hasDo || doIdx < 0 || tokens[doIdx].Kind != TokDo {
-		t.Fatalf("expected split-line TokDo to be found, got hasDo=%v doIdx=%d", hasDo, doIdx)
-	}
-}
-
-func TestScanForwardToBlockDo_StopsAtStatementBoundary(t *testing.T) {
-	source := []byte("def foo, do: :ok\ndef bar do\n  :ok\nend\n")
-	tokens := Tokenize(source)
-	n := len(tokens)
-
-	firstDef := -1
-	for i, tok := range tokens {
-		if tok.Kind == TokDef {
-			firstDef = i
-			break
-		}
-	}
-	if firstDef < 0 {
-		t.Fatal("missing first TokDef in test source")
-	}
-
-	_, nextPos, hasDo := ScanForwardToBlockDo(tokens, n, firstDef+1)
-	if hasDo {
-		t.Fatal("unexpected TokDo detected for inline do: form")
-	}
-	if nextPos >= n || tokens[nextPos].Kind != TokDef {
-		t.Fatalf("expected scan to stop at next TokDef boundary, got nextPos=%d kind=%v", nextPos, tokens[nextPos].Kind)
 	}
 }
 
@@ -399,50 +410,6 @@ func TestTokenWalker_CollectModuleName(t *testing.T) {
 	}
 }
 
-func TestTokenWalker_ScanForBlockDo(t *testing.T) {
-	t.Run("do on same line", func(t *testing.T) {
-		source := []byte("defmodule Foo do")
-		tokens := Tokenize(source)
-		w := NewTokenWalker(source, tokens)
-		w.Advance() // skip defmodule
-		w.SkipToNextSig()
-		w.CollectModuleName() // skip Foo
-
-		if !w.ScanForBlockDo() {
-			t.Error("expected to find do")
-		}
-		if w.BlockDepth() != 1 {
-			t.Errorf("block depth: got %d, want 1", w.BlockDepth())
-		}
-	})
-
-	t.Run("do on next line", func(t *testing.T) {
-		source := []byte("defmodule Foo\ndo")
-		tokens := Tokenize(source)
-		w := NewTokenWalker(source, tokens)
-		w.Advance() // skip defmodule
-		w.SkipToNextSig()
-		w.CollectModuleName() // skip Foo
-
-		if !w.ScanForBlockDo() {
-			t.Error("expected to find do on next line")
-		}
-	})
-
-	t.Run("inline do: form", func(t *testing.T) {
-		source := []byte("def foo, do: :ok\ndef bar do")
-		tokens := Tokenize(source)
-		w := NewTokenWalker(source, tokens)
-		w.Advance() // skip def
-		w.SkipToNextSig()
-
-		// Should NOT find the do from the next def
-		if w.ScanForBlockDo() {
-			t.Error("should not find block do for inline do: form")
-		}
-	})
-}
-
 func TestTokenWalker_IsModuleDefiningToken(t *testing.T) {
 	tests := []struct {
 		source string
@@ -490,5 +457,41 @@ func TestStaticDeclarationName(t *testing.T) {
 				t.Fatalf("StaticDeclarationName() = (%q, %v), want (%q, %v)", got, ok, tt.want, tt.ok)
 			}
 		})
+	}
+}
+
+func TestDeclarationLeadingBinaryOperator(t *testing.T) {
+	for _, op := range []string{"++", "--", "!=", "&&", "^^^"} {
+		source := []byte("def run(a, b), do: a\n  " + op + " b\n")
+		tokens := Tokenize(source)
+		head := ScanFunctionHeadEnd(source, tokens, 1)
+		_, end := ScanDeclarationBody(source, tokens, head)
+		if tokens[end-1].Line != 2 {
+			t.Errorf("body with %s ends on line %d, want 2", op, tokens[end-1].Line)
+		}
+	}
+}
+
+func TestScanQuoteHeadBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		want   TokenKind
+	}{
+		{"quote(do: :ok)", TokIdent},
+		{"quote([do: :ok])", TokIdent},
+		{"quote([context: Elixir], [do: :ok])", TokIdent},
+		{"quote(bind_quoted: [a: [do: :ok]]) do\n :ok\nend", TokDo},
+		{"quote(opts); if true do\n :ok\nend", TokEOF},
+	} {
+		source := []byte(tc.source)
+		tokens := Tokenize(source)
+		do := ScanQuoteHead(source, tokens, 1)
+		got := TokEOF
+		if do >= 0 {
+			got = tokens[do].Kind
+		}
+		if got != tc.want {
+			t.Errorf("%q opener = %v, want %v", tc.source, got, tc.want)
+		}
 	}
 }

@@ -36,11 +36,13 @@ go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.4
 ## Version numbers
 
 - `Version` and `IndexVersion` are in `internal/version/version.go`. `ContractVersion` is in `internal/daemon/endpoint.go`.
-- Do not bump them in feature PRs. Version bumps are made together in a separate release PR.
-- In a feature PR, note when a parser or schema change makes existing indexes give wrong results, so that the release
-  PR bumps `IndexVersion` with `Version`.
-- Whenever `IndexVersion` is bumped, bump `ContractVersion` with it: else a running daemon of the older build keeps
-  serving the new frontend from the stale index.
+- Update the product `Version` in the release PR.
+- Feature PRs may bump `IndexVersion` when an index or parser change makes existing results stale. The same
+  release must also bump `ContractVersion` so a new frontend replaces a daemon serving the old index.
+  A breaking daemon protocol change can require a `ContractVersion` bump on its own.
+- Bump each compatibility version at most once per release. Compare the target branch and your changes with the
+  last release tag. If a required counter has already advanced, keep that value across subsequent feature PRs
+  and the release PR. Increment only the required counters that still match the last release.
 
 What happens on a mismatch: when the daemon opens the index (`openStore` in `internal/workspace/runtime.go`) and the
 stored `IndexVersion` is not the current one, it deletes the index files and starts a new, empty index file. The cold

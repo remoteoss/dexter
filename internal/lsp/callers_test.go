@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"context"
+	"maps"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -132,6 +133,116 @@ func TestOutgoingCalls_InjectedLocalAndImported(t *testing.T) {
 	}
 }
 
+func TestCallHierarchy_MultilineFunctionHead(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+	indexFile(t, server.store, server.projectRoot, "lib/buffer.ex", `defmodule MyApp.Buffer do
+  defstruct [:size, :next_key, :items]
+
+  def slice(%__MODULE__{} = buffer, offset, count)
+      when is_integer(offset) and offset >= 0 and is_integer(count) and count >= 1 do
+    if offset >= buffer.size do
+      []
+    else
+      first_key = buffer.next_key - buffer.size + offset
+      iterator = :gb_trees.iterator_from(first_key, buffer.items)
+      collect(iterator, min(count, buffer.size - offset), [])
+    end
+  end
+
+  defp collect(_iterator, _count, acc), do: acc
+end
+`)
+	ctx := context.Background()
+	outgoing, err := server.OutgoingCalls(ctx, &protocol.CallHierarchyOutgoingCallsParams{
+		Item: protocol.CallHierarchyItem{Data: map[string]string{"module": "MyApp.Buffer", "function": "slice"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(outgoing) != 1 || outgoing[0].To.Name != "MyApp.Buffer.collect" ||
+		len(outgoing[0].FromRanges) != 1 || outgoing[0].FromRanges[0].Start.Line != 10 {
+		t.Errorf("outgoing calls = %+v, want collect on line 11", outgoing)
+	}
+	incoming, err := server.IncomingCalls(ctx, &protocol.CallHierarchyIncomingCallsParams{
+		Item: protocol.CallHierarchyItem{Data: map[string]string{"module": "MyApp.Buffer", "function": "collect"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(incoming) != 1 || incoming[0].From.Name != "MyApp.Buffer.slice/3" || incoming[0].From.Range.Start.Line != 3 {
+		t.Errorf("incoming calls = %+v, want slice/3 on line 4", incoming)
+	}
+}
+
+func TestCalleesOf_ConditionalPrivateDefinitions(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+	indexFile(t, server.store, server.projectRoot, "lib/dispatch.ex", `defmodule MyApp.Dispatch do
+  def dispatch(message, opts) do
+    opts = check_options(opts)
+    deliver(message, opts)
+  end
+
+  defp check_options(opts), do: opts
+
+  if Application.compile_env(:my_app, :remote) do
+    @compile {:inline, deliver: 2}
+    defp deliver(message, opts), do: GenServer.call(__MODULE__, {message, opts})
+  else
+    defp deliver(message, opts) do
+      {:ok, message, opts}
+    end
+  end
+end
+`)
+	callees, err := server.CalleesOf("MyApp.Dispatch", "dispatch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make(map[string]int)
+	for _, c := range callees {
+		if len(c.Calls) != 1 {
+			t.Fatalf("callee %s has call lines %v, want one line", c.Function, c.Calls)
+		}
+		got[c.Module+"."+c.Function] = c.Calls[0]
+	}
+	want := map[string]int{"MyApp.Dispatch.check_options": 3, "MyApp.Dispatch.deliver": 4}
+	if !maps.Equal(got, want) {
+		t.Errorf("callees = %v, want %v", got, want)
+	}
+}
+
+func TestCalleesOf_SplitBodyOpeners(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+	indexFile(t, server.store, server.projectRoot, "lib/worker.ex", `defmodule MyApp.Worker do
+  def block(value)
+  do
+    process(value)
+  end
+
+  def keyword(value),
+    do:
+      value
+      |> process()
+
+  defp process(value), do: {:ok, value}
+end
+`)
+	for name, wantLine := range map[string]int{"block": 4, "keyword": 10} {
+		t.Run(name, func(t *testing.T) {
+			callees, err := server.CalleesOf("MyApp.Worker", name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(callees) != 1 || callees[0].Function != "process" || len(callees[0].Calls) != 1 || callees[0].Calls[0] != wantLine {
+				t.Errorf("callees = %+v, want process on line %d", callees, wantLine)
+			}
+		})
+	}
+}
+
 // The call hierarchy starts on a function that `use` injects, as definition
 // does, with no compiled module.
 func TestPrepareCallHierarchy_InjectedFunction(t *testing.T) {
@@ -251,5 +362,62 @@ end
 	}
 	if got := strings.Join(names("MyApp.User", "build"), " "); got != "MyApp.Flow.helper" {
 		t.Errorf("callees of the injected build = %s", got)
+	}
+}
+
+func TestInlineCallerSpanBeforeCapture(t *testing.T) {
+	spans := scanCallerSpans([]byte("defmodule MyApp.Worker do\n  def run(), do: :ok\n  &MyApp.Other.work/1\nend"))
+	if len(spans.defs) != 1 || spans.defs[0].end != 2 {
+		t.Errorf("definition spans = %+v, want run to end on line 2", spans.defs)
+	}
+}
+
+func TestCompilerInlineCallerBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		end  int
+	}{
+		{"[x ~>> 1\n  ]", 3}, {"x <<< 1", 2}, {"x >>> 1", 2}, {"x <<~ 1", 2},
+		{"String\n    .length(x)", 3}, {"x\n    not in []", 3},
+		{"x\n    ~~~1", 2},
+	} {
+		source := "defmodule MyApp.Worker do\n  def run(x), do: " + tc.body + "\n  def next(), do: :ok\nend"
+		spans := scanCallerSpans([]byte(source))
+		if len(spans.defs) != 2 || spans.defs[0].end != tc.end {
+			t.Errorf("%q spans = %+v, want two functions and first end on %d", tc.body, spans.defs, tc.end)
+		}
+	}
+}
+
+func TestCallHierarchyMultilineRemoteCalls(t *testing.T) {
+	s, cleanup := setupTestServer(t)
+	defer cleanup()
+	indexFile(t, s.store, s.projectRoot, "lib/sample.ex", `defmodule MyApp.Target do
+  def format(x), do: x
+end
+defmodule MyApp.Source do
+  def render(x), do: """
+  #{MyApp.Target.format(x)}
+  """
+  def split(x), do: MyApp.Target
+    .format(x)
+end`)
+	ctx := context.Background()
+	item := func(mod, fn string) protocol.CallHierarchyItem {
+		return protocol.CallHierarchyItem{Data: map[string]string{"module": mod, "function": fn}}
+	}
+	for name, line := range map[string]int{"render": 6, "split": 9} {
+		out, err := s.OutgoingCalls(ctx, &protocol.CallHierarchyOutgoingCallsParams{Item: item("MyApp.Source", name)})
+		if err != nil || len(out) != 1 || out[0].To.Name != "MyApp.Target.format" || int(out[0].FromRanges[0].Start.Line)+1 != line {
+			t.Errorf("%s outgoing = %+v, %v", name, out, err)
+		}
+	}
+	in, err := s.IncomingCalls(ctx, &protocol.CallHierarchyIncomingCallsParams{Item: item("MyApp.Target", "format")})
+	got := map[string]int{}
+	for _, c := range in {
+		got[c.From.Name] = int(c.FromRanges[0].Start.Line) + 1
+	}
+	if err != nil || !maps.Equal(got, map[string]int{"MyApp.Source.render/1": 6, "MyApp.Source.split/1": 9}) {
+		t.Errorf("incoming = %v, %v", got, err)
 	}
 }

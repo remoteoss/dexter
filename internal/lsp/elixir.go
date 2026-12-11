@@ -833,24 +833,31 @@ func extractAliasBlockParentFromTokens(source []byte, tokens []parser.Token, tar
 // protocol name as written: it is not nested, and its aliases are not
 // resolved here.
 func tokParseModuleDef(source []byte, tokens []parser.Token, from int, currentModule string) (name string, nextPos int, hasDo bool) {
-	name, _, _, nextPos, hasDo = tokParseModuleDefAlias(source, tokens, from, currentModule)
+	name, _, _, nextPos, inlineEnd, hasDo := tokParseModuleDefAlias(source, tokens, from, currentModule)
+	if inlineEnd > 0 {
+		nextPos = inlineEnd
+	}
 	return name, nextPos, hasDo
 }
 
 // tokParseModuleDefAlias is tokParseModuleDef that also returns the alias a
 // nested defmodule or defprotocol adds in currentModule.
-func tokParseModuleDefAlias(source []byte, tokens []parser.Token, from int, currentModule string) (name, aliasShort, aliasFull string, nextPos int, hasDo bool) {
+func tokParseModuleDefAlias(source []byte, tokens []parser.Token, from int, currentModule string) (name, aliasShort, aliasFull string, nextPos, inlineEnd int, hasDo bool) {
 	n := len(tokens)
 	j := tokNextSig(tokens, n, from)
 	name, k := tokCollectModuleName(source, tokens, n, j)
 	if name == "" {
-		return "", "", "", from, false
+		return "", "", "", from, 0, false
 	}
 	if from == 0 || tokens[from-1].Kind != parser.TokDefimpl {
 		name, aliasShort, aliasFull = parser.NestedModuleName(name, currentModule)
 	}
-	_, nextPos, hasDo = parser.ScanForwardToBlockDo(tokens, n, k)
-	return name, aliasShort, aliasFull, nextPos, hasDo
+	headEnd := parser.ScanModuleHeadEnd(source, tokens, k)
+	if headEnd < n && tokens[headEnd].Kind == parser.TokDo {
+		return name, aliasShort, aliasFull, headEnd + 1, 0, true
+	}
+	nextPos, inlineEnd = parser.ScanDeclarationBody(source, tokens, headEnd)
+	return name, aliasShort, aliasFull, nextPos, inlineEnd, false
 }
 
 // extractEnclosingModuleFromTokens finds the innermost defmodule enclosing the given 0-based line.
@@ -861,6 +868,7 @@ func extractEnclosingModuleFromTokens(source []byte, tokens []parser.Token, targ
 	type moduleFrame struct {
 		name  string
 		depth int
+		end   int
 	}
 	var stack []moduleFrame
 	depth := 0
@@ -870,13 +878,17 @@ func extractEnclosingModuleFromTokens(source []byte, tokens []parser.Token, targ
 		if len(stack) > 0 {
 			currentModule = stack[len(stack)-1].name
 		}
-		name, nextPos, hasDo := tokParseModuleDef(source, tokens, i, currentModule)
+		name, _, _, nextPos, inlineEnd, hasDo := tokParseModuleDefAlias(source, tokens, i, currentModule)
 		if name == "" {
 			return i
 		}
-		if hasDo {
-			depth++
-			stack = append(stack, moduleFrame{name: name, depth: depth})
+		if hasDo || nextPos < inlineEnd {
+			frameDepth := -1
+			if hasDo {
+				depth++
+				frameDepth = depth
+			}
+			stack = append(stack, moduleFrame{name: name, depth: frameDepth, end: inlineEnd})
 		}
 		return nextPos
 	}
@@ -887,6 +899,9 @@ func extractEnclosingModuleFromTokens(source []byte, tokens []parser.Token, targ
 			break
 		}
 
+		for len(stack) > 0 && stack[len(stack)-1].end > 0 && i >= stack[len(stack)-1].end {
+			stack = stack[:len(stack)-1]
+		}
 		switch tok.Kind {
 		case parser.TokDo, parser.TokFn:
 			parser.TrackBlockDepth(tok.Kind, &depth)
@@ -1043,14 +1058,8 @@ func findBufferFunctionsFromTokens(source []byte, tokens []parser.Token) []Buffe
 				continue
 			}
 			j++
-			pj := tokNextSig(tokens, n, j)
-			maxArity := 0
-			defaultCount := 0
-			var paramNames []string
-			if pj < n && tokens[pj].Kind == parser.TokOpenParen {
-				maxArity, defaultCount, paramNames, _ = parser.CollectParams(source, tokens, n, pj)
-				paramNames = parser.FixParamNames(paramNames)
-			}
+			maxArity, defaultCount, paramNames, _ := parser.CollectDeclarationParams(source, tokens, n, j)
+			paramNames = parser.FixParamNames(paramNames)
 			minArity := maxArity - defaultCount
 			for arity := minArity; arity <= maxArity; arity++ {
 				key := name + "/" + strconv.Itoa(arity)
@@ -1124,6 +1133,7 @@ func extractAliasesFromTokens(source []byte, tokens []parser.Token, targetLine i
 	type moduleFrame struct {
 		name  string
 		depth int
+		end   int
 		// id identifies this scope; parentScopes[id] is the enclosing one.
 		id int
 		// aliases in scope here, seeded from the parent (Elixir aliases are
@@ -1207,7 +1217,7 @@ func extractAliasesFromTokens(source []byte, tokens []parser.Token, targetLine i
 	}
 
 	processModuleDef := func(i int) int {
-		name, short, full, nextPos, hasDo := tokParseModuleDefAlias(source, tokens, i, currentModule())
+		name, short, full, nextPos, inlineEnd, hasDo := tokParseModuleDefAlias(source, tokens, i, currentModule())
 		if name == "" {
 			return i
 		}
@@ -1221,10 +1231,14 @@ func extractAliasesFromTokens(source []byte, tokens []parser.Token, targetLine i
 			// its defmodule line on; the frame below inherits it.
 			record(tokens[i-1].Line, short, full)
 		}
-		if hasDo {
-			depth++
+		if hasDo || nextPos < inlineEnd {
+			frameDepth := -1
+			if hasDo {
+				depth++
+				frameDepth = depth
+			}
 			parentScopes = append(parentScopes, currentScope())
-			frame := moduleFrame{name: name, depth: depth, id: len(parentScopes) - 1}
+			frame := moduleFrame{name: name, depth: frameDepth, end: inlineEnd, id: len(parentScopes) - 1}
 			// Copy in what the enclosing scope has declared so far, so a chain
 			// crosses the defmodule: `alias My.App.Repo` in the parent then
 			// `alias Repo.Helper` here expands to My.App.Repo.Helper.
@@ -1242,6 +1256,9 @@ func extractAliasesFromTokens(source []byte, tokens []parser.Token, targetLine i
 	for i := 0; i < n; i++ {
 		tok := tokens[i]
 
+		for len(stack) > 0 && stack[len(stack)-1].end > 0 && i >= stack[len(stack)-1].end {
+			stack = stack[:len(stack)-1]
+		}
 		// Track target line's module scope (check before any depth changes)
 		if !unscoped && targetScope < 0 && tok.Line >= targetLine1 {
 			targetScope = currentScope()
@@ -1454,39 +1471,30 @@ func parseHelperQuoteBlockDetailed(hs *helperSource, helperName string, fileAlia
 	}
 
 	// Find def/defp helperName
-	helperStart := -1
+	var helperStart, helperEnd int
 	for i := 0; i < n; i++ {
 		if tokens[i].Kind != parser.TokDef && tokens[i].Kind != parser.TokDefp {
 			continue
 		}
 		name, j, ok := parser.StaticDeclarationName(source, tokens, n, i)
 		if ok && name == helperName {
-			// Find the TokDo that opens this function. Don't stop at TokEOL
-			// because Elixir allows `do` on the next line after multi-line params.
-			if _, nextPos, hasDo := parser.ScanForwardToBlockDo(tokens, n, j+1); hasDo {
-				helperStart = nextPos
-			}
+			headEnd := parser.ScanFunctionHeadEnd(source, tokens, j+1)
+			helperStart, helperEnd = parser.ScanDeclarationBody(source, tokens, headEnd)
 			break
 		}
 	}
-	if helperStart < 0 {
+	if helperStart >= helperEnd {
 		return
 	}
 
 	// Find `quote do` inside the function body
 	quoteBodyStart := -1
-	depth := 1
-	for i := helperStart; i < n && depth > 0; i++ {
-		parser.TrackBlockDepth(tokens[i].Kind, &depth)
-		switch tokens[i].Kind {
-		case parser.TokIdent:
-			if string(source[tokens[i].Start:tokens[i].End]) == "quote" {
-				if _, nextPos, hasDo := parser.ScanForwardToBlockDo(tokens, n, i+1); hasDo {
-					quoteBodyStart = nextPos
-				}
-			}
+	for i := helperStart; i < helperEnd; i++ {
+		if tokens[i].Kind != parser.TokIdent || parser.TokenText(source, tokens[i]) != "quote" {
+			continue
 		}
-		if quoteBodyStart >= 0 {
+		if do := parser.ScanQuoteHead(source, tokens[:helperEnd], i+1); do >= 0 && tokens[do].Kind == parser.TokDo {
+			quoteBodyStart = do + 1
 			break
 		}
 	}
@@ -1501,7 +1509,7 @@ func parseHelperQuoteBlockDetailed(hs *helperSource, helperName string, fileAlia
 	definingModule := extractEnclosingModuleFromTokens(source, tokens, tokens[helperStart].Line-1)
 	ob := newOptBinder(source, tokens, definingModule, resolveAlias)
 	vars := ob.vars
-	depth = 1
+	depth := 1
 	for i := helperStart; i < quoteBodyStart && depth > 0; i++ {
 		parser.TrackBlockDepth(tokens[i].Kind, &depth)
 		ob.block(tokens[i].Kind)
@@ -1527,7 +1535,7 @@ func parseHelperQuoteBlockDetailed(hs *helperSource, helperName string, fileAlia
 	// Walk the quote do block (depth 1 = inside quote do, 0 = we hit its end)
 	inlineDefs = make(map[string][]inlineDef)
 	depth = 1
-	for i := quoteBodyStart; i < n && depth > 0; i++ {
+	for i := quoteBodyStart; i < helperEnd && depth > 0; i++ {
 		tok := tokens[i]
 		parser.TrackBlockDepth(tok.Kind, &depth)
 		switch tok.Kind {
@@ -1660,21 +1668,17 @@ func parseHelperQuoteBlockDetailed(hs *helperSource, helperName string, fileAlia
 			defLine := tok.Line
 			funcName, j, ok := parser.StaticDeclarationName(source, tokens, n, i)
 			if !ok {
-				i = skipToEndOfStatement(tokens, n, j) - 1
+				headEnd := parser.ScanFunctionHeadEnd(source, tokens, j)
+				_, end := parser.ScanDeclarationBody(source, tokens, headEnd)
+				i = end - 1
 				continue
 			}
 			j++
-			pj := tokNextSig(tokens, n, j)
-			nextPos := pj
-			maxArity := 0
-			defaultCount := 0
-			var paramNames []string
-			if pj < n && tokens[pj].Kind == parser.TokOpenParen {
-				maxArity, defaultCount, paramNames, nextPos = collectParamsFromTokens(source, tokens, n, pj)
-				paramNames = parser.FixParamNames(paramNames)
-			}
+			maxArity, defaultCount, paramNames, nextPos := parser.CollectDeclarationParams(source, tokens, n, j)
+			paramNames = parser.FixParamNames(paramNames)
 			minArity := maxArity - defaultCount
-			end := skipToEndOfStatement(tokens, n, nextPos)
+			headEnd := parser.ScanFunctionHeadEnd(source, tokens, nextPos)
+			_, end := parser.ScanDeclarationBody(source, tokens, headEnd)
 			var delegateTo, delegateAs string
 			if kind == "defdelegate" {
 				delegateTo, delegateAs = delegateOptions(source, tokens, nextPos, end, resolveAlias)
@@ -1844,7 +1848,7 @@ func ExtractModuleUsesWithOpts(text string, aliases map[string]string) []UseCall
 	if calls[len(calls)-1].token < firstDef {
 		return calls
 	}
-	bodies := functionBodySpans(tokens)
+	bodies := functionBodySpans(source, tokens)
 	if len(bodies) == 0 {
 		return calls
 	}
@@ -1868,7 +1872,7 @@ func ExtractModuleUsesWithOpts(text string, aliases map[string]string) []UseCall
 // can call: a use at module level, and a use in the function body that holds
 // the line. A use in a body (the quote of __using__ or of a helper) is code
 // for the module that calls the macro, and reaches only that quote.
-func usesVisibleAt(tokens []parser.Token, calls []UseCall, line int) []UseCall {
+func usesVisibleAt(source []byte, tokens []parser.Token, calls []UseCall, line int) []UseCall {
 	if len(calls) == 0 {
 		return calls
 	}
@@ -1883,7 +1887,7 @@ func usesVisibleAt(tokens []parser.Token, calls []UseCall, line int) []UseCall {
 	if calls[len(calls)-1].token < firstDef {
 		return calls
 	}
-	bodies := functionBodySpans(tokens)
+	bodies := functionBodySpans(source, tokens)
 	lineOf := func(i int) int {
 		if i >= len(tokens) {
 			i = len(tokens) - 1
@@ -1895,7 +1899,7 @@ func usesVisibleAt(tokens []parser.Token, calls []UseCall, line int) []UseCall {
 		visible := true
 		for _, b := range bodies {
 			if c.token > b[0] && c.token < b[1] {
-				visible = line >= lineOf(b[0]) && line <= lineOf(b[1])
+				visible = line >= lineOf(b[0]) && line <= lineOf(b[1]-1)
 				break
 			}
 		}
@@ -1906,14 +1910,15 @@ func usesVisibleAt(tokens []parser.Token, calls []UseCall, line int) []UseCall {
 	return kept
 }
 
-// functionBodySpans returns the token spans [def, end] of the bodies of
+// functionBodySpans returns the half-open token spans of the declarations of
 // def, defp, defmacro, and defmacrop, outermost only.
-func functionBodySpans(tokens []parser.Token) [][2]int {
+func functionBodySpans(source []byte, tokens []parser.Token) [][2]int {
 	var spans [][2]int
 	for i := 0; i < len(tokens); i++ {
 		switch tokens[i].Kind {
 		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop:
-			end := blockEnd(tokens, i)
+			headEnd := parser.ScanFunctionHeadEnd(source, tokens, i+1)
+			_, end := parser.ScanDeclarationBody(source, tokens, headEnd)
 			spans = append(spans, [2]int{i, end})
 			if end > i {
 				i = end - 1
@@ -2953,16 +2958,13 @@ func sourceForModule(text, moduleName string) (string, bool) {
 // clauses are not the module's own, and the scan ends with the module.
 func laterNonListUsingClause(source []byte, tokens []parser.Token, i int) bool {
 	n := len(tokens)
-	keyword := func(j int) bool { return j+1 < n && tokens[j+1].Kind == parser.TokColon } // `do:`
 	// depth counts the blocks opened from i on; the module's own end takes it
 	// below zero. nested is the depth inside a nested defmodule, or -1.
 	depth, nested := 0, -1
 	for ; i < n; i++ {
 		switch tokens[i].Kind {
 		case parser.TokDo:
-			if !keyword(i) {
-				depth++
-			}
+			depth++
 		case parser.TokFn:
 			depth++
 		case parser.TokEnd:
@@ -2976,8 +2978,14 @@ func laterNonListUsingClause(source []byte, tokens []parser.Token, i int) bool {
 		case parser.TokDefmodule:
 			// Only a block form (`defmodule Inner do ... end`) has clauses
 			// to skip; `defmodule Tiny, do: ...` has no end.
-			if doIdx, _, hasDo := parser.ScanForwardToBlockDo(tokens, n, i+1); nested < 0 && hasDo && !keyword(doIdx) {
-				nested = depth + 1
+			head := parser.ScanModuleHeadEnd(source, tokens, i+1)
+			if head < n && tokens[head].Kind == parser.TokDo {
+				if nested < 0 {
+					nested = depth + 1
+				}
+			} else {
+				_, end := parser.ScanDeclarationBody(source, tokens, head)
+				i = end - 1
 			}
 		case parser.TokDefmacro:
 			if nested >= 0 {
@@ -3152,12 +3160,11 @@ func parseUsingBodyClause(text string, atomClause bool, bothKinds *bool) (import
 	}
 
 	// Find the __using__ entry point: defmacro __using__ or ExUnit.CaseTemplate `using`
-	usingBodyStart := -1
-	usingDepth := -1
+	usingHead := -1
 
-	// firstClauseStart is the body of the first __using__ clause, which a
+	// firstClauseHead is the head terminator of the first __using__ clause, which a
 	// module whose clauses all take an atom (atom dispatch) keeps.
-	firstClauseStart := -1
+	firstClauseHead := -1
 	// modules holds the block depth of each open defmodule: the text is the
 	// source of one module, and a __using__ of a module nested in it is not
 	// its own.
@@ -3174,41 +3181,43 @@ func parseUsingBodyClause(text string, atomClause bool, bothKinds *bool) (import
 			}
 			parser.TrackBlockDepth(tok.Kind, &blockDepth)
 		case parser.TokDefmodule:
-			if _, nextPos, hasDo := parser.ScanForwardToBlockDo(tokens, n, i+1); hasDo {
+			head := parser.ScanModuleHeadEnd(source, tokens, i+1)
+			if head < n && tokens[head].Kind == parser.TokDo {
 				blockDepth++
 				modules = append(modules, blockDepth)
-				i = nextPos - 1
-				continue
+				i = head
+			} else {
+				_, end := parser.ScanDeclarationBody(source, tokens, head)
+				i = end - 1
 			}
+			continue
 		}
 		if tok.Kind == parser.TokDefmacro && len(modules) <= 1 {
 			name, j, ok := parser.StaticDeclarationName(source, tokens, n, i)
 			if ok && name == "__using__" {
-				// Scan forward to find TokDo; Elixir allows split-line heads.
-				_, nextPos, hasDo := parser.ScanForwardToBlockDo(tokens, n, j+1)
+				head := parser.ScanFunctionHeadEnd(source, tokens, j+1)
+				hasBody := head < n && (tokens[head].Kind == parser.TokDo || parser.InlineDeclarationBodyStart(source, tokens, head) >= 0)
 				if !usingClauseTakesList(source, tokens, n, j+1) {
-					if atomClause && hasDo {
-						usingBodyStart = nextPos
-						usingDepth = 1
+					if atomClause && hasBody {
+						usingHead = head
 						break
 					}
 					// A clause for an atom or a tuple: the first clause that
 					// takes the options of `use Mod, key: value` comes
 					// before it, if there is one.
-					if hasDo && firstClauseStart < 0 {
-						firstClauseStart = nextPos
+					if hasBody && firstClauseHead < 0 {
+						firstClauseHead = head
 					}
 					continue
 				}
 				if atomClause {
 					continue
 				}
-				if hasDo {
-					usingBodyStart = nextPos
-					usingDepth = 1 // inside the defmacro do..end
+				if hasBody {
+					usingHead = head
 				}
 				if bothKinds != nil {
-					*bothKinds = firstClauseStart >= 0 || laterNonListUsingClause(source, tokens, i+1)
+					*bothKinds = firstClauseHead >= 0 || laterNonListUsingClause(source, tokens, i+1)
 				}
 				break
 			}
@@ -3217,20 +3226,24 @@ func parseUsingBodyClause(text string, atomClause bool, bothKinds *bool) (import
 		if usesCaseTemplate && tok.Kind == parser.TokIdent && string(source[tok.Start:tok.End]) == "using" {
 			// Must be at statement start
 			if i == 0 || tokens[i-1].Kind == parser.TokEOL {
-				if _, nextPos, hasDo := parser.ScanForwardToBlockDo(tokens, n, i+1); hasDo {
-					usingBodyStart = nextPos
-					usingDepth = 1
-				}
-				if usingBodyStart >= 0 {
+				if do, _, hasDo := parser.ScanForwardToMacroCallBlockDo(tokens, n, i+1); hasDo {
+					usingHead = do
 					break
 				}
 			}
 		}
 	}
-	if usingBodyStart < 0 && firstClauseStart >= 0 && !atomClause {
-		usingBodyStart, usingDepth = firstClauseStart, 1
+	if usingHead < 0 && !atomClause {
+		usingHead = firstClauseHead
 	}
-	if usingBodyStart < 0 {
+	if usingHead < 0 {
+		return
+	}
+	usingBodyStart, usingBodyEnd := usingHead+1, n
+	if tokens[usingHead].Kind != parser.TokDo {
+		usingBodyStart, usingBodyEnd = parser.ScanDeclarationBody(source, tokens, usingHead)
+	}
+	if usingBodyStart >= usingBodyEnd {
 		return
 	}
 	// unquote(__MODULE__) in the quote is the module that defines __using__:
@@ -3310,7 +3323,7 @@ func parseUsingBodyClause(text string, atomClause bool, bothKinds *bool) (import
 	}
 
 	// Walk tokens inside the __using__ body
-	depth := usingDepth
+	depth := 1
 	i := usingBodyStart
 	// branches holds the depth inside each open if/unless/case/cond/with
 	// block: what is inside one is injected only when the branch is taken,
@@ -3327,7 +3340,7 @@ func parseUsingBodyClause(text string, atomClause bool, bothKinds *bool) (import
 	// callClause is the branch statement and clause of each use call made
 	// in a branch, by its index in transCalls.
 	callClause := make(map[int][2]int)
-	for i < n && depth > 0 {
+	for i < usingBodyEnd && depth > 0 {
 		tok := tokens[i]
 		ob.boundary(i)
 		if len(branches) > 0 && depth == branches[len(branches)-1] && isClauseBoundary(source, tokens, i) {
@@ -3500,21 +3513,16 @@ func parseUsingBodyClause(text string, atomClause bool, bothKinds *bool) (import
 			defLine := tok.Line
 			funcName, j, ok := parser.StaticDeclarationName(source, tokens, n, i)
 			if !ok {
-				i = skipToEndOfStatement(tokens, n, j)
+				headEnd := parser.ScanFunctionHeadEnd(source, tokens, j)
+				_, i = parser.ScanDeclarationBody(source, tokens, headEnd)
 				continue
 			}
 			j++
-			pj := nextSig(j)
-			nextPos := pj
-			maxArity := 0
-			defaultCount := 0
-			var paramNames []string
-			if pj < n && tokens[pj].Kind == parser.TokOpenParen {
-				maxArity, defaultCount, paramNames, nextPos = collectParamsFromTokens(source, tokens, n, pj)
-				paramNames = parser.FixParamNames(paramNames)
-			}
+			maxArity, defaultCount, paramNames, nextPos := parser.CollectDeclarationParams(source, tokens, n, j)
+			paramNames = parser.FixParamNames(paramNames)
 			minArity := maxArity - defaultCount
-			end := skipToEndOfStatement(tokens, n, nextPos)
+			headEnd := parser.ScanFunctionHeadEnd(source, tokens, nextPos)
+			_, end := parser.ScanDeclarationBody(source, tokens, headEnd)
 			var delegateTo, delegateAs string
 			if kind == "defdelegate" {
 				delegateTo, delegateAs = delegateOptions(source, tokens, nextPos, end, resolveAlias)
@@ -3587,7 +3595,7 @@ func parseUsingBodyClause(text string, atomClause bool, bothKinds *bool) (import
 					branchIDs = append(branchIDs, nextBranchID)
 				}
 			case "quote":
-				if _, _, hasDo := parser.ScanForwardToMacroCallBlockDo(tokens, n, i+1); hasDo {
+				if do := parser.ScanQuoteHead(source, tokens[:usingBodyEnd], i+1); do >= 0 && tokens[do].Kind == parser.TokDo {
 					quotes = append(quotes, depth+1)
 				}
 			}
@@ -3717,9 +3725,6 @@ func sameUseOptions(a, b UseCall) bool {
 		return x.op == y.op && x.key == y.key && x.mod == y.mod && slices.Equal(x.keys, y.keys)
 	})
 }
-
-// collectParamsFromTokens delegates to the shared parser implementation.
-var collectParamsFromTokens = parser.CollectParams
 
 // ModuleAttributeAtCursor returns the attribute name if the cursor is on a
 // @attr reference, otherwise returns "". For example, on "@endpoint_scopes"
@@ -4115,11 +4120,7 @@ func extractParamNames(lines []string, defIdx int) []string {
 				return nil
 			}
 			j++
-			pj := tokNextSig(tokens, n, j)
-			if pj >= n || tokens[pj].Kind != parser.TokOpenParen {
-				return nil
-			}
-			_, _, paramNames, _ := parser.CollectParams(source, tokens, n, pj)
+			_, _, paramNames, _ := parser.CollectDeclarationParams(source, tokens, n, j)
 			return parser.FixParamNames(paramNames)
 		}
 	}

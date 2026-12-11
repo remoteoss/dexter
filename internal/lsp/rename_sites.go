@@ -499,12 +499,11 @@ func tokenArity(src []byte, toks []parser.Token, i int) (lo, hi int, known bool)
 		}
 		return 0, 0, false
 	}
-	if j >= len(toks) || toks[j].Kind != parser.TokOpenParen {
-		return 0, 0, true
+	if toks[prev].Kind == parser.TokAttrSpec || toks[prev].Kind == parser.TokAttrCallback {
+		n, defaults, _, _ := parser.CollectParams(src, toks, len(toks), j)
+		return n - defaults, n, true
 	}
-	// A head: its parameters, with default arguments a range, counted as
-	// the index counts them.
-	n, defaults, _, _ := parser.CollectParams(src, toks, len(toks), j)
+	n, defaults, _, _ := parser.CollectDeclarationParams(src, toks, len(toks), j)
 	return n - defaults, n, true
 }
 
@@ -852,15 +851,18 @@ func quoteLines(src []byte, toks []parser.Token) map[int]bool {
 		if toks[i].Kind != parser.TokIdent || parser.TokenText(src, toks[i]) != "quote" {
 			continue
 		}
-		if _, _, hasDo := parser.ScanForwardToBlockDo(toks, n, i+1); hasDo {
-			end := blockEnd(toks, i) // the token after the quote's end
+		do := parser.ScanQuoteHead(src, toks, i+1)
+		if do >= 0 && toks[do].Kind == parser.TokDo {
+			end := parser.ScanBlockEnd(toks, do)
 			last := toks[min(end, n)-1].Line
 			for l := toks[i].Line; l <= last; l++ {
 				lines[l] = true
 			}
 			continue
 		}
-		lines[toks[i].Line] = true
+		if do >= 0 {
+			lines[toks[do].Line] = true
+		}
 	}
 	return lines
 }
