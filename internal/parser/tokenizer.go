@@ -1,9 +1,19 @@
 package parser
 
 import (
+	"bytes"
 	"unicode"
 	"unicode/utf8"
 )
+
+// EndLine includes newlines within multiline literals.
+func (t Token) EndLine(source []byte) int {
+	switch t.Kind {
+	case TokString, TokHeredoc, TokSigil, TokAtom, TokCharLiteral:
+		return t.Line + bytes.Count(source[t.Start:t.End], []byte{'\n'})
+	}
+	return t.Line
+}
 
 // TokenKind identifies the kind of a lexed token.
 type TokenKind byte
@@ -252,6 +262,10 @@ func TokenizeFull(source []byte) TokenResult {
 				tokens = append(tokens, Token{Kind: TokString, Start: start, End: i, Line: startLine})
 			}
 
+		case ch == '~' && i+2 < len(source) && source[i+1] == '>' && source[i+2] == '>':
+			tokens = append(tokens, Token{Kind: TokOther, Start: i, End: i + 3, Line: line})
+			i += 3
+
 		case ch == '~':
 			// Sigil: ~ followed by letter(s) then delimiter.
 			// Single-char sigils: ~r, ~s, ~S, etc.
@@ -390,7 +404,10 @@ func TokenizeFull(source []byte) TokenResult {
 			i++
 
 		case ch == '<':
-			if i+1 < len(source) && source[i+1] == '<' {
+			if i+2 < len(source) && source[i+1] == '<' && (source[i+2] == '<' || source[i+2] == '~') {
+				tokens = append(tokens, Token{Kind: TokOther, Start: i, End: i + 3, Line: line})
+				i += 3
+			} else if i+1 < len(source) && source[i+1] == '<' {
 				tokens = append(tokens, Token{Kind: TokOpenAngle, Start: i, End: i + 2, Line: line})
 				i += 2
 			} else if i+1 < len(source) && source[i+1] == '-' {
@@ -402,7 +419,10 @@ func TokenizeFull(source []byte) TokenResult {
 			}
 
 		case ch == '>':
-			if i+1 < len(source) && source[i+1] == '>' {
+			if i+2 < len(source) && source[i+1] == '>' && source[i+2] == '>' {
+				tokens = append(tokens, Token{Kind: TokOther, Start: i, End: i + 3, Line: line})
+				i += 3
+			} else if i+1 < len(source) && source[i+1] == '>' {
 				tokens = append(tokens, Token{Kind: TokCloseAngle, Start: i, End: i + 2, Line: line})
 				i += 2
 			} else {

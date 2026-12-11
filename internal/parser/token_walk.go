@@ -1,11 +1,13 @@
 package parser
 
-import "strings"
+import (
+	"bytes"
+	"strings"
+)
 
 // StaticDeclarationName returns the literal name declared by a function,
-// type, spec, or callback token. Macro-generated declaration heads use
-// unquote/unquote_splicing as placeholders rather than literal names; those
-// return ok=false so every token-based consumer treats them consistently.
+// type, spec, or callback token. A computed macro name is unknown unless
+// unquote wraps a literal atom.
 func StaticDeclarationName(source []byte, tokens []Token, n, declarationIdx int) (name string, nameIdx int, ok bool) {
 	if declarationIdx < 0 || declarationIdx >= n {
 		return "", n, false
@@ -18,6 +20,15 @@ func StaticDeclarationName(source []byte, tokens []Token, n, declarationIdx int)
 
 	switch tokens[declarationIdx].Kind {
 	case TokDef, TokDefp, TokDefmacro, TokDefmacrop, TokDefguard, TokDefguardp, TokDefdelegate:
+		if tokens[nameIdx].Kind == TokOpenParen {
+			nameIdx = NextSigToken(tokens, n, nameIdx+1)
+			if nameIdx >= n {
+				return "", nameIdx, false
+			}
+		}
+		if op, _, ok := declarationOperator(source, tokens[:n], nameIdx+1); ok {
+			return op, nameIdx + 1, true
+		}
 		if !isValidFuncNameToken(tokens[nameIdx].Kind) {
 			return "", nameIdx, false
 		}
@@ -30,10 +41,60 @@ func StaticDeclarationName(source []byte, tokens []Token, n, declarationIdx int)
 	}
 
 	name = TokenText(source, tokens[nameIdx])
+	if name == "unquote" && nameIdx+1 < n && tokens[nameIdx+1].Kind == TokOpenParen {
+		at := NextSigToken(tokens, n, nameIdx+2)
+		close := NextSigToken(tokens, n, at+1)
+		if close < n && tokens[at].Kind == TokAtom && tokens[close].Kind == TokCloseParen {
+			raw := TokenText(source, tokens[at])[1:]
+			if len(raw) > 1 && (raw[0] == '"' || raw[0] == '\'') {
+				if strings.Contains(raw, "\\") || strings.Contains(raw, "#{") || raw[len(raw)-1] != raw[0] {
+					return "", nameIdx, false
+				}
+				raw = raw[1 : len(raw)-1]
+			}
+			return raw, at, true
+		}
+	}
 	if name == "unquote" || name == "unquote_splicing" {
 		return "", nameIdx, false
 	}
 	return name, nameIdx, true
+}
+
+// declarationOperator reads an infix operator after a head's left operand.
+func declarationOperator(source []byte, tokens []Token, i int) (string, int, bool) {
+	if i >= len(tokens) {
+		return "", i, false
+	}
+	t := tokens[i]
+	switch t.Kind {
+	case TokIdent:
+		switch TokenText(source, t) {
+		case "and", "or", "in":
+		default:
+			return "", i, false
+		}
+	case TokOther, TokPipe:
+	default:
+		return "", i, false
+	}
+	end := i + 1
+	if t.Kind == TokOther {
+		for end < len(tokens) && tokens[end].Kind == TokOther && tokens[end].Start == tokens[end-1].End {
+			end++
+		}
+	}
+	op := string(source[t.Start:tokens[end-1].End])
+	switch op {
+	case "+", "-":
+		if i > 0 && tokens[i-1].End < t.Start && end < len(tokens) && tokens[end].Start == t.End {
+			return "", i, false
+		}
+	case "~>>", "<<~", "<~>", "<~", "~>", "<<<", ">>>", "^^^", "&&&", "|||", "|>", "<|>", "++", "--", "+++", "---", "<>", "*", "/", "**", "==", "!=", "===", "!==", "<", ">", "<=", ">=", "=~", "&&", "||", "and", "or", "in", "..", "//", "|":
+	default:
+		return "", i, false
+	}
+	return op, end, true
 }
 
 // IsStatementBoundaryToken reports whether kind starts a new statement or closes
@@ -50,10 +111,16 @@ func IsStatementBoundaryToken(kind TokenKind) bool {
 	return false
 }
 
-// ScanFunctionHeadEnd finds the block's `do`, the comma before keyword options
-// such as `do:`, or the end of a bodyless head. Start after the `def` or after
-// parsed parameters. Indexing can reuse its parameter scan and stop at the head.
+func isSemicolon(source []byte, t Token) bool {
+	return t.Kind == TokOther && t.End == t.Start+1 && source[t.Start] == ';'
+}
+
+// ScanFunctionHeadEnd finds the block's `do`, the comma before `do:`, or the
+// end of a bodyless head. Start after the `def` or after parsed parameters.
 func ScanFunctionHeadEnd(source []byte, tokens []Token, from int) int {
+	if from > 0 && from < len(tokens) && isDefinitionToken(tokens[from-1].Kind) && tokens[from].Kind == TokOpenParen {
+		from++
+	}
 	return scanDeclarationHeadEnd(source, tokens, from, false)
 }
 
@@ -75,7 +142,11 @@ func scanDeclarationHeadEnd(source []byte, tokens []Token, from int, moduleOptio
 				return w.Pos()
 			}
 		case TokComma:
-			if w.AtBalancedPoint() && (!moduleOptions || InlineDeclarationBodyStart(source, tokens, w.Pos()) >= 0) {
+			if w.AtBalancedPoint() && InlineDeclarationBodyStart(source, tokens, w.Pos()) >= 0 {
+				return w.Pos()
+			}
+		case TokOther:
+			if w.AtBalancedPoint() && w.CurrentText() == ";" {
 				return w.Pos()
 			}
 		case TokWhen:
@@ -84,6 +155,7 @@ func scanDeclarationHeadEnd(source []byte, tokens []Token, from int, moduleOptio
 			if w.AtBalancedPoint() {
 				next := NextSigToken(tokens, w.N, w.Pos()+1)
 				continued := next < w.N && (tokens[next].Kind == TokDo || tokens[next].Kind == TokWhen ||
+					last >= 0 && (tokens[last].Kind == TokComma || tokens[last].Kind == TokColon) ||
 					(guard || moduleOptions) && declarationExpressionContinues(source, tokens, last, next))
 				if !continued {
 					return w.Pos()
@@ -203,9 +275,24 @@ func declarationExpressionContinues(source []byte, tokens []Token, last, next in
 		}
 	}
 	tok := tokens[next]
+	if tok.Kind == TokDot {
+		return true
+	}
+	if tok.Kind == TokIdent && TokenText(source, tok) == "not" {
+		return next+1 < len(tokens) && tokens[next+1].Kind == TokIdent && TokenText(source, tokens[next+1]) == "in"
+	}
 	if tok.Kind == TokOther {
 		switch TokenText(source, tok) {
-		case "+", "-", "!", "^", ";":
+		// The tokenizer emits these operators one byte at a time.
+		case "+", "-", "&":
+			return tok.End < len(source) && source[tok.End] == source[tok.Start]
+		case "!":
+			return tok.End < len(source) && source[tok.End] == '='
+		case "~":
+			return !bytes.HasPrefix(source[tok.Start:], []byte("~~~"))
+		case "^":
+			return bytes.HasPrefix(source[tok.Start:], []byte("^^^"))
+		case ";":
 			return false
 		}
 	}
@@ -218,6 +305,11 @@ func ScanQuoteHead(source []byte, tokens []Token, from int) int {
 	w := NewTokenWalker(source, tokens)
 	w.SetPos(from)
 	last := TokEOF
+	argDepth := 0
+	if from < w.N && tokens[from].Kind == TokOpenParen {
+		argDepth = 1
+	}
+	optionDepth := argDepth
 	for ; w.More(); w.Advance() {
 		kind := w.CurrentKind()
 		switch kind {
@@ -225,11 +317,23 @@ func ScanQuoteHead(source []byte, tokens []Token, from int) int {
 			if w.AtBalancedPoint() {
 				return w.Pos()
 			}
+		case TokOpenBracket:
+			// An explicit keyword list can itself be an argument to quote.
+			if w.Depth() == argDepth && (w.Pos() == from || last == TokOpenParen || last == TokComma) {
+				optionDepth = argDepth + 1
+			}
 		case TokIdent:
-			if w.PeekKind(1) == TokColon && w.CurrentText() == "do" {
+			if w.Depth() == optionDepth && w.BlockDepth() == 0 && w.PeekKind(1) == TokColon && w.CurrentText() == "do" {
 				return w.Pos()
 			}
+		case TokOther:
+			if w.AtBalancedPoint() && w.CurrentText() == ";" {
+				return -1
+			}
 		case TokCloseParen, TokCloseBracket, TokCloseBrace, TokCloseAngle:
+			if kind == TokCloseBracket && w.Depth() == argDepth+1 {
+				optionDepth = argDepth
+			}
 			if w.Depth() == 0 {
 				return -1
 			}

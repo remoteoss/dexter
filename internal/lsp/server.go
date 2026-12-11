@@ -5911,6 +5911,10 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 			if k == parser.TokComment {
 				continue
 			}
+			if len(moduleStack) > 0 && moduleStack[len(moduleStack)-1].end > 0 &&
+				(k == parser.TokOpenParen || k == parser.TokColon || k == parser.TokOther && tokText(tokens[j]) == ";") {
+				return true
+			}
 			if tokens[j].Line == tokLine {
 				return false
 			}
@@ -5921,6 +5925,9 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 
 	for i := 0; i < n; i++ {
 		tok := tokens[i]
+		for len(moduleStack) > 0 && moduleStack[len(moduleStack)-1].end > 0 && i >= moduleStack[len(moduleStack)-1].end {
+			moduleStack = moduleStack[:len(moduleStack)-1]
+		}
 		if len(funcStack) > 0 {
 			if end := funcStack[len(funcStack)-1].end; end > 0 && i >= end {
 				funcStack = funcStack[:len(funcStack)-1]
@@ -5978,9 +5985,10 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 			headEnd := parser.ScanModuleHeadEnd(source, tokens, afterName)
 			hasDoBlock := headEnd < n && tokens[headEnd].Kind == parser.TokDo
 			rangeEnd := protocol.Position{Line: uint32(lastLine), Character: 0}
+			var start, end int
 			if !hasDoBlock {
-				_, end := parser.ScanDeclarationBody(source, tokens, headEnd)
-				endLine := tokens[end-1].Line - 1
+				start, end = parser.ScanDeclarationBody(source, tokens, headEnd)
+				endLine := tokens[end-1].EndLine(source) - 1
 				rangeEnd = s.outPos(lines, endLine, lineEndChar(endLine))
 				i = end - 1
 			}
@@ -6010,6 +6018,9 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 				depth++
 				moduleStack = append(moduleStack, blockFrame{name: fullName, depth: depth, entryIdx: entryIdx})
 				i = headEnd
+			} else if start < end {
+				moduleStack = append(moduleStack, blockFrame{name: fullName, depth: -1, entryIdx: entryIdx, end: end})
+				i = start - 1
 			}
 
 		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
@@ -6029,11 +6040,7 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 				continue
 			}
 			nameCol := tokCol(tokens[j])
-			headFrom := j + 1
-			arity := 0
-			if start := nextSig(headFrom); start < n && tokens[start].Kind == parser.TokOpenParen {
-				arity, _, _, headFrom = parser.CollectParams(source, tokens, n, start)
-			}
+			arity, _, _, headFrom := parser.CollectDeclarationParams(source, tokens, n, j+1)
 			nameWithArity := fmt.Sprintf("%s/%d", funcName, arity)
 
 			headEnd := parser.ScanFunctionHeadEnd(source, tokens, headFrom)
@@ -6046,7 +6053,7 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 			} else {
 				bodyStart, bodyEnd = parser.ScanDeclarationBody(source, tokens, headEnd)
 				if bodyEnd > i {
-					endLine := tokens[bodyEnd-1].Line - 1
+					endLine := tokens[bodyEnd-1].EndLine(source) - 1
 					rangeEnd = s.outPos(lines, endLine, lineEndChar(endLine))
 				}
 			}
@@ -8527,7 +8534,7 @@ func aliasesInBodyScope(tf *TokenizedFile, line int) map[string]string {
 	next := 0
 	for _, b := range spans {
 		end := min(b[1], len(tf.tokens))
-		if tf.tokens[b[0]].Line <= line && line <= tf.tokens[end-1].Line {
+		if tf.tokens[b[0]].Line <= line && line <= tf.tokens[end-1].EndLine(tf.source) {
 			continue // the body that holds the line
 		}
 		tokens = append(tokens, tf.tokens[next:b[0]]...)

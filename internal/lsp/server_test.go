@@ -8594,3 +8594,19 @@ func TestDocumentWarmUpIsWaitedForAtClose(t *testing.T) {
 		t.Fatal("the workspace close did not return after the warm-up ended")
 	}
 }
+
+func TestDocumentSymbolInlineModuleMembers(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+	const uri = "file:///test/inline.ex"
+	const content = "defmodule MyApp.Worker do\n  defmodule Inner, do: (def value(), do: 1)\n  def sum left, right do\n    left + right\n  end\nend"
+	server.docs.Set(uri, content)
+	symbols := documentSymbols(t, server, uri)
+	if len(symbols) != 1 {
+		t.Fatal(symbols)
+	}
+	inner := findSymbol(symbols[0].Children, "Inner")
+	if inner == nil || findSymbol(inner.Children, "value/0") == nil || findSymbol(symbols[0].Children, "sum/2") == nil {
+		t.Fatalf("unexpected document symbols: %+v", symbols)
+	}
+}

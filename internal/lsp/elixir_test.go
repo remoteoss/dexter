@@ -3599,6 +3599,19 @@ func TestModuleScopeConsistency(t *testing.T) {
 		wantOuterAlias string // alias only visible in outer
 	}{
 		{
+			name: "inline module",
+			text: `defmodule MyApp.Outer do
+  alias MyApp.OuterOnly
+  defmodule Inner, do: (
+    alias MyApp.InnerOnly
+    def run, do: :ok
+  )
+  def call, do: :ok
+end`,
+			innerLine: 4, outerLine: 6, wantInnerMod: "MyApp.Outer.Inner", wantOuterMod: "MyApp.Outer",
+			wantInnerAlias: "InnerOnly", wantOuterAlias: "OuterOnly",
+		},
+		{
 			name: "nested modules basic",
 			text: `defmodule MyApp.Outer do
   alias MyApp.OuterOnly
@@ -3930,5 +3943,21 @@ end`
 	_, _, body.transUses, _, _, _, _, _, body.optUses = parseUsingBodyDetailed(text)
 	if !slices.Contains(body.graphUses(), "PL.Second") || !slices.Contains(body.graphUses(), "PL.Wrapper") {
 		t.Errorf("graphUses = %v, want PL.Wrapper and PL.Second", body.graphUses())
+	}
+}
+
+func TestHelperQuoteDeclarationBoundaries(t *testing.T) {
+	for _, tc := range []struct{ name, head, quote string }{
+		{"unparenthesized parameters", "defp build a, b do", "quote do"},
+		{"keyword parameter", "defp build a, key: b do", "quote do"},
+		{"nested do option", "defp build() do", "quote bind_quoted: [opts: [do: :ok]] do"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := []string{"defmodule MyApp.Builder do", tc.head, tc.quote, "import MyApp.Shared", "end", "end", "end"}
+			imports, _, _, _, _ := parseHelperQuoteBlock(lines, "build", nil)
+			if !slices.Equal(imports, []string{"MyApp.Shared"}) {
+				t.Errorf("helper imports = %v, want MyApp.Shared", imports)
+			}
+		})
 	}
 }

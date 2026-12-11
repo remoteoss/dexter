@@ -499,12 +499,11 @@ func tokenArity(src []byte, toks []parser.Token, i int) (lo, hi int, known bool)
 		}
 		return 0, 0, false
 	}
-	if j >= len(toks) || toks[j].Kind != parser.TokOpenParen {
-		return 0, 0, true
+	if toks[prev].Kind == parser.TokAttrSpec || toks[prev].Kind == parser.TokAttrCallback {
+		n, defaults, _, _ := parser.CollectParams(src, toks, len(toks), j)
+		return n - defaults, n, true
 	}
-	// A head: its parameters, with default arguments a range, counted as
-	// the index counts them.
-	n, defaults, _, _ := parser.CollectParams(src, toks, len(toks), j)
+	n, defaults, _, _ := parser.CollectDeclarationParams(src, toks, len(toks), j)
 	return n - defaults, n, true
 }
 

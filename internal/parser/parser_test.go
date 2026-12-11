@@ -4579,3 +4579,75 @@ func TestParseText_DefaultWithBlockArity(t *testing.T) {
 		t.Errorf("got %v, want only %v", got, want)
 	}
 }
+
+func TestCompilerDeclarationAritiesAndInlineModules(t *testing.T) {
+	defs, _, err := ParseText("worker.ex", `defmodule MyApp.Worker do
+  def sum left, right do
+    left + right
+  end
+  def transform value, opts \\ [] do
+    {value, opts}
+  end
+  defmodule Inner, do: (def value(), do: 1; def other(), do: 2)
+  defdelegate ready, to: MyApp.Service
+  def after_inner(), do: :ok
+end`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, d := range defs {
+		if d.Function != "" {
+			got = append(got, fmt.Sprintf("%s.%s/%d", d.Module, d.Function, d.Arity))
+		}
+	}
+	want := []string{"MyApp.Worker.sum/2", "MyApp.Worker.transform/1", "MyApp.Worker.transform/2", "MyApp.Worker.Inner.value/0", "MyApp.Worker.Inner.other/0", "MyApp.Worker.ready/0", "MyApp.Worker.after_inner/0"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("indexed functions = %v, want %v", got, want)
+	}
+}
+
+func TestParseTextPartialInlineModule(t *testing.T) {
+	const source = "defmodule MyApp.Worker, do: (\n  def\n    value(x), do: x\n)"
+	for end := 0; end <= len(source); end++ {
+		if _, _, err := ParseText("worker.ex", source[:end]); err != nil {
+			t.Fatalf("at byte %d: %v", end, err)
+		}
+	}
+}
+
+func TestAlternativeDefinitionHeads(t *testing.T) {
+	defs, _, err := ParseText("sample.ex", `defmodule MyApp.Worker do
+  def left ~>> right, do: left + right
+  def(sum(a, b), do: a + b)
+  def unquote(:fixed)(x), do: x
+end`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, d := range defs {
+		if d.Function != "" {
+			got = append(got, fmt.Sprintf("%s/%d", d.Function, d.Arity))
+		}
+	}
+	if !reflect.DeepEqual(got, []string{"~>>/2", "sum/2", "fixed/1"}) {
+		t.Errorf("indexed definitions = %v", got)
+	}
+}
+
+func TestSplitRemoteCallArity(t *testing.T) {
+	defs, refs, err := ParseText("sample.ex", `defmodule MyApp.Worker do
+  def format(value), do: value |> MyApp.Target
+    .format()
+end`)
+	if err != nil || len(defs) != 2 {
+		t.Fatalf("defs=%v err=%v", defs, err)
+	}
+	for _, r := range refs {
+		if r.Module == "MyApp.Target" && r.Function == "format" && r.Arity == 1 && r.Line == 3 {
+			return
+		}
+	}
+	t.Fatalf("missing piped format/1 on line 3: %+v", refs)
+}

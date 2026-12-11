@@ -47,6 +47,7 @@ func TestScanFunctionHeadEnd(t *testing.T) {
 		{"trailing guard operator", "def run(x) when is_integer(x) and\n    x > 0 do\n  x\nend", TokDo, 2},
 		{"leading guard operator", "def run(x) when is_integer(x)\n    and x > 0, do: x", TokComma, 2},
 		{"split do", "def run(x)\n  do\n  x\nend", TokDo, 2},
+		{"semicolon after bodyless head", "def run(x); def run(x) do\n x\nend", TokOther, 1},
 		{"bodyless head", "def run(x \\\\ 0)\nif true do\n  def run(x), do: x\nend", TokEOL, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -456,5 +457,41 @@ func TestStaticDeclarationName(t *testing.T) {
 				t.Fatalf("StaticDeclarationName() = (%q, %v), want (%q, %v)", got, ok, tt.want, tt.ok)
 			}
 		})
+	}
+}
+
+func TestDeclarationLeadingBinaryOperator(t *testing.T) {
+	for _, op := range []string{"++", "--", "!=", "&&", "^^^"} {
+		source := []byte("def run(a, b), do: a\n  " + op + " b\n")
+		tokens := Tokenize(source)
+		head := ScanFunctionHeadEnd(source, tokens, 1)
+		_, end := ScanDeclarationBody(source, tokens, head)
+		if tokens[end-1].Line != 2 {
+			t.Errorf("body with %s ends on line %d, want 2", op, tokens[end-1].Line)
+		}
+	}
+}
+
+func TestScanQuoteHeadBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		want   TokenKind
+	}{
+		{"quote(do: :ok)", TokIdent},
+		{"quote([do: :ok])", TokIdent},
+		{"quote([context: Elixir], [do: :ok])", TokIdent},
+		{"quote(bind_quoted: [a: [do: :ok]]) do\n :ok\nend", TokDo},
+		{"quote(opts); if true do\n :ok\nend", TokEOF},
+	} {
+		source := []byte(tc.source)
+		tokens := Tokenize(source)
+		do := ScanQuoteHead(source, tokens, 1)
+		got := TokEOF
+		if do >= 0 {
+			got = tokens[do].Kind
+		}
+		if got != tc.want {
+			t.Errorf("%q opener = %v, want %v", tc.source, got, tc.want)
+		}
 	}
 }

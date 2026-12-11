@@ -170,7 +170,7 @@ func scanCallerSpans(source []byte) *fileCallers {
 		if j > n {
 			j = n
 		}
-		return tokens[j-1].Line
+		return tokens[j-1].EndLine(source)
 	}
 	for i := 0; i < n; i++ {
 		tok := tokens[i]
@@ -310,7 +310,7 @@ func (s *Server) CalleesOf(module, function string) ([]Callee, error) {
 		bodyFrom, end := parser.ScanDeclarationBody(fi.tf.source, tokens, headEnd)
 		endLine := d.Line
 		if end > start && end <= n {
-			endLine = tokens[end-1].Line
+			endLine = tokens[end-1].EndLine(fi.tf.source)
 		}
 
 		// Qualified calls (and the calls the parser resolved through imports)
