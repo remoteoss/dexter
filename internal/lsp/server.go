@@ -3869,15 +3869,12 @@ func (s *Server) unknownChainCanInject(name string) bool {
 // moduleUseCalls are the `use` calls of module in its file: a file can hold
 // several modules, each with its own uses.
 func moduleUseCalls(fileText, module string) []UseCall {
-	calls := ExtractModuleUsesWithOpts(fileText, ExtractAliases(fileText))
-	if len(calls) == 0 {
-		return calls
-	}
-	source := []byte(fileText)
-	tokens := parser.Tokenize(source)
+	tf := NewTokenizedFile(fileText)
+	calls := tf.moduleUses()
+	owners := newModuleWalker(tf.source, tf.tokens)
 	kept := calls[:0]
 	for _, c := range calls {
-		if c.line == 0 || extractEnclosingModuleFromTokens(source, tokens, c.line-1) == module {
+		if c.line == 0 || owners.atLine(c.line) == module {
 			kept = append(kept, c)
 		}
 	}
@@ -5126,7 +5123,7 @@ func (s *Server) resolveBareFunctionModuleWithOrigin(filePath, text string, tf *
 
 	// Use chains — use opts-aware resolution so `import unquote(mod)` patterns
 	// resolve to the consumer-provided module rather than always using the default.
-	useCalls := usesVisibleAt(tf.source, tf.tokens, tf.ExtractUsesWithOpts(aliases), lineNum+1)
+	useCalls := tf.usesVisibleAt(aliases, lineNum+1)
 	for i := len(useCalls) - 1; i >= 0; i-- {
 		uc := useCalls[i]
 		if mod := s.resolveModuleViaUseChainFor(uc.Module, functionName, uc.dispatchAtom(), uc.Opts, map[string]bool{}); mod != "" {

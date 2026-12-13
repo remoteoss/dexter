@@ -29,7 +29,10 @@ type TokenizedFile struct {
 
 // NewTokenizedFile tokenizes the text once for reuse across multiple queries.
 func NewTokenizedFile(text string) *TokenizedFile {
-	source := []byte(text)
+	return newTokenizedFileBytes([]byte(text))
+}
+
+func newTokenizedFileBytes(source []byte) *TokenizedFile {
 	result := parser.TokenizeFull(source)
 	return &TokenizedFile{
 		source:      source,
@@ -1859,49 +1862,21 @@ func ExtractUsesWithOpts(text string, aliases map[string]string) []UseCall {
 // for the caller, not a use by the module whose file holds it, so a question
 // about what a module itself uses must not see it.
 func ExtractModuleUsesWithOpts(text string, aliases map[string]string) []UseCall {
-	source := []byte(text)
-	tokens := parser.Tokenize(source)
-	calls := extractUsesWithOptsFromTokens(source, tokens, aliases)
-	if len(calls) == 0 {
-		return calls
-	}
-	// A use before the first definition is at module level; the usual file
-	// has only those and needs no scan of its function bodies.
-	firstDef := len(tokens)
-	for i, t := range tokens {
-		if t.Kind == parser.TokDef || t.Kind == parser.TokDefp || t.Kind == parser.TokDefmacro || t.Kind == parser.TokDefmacrop {
-			firstDef = i
-			break
-		}
-	}
-	if calls[len(calls)-1].token < firstDef {
-		return calls
-	}
-	bodies := functionBodySpans(source, tokens)
-	if len(bodies) == 0 {
-		return calls
-	}
-	kept := calls[:0]
-	for _, c := range calls {
-		inside := false
-		for _, b := range bodies {
-			if c.token > b[0] && c.token < b[1] {
-				inside = true
-				break
-			}
-		}
-		if !inside {
-			kept = append(kept, c)
-		}
-	}
-	return kept
+	return NewTokenizedFile(text).usesVisibleAt(aliases, 0)
+}
+
+func (tf *TokenizedFile) moduleUses() []UseCall {
+	return tf.usesVisibleAt(tf.ExtractAliases(), 0)
 }
 
 // usesVisibleAt keeps the use calls whose functions code at the 1-based line
 // can call: a use at module level, and a use in the function body that holds
 // the line. A use in a body (the quote of __using__ or of a helper) is code
 // for the module that calls the macro, and reaches only that quote.
-func usesVisibleAt(source []byte, tokens []parser.Token, calls []UseCall, line int) []UseCall {
+// A zero line selects only module-level uses.
+func (tf *TokenizedFile) usesVisibleAt(aliases map[string]string, line int) []UseCall {
+	calls := tf.ExtractUsesWithOpts(aliases)
+	tokens := tf.tokens
 	if len(calls) == 0 {
 		return calls
 	}
@@ -1916,25 +1891,21 @@ func usesVisibleAt(source []byte, tokens []parser.Token, calls []UseCall, line i
 	if calls[len(calls)-1].token < firstDef {
 		return calls
 	}
-	bodies := functionBodySpans(source, tokens)
-	lineOf := func(i int) int {
-		if i >= len(tokens) {
-			i = len(tokens) - 1
-		}
-		return tokens[i].Line
-	}
-	kept := make([]UseCall, 0, len(calls))
+	bodies := functionBodySpans(tf.source, tokens)
+	// Both lists are in source order and the outermost spans are disjoint.
+	// The calls are freshly extracted, so we can filter them in place.
+	kept := calls[:0]
 	for _, c := range calls {
-		visible := true
-		for _, b := range bodies {
-			if c.token > b[0] && c.token < b[1] {
-				visible = line >= lineOf(b[0]) && line <= lineOf(b[1]-1)
-				break
+		for len(bodies) > 0 && bodies[0][1] <= c.token {
+			bodies = bodies[1:]
+		}
+		if len(bodies) > 0 && c.token > bodies[0][0] {
+			body := bodies[0]
+			if line == 0 || line < tokens[body[0]].Line || line > tokens[body[1]-1].Line {
+				continue
 			}
 		}
-		if c.token == 0 || visible {
-			kept = append(kept, c)
-		}
+		kept = append(kept, c)
 	}
 	return kept
 }

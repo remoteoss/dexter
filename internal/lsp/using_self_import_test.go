@@ -12,6 +12,65 @@ import (
 	"github.com/remoteoss/dexter/internal/parser"
 )
 
+func TestModuleUseCalls_OwnershipAndOptions(t *testing.T) {
+	text := `defmodule MyApp.Worker do
+  alias SharedLib.Provider, as: P
+  use P, adapter: SharedLib.Adapter
+  defmacro __using__(_) do
+    quote do
+      use SharedLib.Injected
+    end
+  end
+  defmodule Inner, do: (use SharedLib.Inner)
+  use SharedLib.Final, :worker
+end
+defmodule MyApp.Other, do: (use SharedLib.Other)`
+	calls := moduleUseCalls(text, "MyApp.Worker")
+	if len(calls) != 2 || calls[0].Module != "SharedLib.Provider" ||
+		calls[0].Opts["adapter"] != "SharedLib.Adapter" ||
+		calls[1].Module != "SharedLib.Final" || calls[1].Which != "worker" {
+		t.Fatalf("worker uses = %+v", calls)
+	}
+	for mod, want := range map[string]string{"MyApp.Worker.Inner": "SharedLib.Inner", "MyApp.Other": "SharedLib.Other"} {
+		if got := moduleUseCalls(text, mod); len(got) != 1 || got[0].Module != want {
+			t.Errorf("%s uses = %+v, want %s", mod, got, want)
+		}
+	}
+}
+
+func TestUsesVisibleAt_SeparateBodies(t *testing.T) {
+	tf := NewTokenizedFile(`defmodule MyApp.Worker do
+  use SharedLib.Common
+  def first do
+    use SharedLib.First
+    run()
+  end
+  def second, do: (use SharedLib.Second; run())
+  use SharedLib.Last
+end`)
+	for line, want := range map[int]string{5: "SharedLib.First", 7: "SharedLib.Second"} {
+		got := tf.usesVisibleAt(nil, line)
+		if len(got) != 3 || got[0].Module != "SharedLib.Common" || got[1].Module != want || got[2].Module != "SharedLib.Last" {
+			t.Errorf("line %d: uses = %+v", line, got)
+		}
+	}
+}
+
+func BenchmarkModuleUseCalls(b *testing.B) {
+	body := strings.Repeat("  def run(x) when is_list(x), do: Enum.reverse(x)\n", 100)
+	for _, tc := range []struct{ name, uses string }{
+		{"None", ""}, {"One", "  use SharedLib.Provider\n"},
+	} {
+		text := "defmodule MyApp.Worker do\n" + tc.uses + body + "end\n"
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				moduleUseCalls(text, "MyApp.Worker")
+			}
+		})
+	}
+}
+
 // `import unquote(__MODULE__)` in a __using__ quote imports the module that
 // defines __using__ (unquote evaluates __MODULE__ where the macro is
 // defined): a module that uses it calls its functions unqualified. The same
