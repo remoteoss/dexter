@@ -56,7 +56,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	// defexception, and a defmodule or defimpl in a quote.
 	// macroBodies holds the depth inside each open do-block of a function body,
 	// innermost last. quoteDepth is the depth inside an open `quote do` block
-	// in one, or zero. quoteLine is the line of an inline `quote do:`.
+	// or zero. An inline quote lasts through its complete expression.
 	// A body is a macro's when its function is a defmacro or defmacrop other
 	// than __using__: a `use` in its quote runs in the caller, while one in a
 	// __using__ or helper quote is a link that the use chain follows.
@@ -73,40 +73,57 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		filters   map[string]importFilter
 	}
 	var macroBodies []functionBody
-	quoteDepth, quoteLine := 0, 0
+	quoteDepth, quoteLine, quoteEnd := 0, 0, 0
 	// quoteInMacro is whether the open quote is in a macro's body.
 	quoteInMacro := false
 	// An inline body can start with a quote on a separate line from its head.
 	inlineBodyStart, inlineMacro := -1, false
 	inQuote := func(line int) bool {
-		return (quoteDepth > 0 && depth >= quoteDepth) || (quoteLine != 0 && quoteLine == line)
+		return (quoteDepth > 0 && depth >= quoteDepth) || (quoteEnd != 0 && line >= quoteLine)
 	}
 	// quoteInjectors and quoteFilters are the injectors and import filters
 	// before the open quote block: an import or use in a quote is code for
 	// the caller, so it applies to the quote only and ends with it.
+	var quoteAliases map[string]string
 	var quoteInjectors map[string]bool
 	var quoteFilters map[string]importFilter
-	markQuote := func(at, depthAt int, macro bool) {
+	// Both the ordinary walk and the line reader (declaration heads and
+	// module attributes) must recognize a quote before entering its body.
+	markQuote := func(at int) {
+		if quoteDepth != 0 || quoteEnd != 0 || TokenText(source, tokens[at]) != "quote" || FollowsDot(tokens, at) {
+			return
+		}
 		do := ScanQuoteHead(source, tokens, at+1)
 		if do < 0 {
 			return
 		}
-		quoteInMacro = macro
+		// At module level a stored quote does not inject into the provider.
+		quoteInMacro = true
+		if at == inlineBodyStart {
+			quoteInMacro = inlineMacro
+		} else if len(macroBodies) > 0 {
+			quoteInMacro = macroBodies[len(macroBodies)-1].macro
+		}
 		if tokens[do].Kind == TokDo {
 			// The do is counted when the walk reaches it.
-			quoteDepth = depthAt + 1
-			quoteInjectors, quoteFilters = copyBoolMap(injectors), copyImportFilters(importFilters)
+			quoteDepth = depth + 1
 		} else {
-			quoteLine = tokens[do].Line
+			quoteLine, quoteEnd = tokens[do].Line, inlineQuoteEnd(source, tokens, do)
+		}
+	}
+	leaveQuote := func() {
+		quoteDepth, quoteEnd = 0, 0
+		if quoteAliases != nil {
+			aliases, quoteAliases = quoteAliases, nil
+		}
+		if quoteInjectors != nil {
+			injectors, importFilters = quoteInjectors, quoteFilters
+			quoteInjectors, quoteFilters = nil, nil
 		}
 	}
 	leaveBlocks := func() {
 		if quoteDepth > depth {
-			quoteDepth = 0
-			if quoteInjectors != nil {
-				injectors, importFilters = quoteInjectors, quoteFilters
-				quoteInjectors, quoteFilters = nil, nil
-			}
+			leaveQuote()
 		}
 		for len(macroBodies) > 0 && macroBodies[len(macroBodies)-1].depth > depth {
 			if b := macroBodies[len(macroBodies)-1]; b.saved {
@@ -115,9 +132,20 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			macroBodies = macroBodies[:len(macroBodies)-1]
 		}
 	}
-	// saveBodyScope saves the scope of the innermost function body before an
-	// alias or import in it changes the scope.
-	saveBodyScope := func() {
+	// Snapshot only on the first write. A change in a quote belongs to
+	// that quote: saving it as the function's original scope would bring
+	// back quoted imports when the function closes.
+	saveBodyScope := func(kind TokenKind) {
+		if quoteDepth != 0 || quoteEnd != 0 {
+			if kind == TokAlias || kind == TokRequire {
+				if quoteAliases == nil {
+					quoteAliases = copyMap(aliases)
+				}
+			} else if quoteInjectors == nil {
+				quoteInjectors, quoteFilters = copyBoolMap(injectors), copyImportFilters(importFilters)
+			}
+			return
+		}
 		if len(macroBodies) == 0 {
 			return
 		}
@@ -393,9 +421,13 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 
 	// trackLineDepth scans tokens[lineStart:lineEnd] for TokDo/TokFn/TokEnd
 	// and updates depth accordingly. TokEnd also checks for module stack pops.
-	trackLineDepth := func(lineStart, lineEnd int) {
+	trackLineDepth := func(lineStart, lineEnd, from int) {
 		for j := lineStart; j < lineEnd; j++ {
 			switch tokens[j].Kind {
+			case TokIdent:
+				if j >= from && tokens[j].End-tokens[j].Start == 5 {
+					markQuote(j)
+				}
 			case TokDo, TokFn:
 				TrackBlockDepth(tokens[j].Kind, &depth)
 			case TokEnd:
@@ -416,6 +448,9 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	// Main token walker
 	i := 0
 	for i < n || len(inlineScopes) > 0 {
+		if quoteEnd != 0 && i >= quoteEnd {
+			leaveQuote()
+		}
 		if i >= n {
 			scope := inlineScopes[len(inlineScopes)-1]
 			inlineScopes = inlineScopes[:len(inlineScopes)-1]
@@ -511,9 +546,6 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 					delegateTo, delegateAs = scanDelegateOpts(headFrom)
 				}
 
-				// Decided before the head is scanned below, which can mark a
-				// quote on this same line (`defmacro m, do: quote do: ...`).
-				insideQuote := inQuote(defLine)
 				if kind == "def" || kind == "defp" || kind == "defmacro" || kind == "defmacrop" {
 					macro := (kind == "defmacro" || kind == "defmacrop") && funcName != "__using__"
 					headEnd := ScanFunctionHeadEnd(source, tokens, headFrom)
@@ -523,28 +555,8 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 					} else {
 						inlineBodyStart, inlineMacro = InlineDeclarationBodyStart(source, tokens, headEnd), macro
 					}
-					// The walk below takes the rest of this line, so a quote on
-					// it (`, do: quote do`) is found here.
-					if quoteDepth == 0 {
-						lineDepth := depth
-						for k := headFrom; k < n && tokens[k].Kind != TokEOL && tokens[k].Kind != TokEOF; k++ {
-							switch tokens[k].Kind {
-							case TokDo, TokFn:
-								lineDepth++
-							case TokEnd:
-								lineDepth--
-							case TokIdent:
-								if tokens[k].End-tokens[k].Start == 5 && string(source[tokens[k].Start:tokens[k].End]) == "quote" {
-									markQuote(k, lineDepth, macro)
-								}
-							}
-							if quoteDepth != 0 || quoteLine == defLine {
-								break
-							}
-						}
-					}
 				}
-				if insideQuote {
+				if inQuote(defLine) {
 					i = j
 					goto extractRefsForLine
 				}
@@ -587,7 +599,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			goto extractRefsForLine
 
 		case TokAlias:
-			saveBodyScope()
+			saveBodyScope(tok.Kind)
 			aliasLine := tok.Line
 			i++
 			j := nextSig(i)
@@ -635,7 +647,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			continue
 
 		case TokImport:
-			saveBodyScope()
+			saveBodyScope(tok.Kind)
 			importLine := tok.Line
 			i++
 			j := nextSig(i)
@@ -686,6 +698,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 						// the module, but this module does not use it.
 						refs = append(refs, Reference{Module: resolved, Line: useLine, FilePath: path, Kind: "quoted_use"})
 					} else {
+						saveBodyScope(tok.Kind)
 						refs = append(refs, Reference{Module: resolved, Line: useLine, FilePath: path, Kind: "use"})
 						injectors[resolved] = true
 						// What a __using__ imports is not known here.
@@ -711,6 +724,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			if asName, nextPos, ok := ScanKeywordOptionValue(source, tokens, n, k, "as"); ok {
 				resolved := ResolveModuleRef(modName, aliases, cm)
 				if resolved != "" {
+					saveBodyScope(tok.Kind)
 					aliases[asName] = resolved
 					refs = append(refs, Reference{Module: resolved, Line: requireLine, FilePath: path, Kind: "require"})
 				}
@@ -946,12 +960,8 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				i++
 				continue
 			}
-			if quoteDepth == 0 && tok.End-tok.Start == 5 && string(source[tok.Start:tok.End]) == "quote" {
-				if i == inlineBodyStart {
-					markQuote(i, depth, inlineMacro)
-				} else if len(macroBodies) > 0 {
-					markQuote(i, depth, macroBodies[len(macroBodies)-1].macro)
-				}
+			if tok.End-tok.Start == 5 {
+				markQuote(i)
 			}
 			if len(injectors) > 0 {
 				isStatementStart := i == 0 || tokens[i-1].Kind == TokEOL || tokens[i-1].Kind == TokComment
@@ -1052,7 +1062,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			}
 			// Track depth changes (TokDo/TokFn/TokEnd) on this line so that
 			// def/defp/case/fn blocks that open here are properly counted.
-			trackLineDepth(lineStart, lineEnd)
+			trackLineDepth(lineStart, lineEnd, i)
 
 			extractModuleRefs(lineStart, lineEnd)
 

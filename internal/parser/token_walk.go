@@ -361,6 +361,24 @@ func ScanQuoteHead(source []byte, tokens []Token, from int) int {
 	return -1
 }
 
+// ScanQuoteEnd returns the token after a block or inline quote. As for
+// ScanQuoteHead, from is the token after quote. If there is no body the
+// caller can resume at from.
+func ScanQuoteEnd(source []byte, tokens []Token, from int) int {
+	do := ScanQuoteHead(source, tokens, from)
+	if do < 0 {
+		return from
+	}
+	if tokens[do].Kind == TokDo {
+		return ScanBlockEnd(tokens, do)
+	}
+	return inlineQuoteEnd(source, tokens, do)
+}
+
+func inlineQuoteEnd(source []byte, tokens []Token, do int) int {
+	return scanDeclarationExpressionEnd(source, tokens, NextSigToken(tokens, len(tokens), do+2))
+}
+
 // ScanTypespecEnd returns the first token outside the typespec that starts at
 // start. Typespecs commonly span lines inside brackets, after :: or a comma,
 // and before a trailing `when`; an ordinary newline at depth zero ends them.

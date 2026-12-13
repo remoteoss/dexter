@@ -495,3 +495,20 @@ func TestScanQuoteHeadBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestScanQuoteEnd(t *testing.T) {
+	for _, tc := range []struct{ body, after string }{
+		{"quote do\n  fn -> :ok end\nend", "; next()"},
+		{"quote do: (\n  def run, do: :ok\n)", "\nnext()"},
+		{"quote(do: (\n  use MyApp.Shared\n)", ")\nnext()"},
+		{"quote([do: :ok", "])\nnext()"},
+		{"quote", "(opts); next()"},
+	} {
+		src := []byte(tc.body + tc.after)
+		tokens := Tokenize(src)
+		end := ScanQuoteEnd(src, tokens, 1)
+		if end >= len(tokens) || tokens[end].Start != len(tc.body) {
+			t.Errorf("%q: quote ended at token %d, want byte %d", src, end, len(tc.body))
+		}
+	}
+}

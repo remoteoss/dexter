@@ -4737,3 +4737,69 @@ end`)
 		t.Errorf("calls = %+v, want %+v", got, want)
 	}
 }
+
+func TestQuoteDoesNotDeclareProviderMembers(t *testing.T) {
+	for _, tc := range []struct{ name, open, close string }{
+		{"module attribute", "  @template quote do", "  end"},
+		{"inline quote in macro", "  defmacro build, do: quote(do: (", "  ))"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "defmodule MyApp.Provider do\n" + tc.open + `
+    use MyApp.Hidden
+    defmacro __using__(_), do: :hidden
+    def injected(), do: :hidden
+` + tc.close + `
+  defmacro __using__(_), do: :outer
+  def ordinary(), do: :ok
+end`
+			defs, refs, err := ParseText("provider.ex", src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var lines []int
+			for _, def := range defs {
+				if def.Function != "" && def.Function != "build" {
+					lines = append(lines, def.Line)
+				}
+			}
+			if !reflect.DeepEqual(lines, []int{7, 8}) {
+				t.Errorf("provider member lines = %v, want [7 8]", lines)
+			}
+			for _, ref := range refs {
+				if ref.Kind == "use" && ref.Module == "MyApp.Hidden" {
+					t.Error("quoted use leaked into provider")
+				}
+			}
+		})
+	}
+}
+
+func TestQuoteRestoresProviderScope(t *testing.T) {
+	const src = `defmodule MyApp.Provider do
+  alias MyApp.Shared, as: Service
+  defmacro __using__(_) do
+    quote do
+      use MyApp.Hidden
+      alias MyApp.Hidden, as: Service
+      Service.run()
+    end
+  end
+  def call do
+    Service.run()
+    helper()
+  end
+end`
+	_, refs, err := ParseText("provider.ex", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	for _, ref := range refs {
+		if ref.Function == "run" || ref.Function == "helper" {
+			calls = append(calls, ref.Module+"."+ref.Function)
+		}
+	}
+	if !reflect.DeepEqual(calls, []string{"MyApp.Hidden.run", "MyApp.Shared.run"}) {
+		t.Errorf("calls = %v", calls)
+	}
+}
