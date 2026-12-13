@@ -65,7 +65,7 @@ func ParseFile(path string) ([]Definition, []Reference, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return parseBytes(path, data)
+	return ParseText(path, data)
 }
 
 // ParseText parses Elixir source text and returns definitions and references.
@@ -73,11 +73,7 @@ func ParseFile(path string) ([]Definition, []Reference, error) {
 //
 // A panic in the parser becomes an error for this one file, so that a parser
 // bug on unusual source cannot stop the process that indexes the workspace.
-func ParseText(path, text string) (defs []Definition, refs []Reference, err error) {
-	return parseBytes(path, []byte(text))
-}
-
-func parseBytes(path string, source []byte) (defs []Definition, refs []Reference, err error) {
+func ParseText(path string, source []byte) (defs []Definition, refs []Reference, err error) {
 	defer func() {
 		if value := recover(); value != nil {
 			log.Printf("Error: parser panic on %s: %v\n%s", path, value, debug.Stack())

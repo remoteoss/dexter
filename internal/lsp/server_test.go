@@ -5831,7 +5831,7 @@ end
 	// Simulate an index created before parser-level ref deduplication. Outgoing
 	// call hierarchy should not return the same line range twice.
 	accountsPath := filepath.Join(server.projectRoot, "lib/accounts.ex")
-	defs, refs, err := parser.ParseText(accountsPath, accountsSource)
+	defs, refs, err := parser.ParseText(accountsPath, []byte(accountsSource))
 	if err != nil {
 		t.Fatal(err)
 	}

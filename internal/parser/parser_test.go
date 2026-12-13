@@ -2338,7 +2338,7 @@ func TestParseText_LineContinuation(t *testing.T) {
 	// Use a case where the module name spans the continuation boundary.
 	text := "defmodule MyApp.Foo do\n  alias Some.\\\n    Module\n  def bar, do: Some.Module.call()\nend\n"
 
-	_, refs, err := ParseText("test.ex", text)
+	_, refs, err := ParseText("test.ex", []byte(text))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2848,7 +2848,7 @@ func TestBareMacroCall_NoFalsePositiveAcrossStatements(t *testing.T) {
   end
 end
 `
-	_, refs, _ := ParseText("test.ex", source)
+	_, refs, _ := ParseText("test.ex", []byte(source))
 	for _, r := range refs {
 		if r.Kind == "call" && r.Function == "x" {
 			t.Errorf("false positive: x detected as bare macro call: %+v", r)
@@ -2934,7 +2934,7 @@ func TestBareMacroCall_CommentBetweenArgsAndDo(t *testing.T) {
   end
 end
 `
-	_, refs, _ := ParseText("test.ex", source)
+	_, refs, _ := ParseText("test.ex", []byte(source))
 	found := false
 	for _, r := range refs {
 		if r.Kind == "call" && r.Function == "setup" {
@@ -2962,7 +2962,7 @@ func TestParseEmitsNoDuplicateRefs(t *testing.T) {
   end
 end
 `
-	_, refs, err := ParseText("lib/my_app/reports.ex", src)
+	_, refs, err := ParseText("lib/my_app/reports.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3417,7 +3417,7 @@ func TestParse_AliasOverExistingAlias(t *testing.T) {
     Roles.all()
   end
 end`
-	_, refs, err := ParseText("lib/web.ex", src)
+	_, refs, err := ParseText("lib/web.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3458,7 +3458,7 @@ func TestParse_TypespecRefsGetOwnKind(t *testing.T) {
 
   def go, do: SharedLib.Schema.schema("users")
 end`
-	_, refs, err := ParseText("lib/ecto.ex", src)
+	_, refs, err := ParseText("lib/ecto.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3486,7 +3486,7 @@ func TestParse_TypespecEndsBeforeFollowingExpression(t *testing.T) {
   @spec field(SharedLib.Schema.schema()) :: :ok
   SharedLib.Schema.schema("users")
 end`
-	_, refs, err := ParseText("lib/schema.ex", src)
+	_, refs, err := ParseText("lib/schema.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3523,7 +3523,7 @@ func TestParseText_InterpolatedPredicateNameKeepsRestOfFile(t *testing.T) {
   end
 end
 `
-	defs, refs, err := ParseText("/tmp/migration.ex", src)
+	defs, refs, err := ParseText("/tmp/migration.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3567,7 +3567,7 @@ func TestParseText_InterpolatedUnicodePredicateNameKeepsRestOfFile(t *testing.T)
   def after_interpolation, do: Repo.count(MyApp.Record)
 end
 `
-	defs, refs, err := ParseText("/tmp/validator.ex", src)
+	defs, refs, err := ParseText("/tmp/validator.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3604,7 +3604,7 @@ func TestParseText_CharLiteralInInterpolation(t *testing.T) {
   def run, do: Repo.all(MyApp.Site)
 end
 `
-	_, refs, err := ParseText("/tmp/chars.ex", src)
+	_, refs, err := ParseText("/tmp/chars.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3647,7 +3647,7 @@ func TestParseText_InterpolationRefsAreIndexed(t *testing.T) {
   end
 end
 `
-	_, refs, err := ParseText("/tmp/notifier.ex", src)
+	_, refs, err := ParseText("/tmp/notifier.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3693,7 +3693,7 @@ func TestParseText_LiteralStringTextIsNotAReference(t *testing.T) {
   def documented, do: :ok
 end
 `
-	_, refs, err := ParseText("/tmp/logger.ex", src)
+	_, refs, err := ParseText("/tmp/logger.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3725,7 +3725,7 @@ func TestParseText_InterpolationKeywordsKeepModuleAttribution(t *testing.T) {
   def after_it, do: :ok
 end
 `
-	defs, _, err := ParseText("/tmp/report.ex", src)
+	defs, _, err := ParseText("/tmp/report.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3754,7 +3754,7 @@ func TestParseText_SigilInterpolationRefs(t *testing.T) {
   def joined(a), do: ~s(prefix-#{SharedLib.Fmt.pad(a)})
 end
 `
-	_, refs, err := ParseText("/tmp/matcher.ex", src)
+	_, refs, err := ParseText("/tmp/matcher.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3838,7 +3838,7 @@ func TestParseText_InterpolationEdgeCases(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			src := "defmodule MyApp.Edge do\n  def probe(x) do\n" + tc.body +
 				"\n  end\n\n  def sentinel(y), do: SharedLib.Sentinel.mark(y)\nend\n"
-			defs, refs, err := ParseText("/tmp/edge.ex", src)
+			defs, refs, err := ParseText("/tmp/edge.ex", []byte(src))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -3894,7 +3894,7 @@ func TestParseText_InterpolationLineNumbers(t *testing.T) {
   end
 end
 `
-	_, refs, err := ParseText("/tmp/lines.ex", src)
+	_, refs, err := ParseText("/tmp/lines.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4128,7 +4128,7 @@ end
 // `@behaviour Relation` after `alias Ecto.Changeset.Relation` names the full
 // module: a rename of a callback family finds the implementation through it.
 func TestBehaviourRefResolvesAlias(t *testing.T) {
-	_, refs, err := ParseText("/x.ex", "defmodule MyApp.Embedded do\n  alias __MODULE__\n  alias MyApp.Changeset.Relation\n  @behaviour Relation\nend\n")
+	_, refs, err := ParseText("/x.ex", []byte("defmodule MyApp.Embedded do\n  alias __MODULE__\n  alias MyApp.Changeset.Relation\n  @behaviour Relation\nend\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4241,7 +4241,7 @@ end
 // its ref has its own kind, and the macro's module does not use the module.
 // A `use` in a __using__ quote stays a use: the use chain follows it.
 func TestParseText_QuotedUse(t *testing.T) {
-	_, refs, err := ParseText("x.ex", `defmodule MyApp.Macros do
+	_, refs, err := ParseText("x.ex", []byte(`defmodule MyApp.Macros do
   defmacro my_schema do
     quote do
       use MyApp.Base
@@ -4254,7 +4254,7 @@ func TestParseText_QuotedUse(t *testing.T) {
     end
   end
 end
-`)
+`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4305,7 +4305,7 @@ defmodule Other do
   def go, do: Alpha.foo(2)
 end
 `
-	defs, refs, err := ParseText("/x.ex", src)
+	defs, refs, err := ParseText("/x.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4348,7 +4348,7 @@ func TestParseText_FunctionScopedAliasAndImport(t *testing.T) {
   end
 end
 `
-	_, refs, err := ParseText("/x.ex", src)
+	_, refs, err := ParseText("/x.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4410,7 +4410,7 @@ defmodule Outer.Later do
   def go, do: Deep.Inner.foo()
 end
 `
-	defs, refs, err := ParseText("/x.ex", src)
+	defs, refs, err := ParseText("/x.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4457,7 +4457,7 @@ func TestParseText_ReferenceArity(t *testing.T) {
   end
 end
 `
-	_, refs, err := ParseText("/x.ex", src)
+	_, refs, err := ParseText("/x.ex", []byte(src))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4482,7 +4482,7 @@ end
 
 // Trailing keyword pairs in a head are one parameter, as in a call.
 func TestParseText_KeywordHeadArity(t *testing.T) {
-	defs, _, err := ParseText("/x.ex", "defmodule K do\n  def f(a, b: 1, c: 2), do: a\n  def g(b: 1), do: 1\n  def h(a, opts \\\\ [b: 1]), do: {a, opts}\n  def k(\n        a,\n        b: 1,\n      ), do: a\nend\n")
+	defs, _, err := ParseText("/x.ex", []byte("defmodule K do\n  def f(a, b: 1, c: 2), do: a\n  def g(b: 1), do: 1\n  def h(a, opts \\\\ [b: 1]), do: {a, opts}\n  def k(\n        a,\n        b: 1,\n      ), do: a\nend\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4505,7 +4505,7 @@ func TestParseText_KeywordHeadArity(t *testing.T) {
 // The commas of a default `fn ... end` or `do ... end` are not between
 // parameters.
 func TestParseText_DefaultWithBlockArity(t *testing.T) {
-	defs, _, err := ParseText("/x.ex", "defmodule K do\n  def f(a, sorter \\\\ fn x, y -> x <= y end), do: {a, sorter}\n  def g(a, b \\\\ if(true, do: 1, else: 2), c \\\\ if true do 1 else 2 end), do: {a, b, c}\n  def h(list, fun \\\\ fn\n        x, y -> {x, y}\n      end), do: {list, fun}\nend\n")
+	defs, _, err := ParseText("/x.ex", []byte("defmodule K do\n  def f(a, sorter \\\\ fn x, y -> x <= y end), do: {a, sorter}\n  def g(a, b \\\\ if(true, do: 1, else: 2), c \\\\ if true do 1 else 2 end), do: {a, b, c}\n  def h(list, fun \\\\ fn\n        x, y -> {x, y}\n      end), do: {list, fun}\nend\n"))
 	if err != nil {
 		t.Fatal(err)
 	}

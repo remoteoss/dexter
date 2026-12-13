@@ -43,11 +43,10 @@ func BenchmarkParseText(b *testing.B) {
 	loadBenchFiles(b)
 	for _, f := range benchFiles {
 		b.Run(f.name, func(b *testing.B) {
-			text := string(f.data)
 			b.SetBytes(int64(len(f.data)))
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				_, _, _ = ParseText("bench.ex", text)
+				_, _, _ = ParseText("bench.ex", f.data)
 			}
 		})
 	}
@@ -105,7 +104,7 @@ func BenchmarkParseTextAllFiles(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			for _, f := range allFiles {
-				_, _, _ = ParseText(f.name, string(f.data))
+				_, _, _ = ParseText(f.name, f.data)
 			}
 		}
 	})

@@ -201,7 +201,7 @@ func TestInjectedMembers_BufferIndexedFileFollowsChanges(t *testing.T) {
 	path := filepath.Join(root, "lib/user.ex")
 	index := func(src string) {
 		writeFile(t, path, src)
-		defs, refs, err := parser.ParseText(path, src)
+		defs, refs, err := parser.ParseText(path, []byte(src))
 		if err != nil {
 			t.Fatal(err)
 		}

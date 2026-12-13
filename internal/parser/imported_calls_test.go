@@ -246,7 +246,7 @@ query |> where(true)
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, refs, err := ParseText("test.ex", tt.src)
+			_, refs, err := ParseText("test.ex", []byte(tt.src))
 			if err != nil {
 				t.Fatal(err)
 			}

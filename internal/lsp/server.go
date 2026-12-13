@@ -9504,7 +9504,7 @@ func (s *Server) writeAfterRename(removePaths, diskPaths []string, textPaths []t
 			addDisk(path)
 			continue
 		}
-		defs, refs, err := parser.ParseText(path, entry.text)
+		defs, refs, err := parser.ParseText(path, []byte(entry.text))
 		if err != nil {
 			continue
 		}
