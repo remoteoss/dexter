@@ -867,6 +867,12 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			continue
 
 		case TokModule:
+			// A suffix after a dot was already read with its receiver
+			// (possibly on a def line), or belongs to a dynamic receiver.
+			if FollowsDot(tokens, i) {
+				i++
+				continue
+			}
 			// `__MODULE__.fun()` and `__MODULE__.Sub.fun()` call a function of
 			// the module (or of a nested one), which the walk knows.
 			if tokenText(tok) == "__MODULE__" {
@@ -1168,6 +1174,9 @@ func collectModuleRefs(source []byte, path string, toks []Token, from, to int, a
 	}
 	for j := from; j < to; j++ {
 		tok := toks[j]
+		if tok.Kind == TokModule && FollowsDot(toks, j) {
+			continue
+		}
 
 		// %Module{ struct literal
 		if tok.Kind == TokPercent && j+1 < to && toks[j+1].Kind == TokModule && isUserModule(source, toks[j+1]) {
@@ -1340,14 +1349,36 @@ func CollectModuleName(source []byte, tokens []Token, n, i int) (string, int) {
 	if i >= n || tokens[i].Kind != TokModule {
 		return "", i
 	}
-	var parts []string
-	parts = append(parts, string(source[tokens[i].Start:tokens[i].End]))
-	i++
-	for i+1 < n && tokens[i].Kind == TokDot && tokens[i+1].Kind == TokModule {
-		parts = append(parts, string(source[tokens[i+1].Start:tokens[i+1].End]))
-		i += 2
+	// A newline on either side of a dot continues the name. Leave
+	// trailing trivia to the caller unless another module segment follows.
+	w := NewTokenWalker(source, tokens[:n])
+	w.SetPos(i + 1)
+	// Most names are one contiguous slice, even across many segments.
+	start := tokens[i].Start
+	var name strings.Builder
+	for w.More() {
+		dot := w.NextSigPos()
+		if dot >= n || tokens[dot].Kind != TokDot {
+			break
+		}
+		next := NextSigToken(tokens, n, dot+1)
+		if next >= n || tokens[next].Kind != TokModule {
+			break
+		}
+		if tokens[i].End != tokens[dot].Start || tokens[dot].End != tokens[next].Start {
+			name.Write(source[start:tokens[i].End])
+			name.WriteByte('.')
+			start = tokens[next].Start
+		}
+		i = next
+		w.AdvanceTo(next + 1)
 	}
-	return strings.Join(parts, "."), i
+	tail := source[start:tokens[i].End]
+	if name.Len() == 0 {
+		return string(tail), w.Pos()
+	}
+	name.Write(tail)
+	return name.String(), w.Pos()
 }
 
 func CollectParams(source []byte, tokens []Token, n, i int) (int, int, []string, int) {

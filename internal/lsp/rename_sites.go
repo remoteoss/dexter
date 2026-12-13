@@ -570,29 +570,32 @@ func (s *Server) siteColumnsAnyArity(sf *siteFile, site renameSite, lineText, to
 // before the token. q is "" when what comes before the dot is not a module:
 // a variable, a call result, or an Erlang module.
 func (sf *siteFile) qualifierBefore(lineNum int, line string, col int) (q string, qualified bool) {
-	// Keep same-line lookups cheap. Only a name or dot at the start of
-	// the line can have a receiver on a preceding line.
-	end := col
-	if col > 0 && line[col-1] == '.' {
-		end--
+	// Resolve a complete same-line qualifier without tokenizing the file.
+	// A leading dot or a receiver at the start of the line can continue
+	// a path from a previous line, including MyApp. followed by Worker.run.
+	prefix := strings.TrimRight(line[:col], " \t")
+	if strings.HasSuffix(prefix, ".") {
+		end := len(prefix) - 1
+		q, qualified = qualifierEndingAt(line, end)
+		// With spaces around a dot we may have read just the suffix.
+		if q != "" {
+			prefix = strings.TrimRight(line[:end-len(q)], " \t")
+		}
 	}
-	if lineNum > 1 && strings.TrimSpace(line[:end]) == "" {
-		// A leading bare call is common. Avoid tokenizing the file unless
-		// the dot could be on this line or above a comment or blank line.
+	if !strings.HasSuffix(prefix, ".") {
+		if prefix != "" || lineNum <= 1 {
+			return q, qualified
+		}
 		prev := strings.TrimSpace(sf.lines[lineNum-2])
-		if end == col && prev != "" && !strings.HasSuffix(prev, ".") && !strings.Contains(prev, "#") {
-			return "", false
-		}
-		sf.ensureTokens()
-		i, ok := sf.tokenIndex[sf.lineStarts[lineNum-1]+col]
-		if ok {
-			return splitCallQualifier(sf.tf.source, sf.tf.tokens, i)
+		if prev != "" && !strings.HasSuffix(prev, ".") && !strings.Contains(prev, "#") {
+			return q, qualified
 		}
 	}
-	if end == col {
-		return "", false
+	sf.ensureTokens()
+	if i, ok := sf.tokenIndex[sf.lineStarts[lineNum-1]+col]; ok {
+		return splitCallQualifier(sf.tf.source, sf.tf.tokens, i)
 	}
-	return qualifierEndingAt(line, end)
+	return q, qualified
 }
 
 func qualifierEndingAt(line string, end int) (q string, qualified bool) {

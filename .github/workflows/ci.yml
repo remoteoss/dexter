@@ -85,6 +85,9 @@ jobs:
       - name: Compare call arities with Elixir
         run: go test ./internal/parser/ -run 'TestCallArity_MatchesElixir' -v -timeout 600s
 
+      - name: Run original and renamed calls in Elixir
+        run: go test ./internal/lsp/ -run '^TestNavigationVariations$' -v -timeout 600s
+
   lint:
     runs-on: ubuntu-latest
     steps:

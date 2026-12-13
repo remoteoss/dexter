@@ -524,11 +524,15 @@ func splitCallQualifier(source []byte, tokens []parser.Token, name int) (string,
 		return "", false
 	}
 	start := prevSigTokenIndex(tokens, dot-1)
-	if start < 0 || tokens[start].Kind != parser.TokModule {
-		return "", true
-	}
-	for start >= 2 && tokens[start-1].Kind == parser.TokDot && tokens[start-2].Kind == parser.TokModule {
-		start -= 2
+	for {
+		if start < 0 || tokens[start].Kind != parser.TokModule {
+			return "", true
+		}
+		prev := prevSigTokenIndex(tokens, start-1)
+		if prev < 0 || tokens[prev].Kind != parser.TokDot {
+			break
+		}
+		start = prevSigTokenIndex(tokens, prev-1)
 	}
 	mod, _ := parser.CollectModuleName(source, tokens, dot, start)
 	return mod, true
@@ -579,17 +583,6 @@ func expressionAtCursorImpl(tokens []parser.Token, source []byte, lineStarts []i
 		return CursorContext{}
 	}
 
-	// The contiguous chain below cannot cross an EOL. Use the same
-	// receiver as rename site collection before falling back to a bare name.
-	if tok.Kind == parser.TokIdent && idx >= 2 && tokens[idx-2].Line < tok.Line {
-		if mod, _ := splitCallQualifier(source, tokens, idx); mod != "" {
-			return CursorContext{
-				ModuleRef: mod, FunctionName: parser.TokenText(source, tok),
-				ExprStart: tok.Start - lineStarts[line], ExprEnd: tok.End - lineStarts[line],
-			}
-		}
-	}
-
 	// cursorIdx is the token the cursor is physically on — used for truncation
 	cursorIdx := idx
 
@@ -630,6 +623,16 @@ func expressionAtCursorImpl(tokens []parser.Token, source []byte, lineStarts []i
 	}
 
 	var moduleParts []string
+	// The adjacent tokens above cover the cursor line. Recover the
+	// preceding module path even if the break is inside the receiver.
+	if prefix, qualified := splitCallQualifier(source, tokens, startIdx); qualified {
+		if prefix == "" {
+			// A dynamic receiver must not resolve to a bare name or
+			// a static module that happens to match its last segment.
+			return CursorContext{}
+		}
+		moduleParts = append(moduleParts, prefix)
+	}
 	functionName := ""
 
 	for ti := startIdx; ti <= truncEnd; ti += 2 {

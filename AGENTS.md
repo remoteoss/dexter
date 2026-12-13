@@ -21,6 +21,9 @@ go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.4
   correctness of results. It's okay to sacrifice some readability in the name of performance, but be mindful of the
   tradeoffs.
 - When fixing reported bugs, write the regression test first, verify the failure, and then write the fix.
+- For function navigation fixes, exercise definition, references, prepare rename, and rename from the declaration and each affected call.
+  Include another module with the same name and arity for the function. Check the full edited source so unrelated calls stay untouched.
+  See `checkNavigation` and `TestNavigationVariations` in `internal/lsp/navigation_test.go` for examples that also run the original and renamed code in Elixir.
 - When given real code causing bugs, use fake/generic module and function names in tests (e.g. `MyApp.Accounts`, `SharedLib.Worker`) — never use
   real names from the user's codebase, even for regression tests
 - When writing code that affects the in-document runtime parsing that is similar to the index parsing (or vice versa),

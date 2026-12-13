@@ -483,34 +483,8 @@ defmodule MyApp.Caller do
     run()
 end
 `
-	for _, tc := range []struct {
-		name           string
-		line, col, def uint32
-	}{{"leading dot", 9, 5, 2}, {"trailing dot", 11, 4, 1}} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, cleanup := setupTestServer(t)
-			defer cleanup()
-			path := filepath.Join(s.projectRoot, "lib", "worker.ex")
-			indexFile(t, s.store, s.projectRoot, "lib/worker.ex", src)
-			doc := string(uri.File(path))
-			s.docs.Set(doc, src)
-			line, col := tc.line, tc.col
-			if defs := definitionAt(t, s, doc, line, col); len(defs) != 1 || defs[0].Range.Start.Line != tc.def {
-				t.Errorf("line %d: definitions %v, want line %d", line, defs, tc.def)
-			}
-			if refs := referencesAt(t, s, doc, line, col); len(refs) != 1 || refs[0].Range.Start.Line != line {
-				t.Errorf("line %d: references %v, want only this call", line, refs)
-			}
-			if r := prepareRenameAt(t, s, doc, line, col); r == nil || r.Start.Line != line || r.Start.Character != col || r.End.Character != col+3 {
-				t.Errorf("line %d: prepare rename %v, want just run", line, r)
-			}
-			edits := collectEdits(renameAt(t, s, doc, line, col, "execute"), path)
-			sort.Slice(edits, func(i, j int) bool { return edits[i].Range.Start.Line < edits[j].Range.Start.Line })
-			if len(edits) != 2 || edits[0].Range.Start.Line != tc.def || edits[1].Range.Start.Line != line {
-				t.Errorf("line %d: rename edits %v, want lines %d and %d", line, edits, tc.def, line)
-			}
-		})
-	}
+	checkNavigation(t, src, "run", []int{3, 10})
+	checkNavigation(t, src, "run", []int{2, 12})
 }
 
 func TestPrepareRename_FunctionName(t *testing.T) {

@@ -4706,6 +4706,13 @@ func TestSplitRemoteCallReferences(t *testing.T) {
     x |> MyApp.Target
       .format()
   end
+  def wrapped(x), do: x |> MyApp. # continued
+    Target.
+    format()
+  def capture do
+    &MyApp
+      .Target.format/1
+  end
 end`)
 	if err != nil {
 		t.Fatal(err)
@@ -4721,6 +4728,10 @@ end`)
 		{Module: "MyApp.Target", Function: "format", Arity: 1, Line: 4, FilePath: "worker.ex", Kind: "call"},
 		{Module: "MyApp.Target", Line: 6, FilePath: "worker.ex", Kind: "call"},
 		{Module: "MyApp.Target", Function: "format", Arity: 1, Line: 7, FilePath: "worker.ex", Kind: "call"},
+		{Module: "MyApp.Target", Line: 9, FilePath: "worker.ex", Kind: "call"},
+		{Module: "MyApp.Target", Function: "format", Arity: 1, Line: 11, FilePath: "worker.ex", Kind: "call"},
+		{Module: "MyApp.Target", Line: 13, FilePath: "worker.ex", Kind: "call"},
+		{Module: "MyApp.Target", Function: "format", Arity: 1, Line: 14, FilePath: "worker.ex", Kind: "call"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("calls = %+v, want %+v", got, want)
