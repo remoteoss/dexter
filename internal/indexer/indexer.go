@@ -215,9 +215,10 @@ func FullBuild(s *store.Store, projectRoot string, opts Options) (Stats, error) 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var worker parser.FileParser
 			for f := range fileCh {
 				t0 := time.Now()
-				defs, refs, err := parser.ParseFile(f.path)
+				defs, refs, err := worker.ParseFile(f.path)
 				if err != nil {
 					warn("%s: %v", f.path, err)
 					if opts.FileError != nil {
@@ -353,11 +354,12 @@ func parseStdlib(ctx context.Context, stdlibFiles []fileEntry) []stdlibResult {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			var worker parser.FileParser
 			for f := range fileCh {
 				if ctx.Err() != nil {
 					continue
 				}
-				defs, _, err := parser.ParseFile(f.path)
+				defs, _, err := worker.ParseFile(f.path)
 				if err != nil {
 					continue
 				}

@@ -23,6 +23,51 @@ func writeTempFile(t *testing.T, content string) string {
 	return path
 }
 
+func TestFileParser_ReusesTokensWithoutChangingResults(t *testing.T) {
+	var p FileParser
+	first := writeTempFile(t, `defmodule MyApp.Worker do
+  alias SharedLib.Formatter
+  def run(x), do: "result: #{Formatter.format(x)}"
+end`)
+	second := writeTempFile(t, "defmodule MyApp.Other, do: (def run, do: :ok)")
+	defs, refs, err := p.ParseFile(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cap(p.tokens) == 0 {
+		t.Fatal("no token storage retained")
+	}
+	start := &p.tokens[:cap(p.tokens)][0]
+	gotDefs, gotRefs, err := p.ParseFile(second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cap(p.tokens) == 0 || start != &p.tokens[:cap(p.tokens)][0] {
+		t.Fatal("smaller file did not reuse token storage")
+	}
+	for _, result := range []struct {
+		path string
+		defs []Definition
+		refs []Reference
+	}{{first, defs, refs}, {second, gotDefs, gotRefs}} {
+		wantDefs, wantRefs, err := ParseFile(result.path)
+		if err != nil || !reflect.DeepEqual(result.defs, wantDefs) || !reflect.DeepEqual(result.refs, wantRefs) {
+			t.Fatalf("%s: got %v, %v; want %v, %v (err %v)", result.path, result.defs, result.refs, wantDefs, wantRefs, err)
+		}
+	}
+}
+
+func TestFileParser_DoesNotRetainOversizedBuffer(t *testing.T) {
+	var p FileParser
+	path := writeTempFile(t, strings.Repeat("# comment\n", maxRetainedTokens))
+	if _, _, err := p.ParseFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if cap(p.tokens) > maxRetainedTokens {
+		t.Fatalf("retained capacity %d, limit %d", cap(p.tokens), maxRetainedTokens)
+	}
+}
+
 func TestParseFile_SingleModule(t *testing.T) {
 	path := writeTempFile(t, `defmodule MyApp.Handlers.Foo do
   def bar(arg) do

@@ -109,4 +109,14 @@ func BenchmarkParseTextAllFiles(b *testing.B) {
 			}
 		}
 	})
+	b.Run("index_worker", func(b *testing.B) {
+		b.SetBytes(totalBytes)
+		b.ReportAllocs()
+		for b.Loop() {
+			var p FileParser
+			for _, f := range allFiles {
+				_, _, _ = p.parseBytes(f.name, f.data)
+			}
+		}
+	})
 }

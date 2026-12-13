@@ -162,7 +162,14 @@ func Tokenize(source []byte) []Token {
 }
 
 func TokenizeFull(source []byte) TokenResult {
-	tokens := make([]Token, 0, len(source)/8)
+	return tokenizeFull(source, nil)
+}
+
+func tokenizeFull(source []byte, buf []Token) TokenResult {
+	tokens := buf[:0]
+	if size := len(source) / 8; cap(tokens) < size {
+		tokens = make([]Token, 0, size)
+	}
 	var interp interpSink // code inside #{}; stays empty for sources without one
 	lineStarts := make([]int, 1, 64)
 	lineStarts[0] = 0 // line 1 starts at byte 0
