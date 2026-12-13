@@ -329,9 +329,6 @@ func (s *Server) CalleesOf(module, function string) ([]Callee, error) {
 			if tok.Kind != parser.TokIdent || !isBareCallAt(tokens, n, k) {
 				continue
 			}
-			if k > 0 && tokens[k-1].Kind == parser.TokDot {
-				continue
-			}
 			name := parser.TokenText(fi.tf.source, tok)
 			if parser.IsElixirKeyword(name) {
 				continue
@@ -367,12 +364,12 @@ func (s *Server) CalleesOf(module, function string) ([]Callee, error) {
 // start of a statement with an argument after it (`helper x`). A variable
 // has none of these forms.
 func isBareCallAt(tokens []parser.Token, n, k int) bool {
+	prev := prevSigTokenIndex(tokens, k-1)
+	if prev >= 0 && tokens[prev].Kind == parser.TokDot {
+		return false
+	}
 	if k+1 < n && tokens[k+1].Kind == parser.TokOpenParen && tokens[k+1].Start == tokens[k].End {
 		return true
-	}
-	prev := k - 1
-	for prev >= 0 && (tokens[prev].Kind == parser.TokEOL || tokens[prev].Kind == parser.TokComment) {
-		prev--
 	}
 	if prev >= 0 && tokens[prev].Kind == parser.TokPipe {
 		return true

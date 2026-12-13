@@ -3599,6 +3599,14 @@ func TestModuleScopeConsistency(t *testing.T) {
 		wantOuterAlias string // alias only visible in outer
 	}{
 		{
+			name: "one-line inline module",
+			text: `defmodule MyApp.Outer do
+  defmodule Inner, do: (def run(x), do: run(x))
+  def run(x), do: x
+end`,
+			innerLine: 1, outerLine: 2, wantInnerMod: "MyApp.Outer.Inner", wantOuterMod: "MyApp.Outer",
+		},
+		{
 			name: "inline module",
 			text: `defmodule MyApp.Outer do
   alias MyApp.OuterOnly
@@ -3712,6 +3720,11 @@ end`,
 					tc.outerLine, outerMod, tc.wantOuterMod)
 			}
 
+			owners := moduleLines(source, tokens)
+			if owners[tc.innerLine+1] != innerMod || owners[tc.outerLine+1] != outerMod {
+				t.Errorf("rename scopes = %q, %q, want %q, %q", owners[tc.innerLine+1], owners[tc.outerLine+1], innerMod, outerMod)
+			}
+
 			// Test ExtractAliasesInScope
 			innerAliases := ExtractAliasesInScope(tc.text, tc.innerLine)
 			if tc.wantInnerAlias != "" {
@@ -3759,6 +3772,11 @@ func TestDepthTrackingConsistency(t *testing.T) {
 		wantOK bool // should not crash or return garbage
 	}{
 		{
+			name: "block inside inline module",
+			text: "defmodule MyApp.Outer, do: (\n  defmodule Inner do\n    def run, do: :ok\n  end\n)",
+			line: 2, wantOK: true,
+		},
+		{
 			name:   "unmatched close paren",
 			text:   ") + foo(x)\nbar()",
 			line:   1,
@@ -3798,7 +3816,9 @@ func TestDepthTrackingConsistency(t *testing.T) {
 			tokens := parser.Tokenize(source)
 
 			// extractEnclosingModuleFromTokens
-			_ = extractEnclosingModuleFromTokens(source, tokens, tc.line)
+			if got, want := moduleLines(source, tokens)[tc.line+1], extractEnclosingModuleFromTokens(source, tokens, tc.line); got != want {
+				t.Errorf("rename scope = %q, want %q", got, want)
+			}
 
 			// ExtractAliasesInScope
 			_ = ExtractAliasesInScope(tc.text, tc.line)

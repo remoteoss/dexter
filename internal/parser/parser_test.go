@@ -4651,3 +4651,33 @@ end`)
 	}
 	t.Fatalf("missing piped format/1 on line 3: %+v", refs)
 }
+
+func TestSplitRemoteCallReferences(t *testing.T) {
+	_, refs, err := ParseText("worker.ex", `defmodule MyApp.Worker do
+  import MyApp.Helpers
+  def run(x), do: MyApp.Target.
+    format(x)
+  def other(x) do
+    x |> MyApp.Target
+      .format()
+  end
+end`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []Reference
+	for _, r := range refs {
+		if r.Kind == "call" {
+			got = append(got, r)
+		}
+	}
+	want := []Reference{
+		{Module: "MyApp.Target", Line: 3, FilePath: "worker.ex", Kind: "call"},
+		{Module: "MyApp.Target", Function: "format", Arity: 1, Line: 4, FilePath: "worker.ex", Kind: "call"},
+		{Module: "MyApp.Target", Line: 6, FilePath: "worker.ex", Kind: "call"},
+		{Module: "MyApp.Target", Function: "format", Arity: 1, Line: 7, FilePath: "worker.ex", Kind: "call"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("calls = %+v, want %+v", got, want)
+	}
+}

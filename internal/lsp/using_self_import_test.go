@@ -225,3 +225,37 @@ func TestInjectedMembers_BufferIndexedFileFollowsChanges(t *testing.T) {
 		t.Errorf("after the change, injected = %q, want from_b", got)
 	}
 }
+
+func TestUsing_DeclarationBoundaries(t *testing.T) {
+	const macro = `  defmacro __using__(opts) when is_list(opts) do
+    quote do
+      import MyApp.Shared
+    end
+  end
+`
+	for _, tc := range []struct{ name, src string }{
+		{"inline", "defmodule MyApp.Provider, do: (\n" + macro + ")"},
+		{"nested inline", "defmodule MyApp do\n  defmodule Provider, do: (\n" + macro + ")\nend"},
+		{"guard", "defmodule MyApp.Provider do\n" + strings.Replace(macro, "is_list(opts)", "not\n      is_nil(opts)", 1) + "end"},
+		{"ignore generated provider", "defmodule MyApp.Provider do\n  defmacro build(name) do\n    quote do\n      defmodule unquote(name) do\n" +
+			strings.Replace(macro, "MyApp.Shared", "MyApp.Hidden", 1) + "      end\n    end\n  end\n" + macro + "end"},
+		{"ignore inner provider", "defmodule MyApp.Provider, do: (\n  defmodule Inner, do: (\n" +
+			strings.Replace(macro, "MyApp.Shared", "MyApp.Hidden", 1) + "  )\n" + macro + ")"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, cleanup := setupTestServer(t)
+			defer cleanup()
+			indexFile(t, s.store, s.projectRoot, "lib/shared.ex", "defmodule MyApp.Shared do\n  def helper, do: :ok\nend")
+			indexFile(t, s.store, s.projectRoot, "lib/provider.ex", tc.src)
+			if got := s.resolveModuleViaUseChainWithOpts("MyApp.Provider", "helper", nil, map[string]bool{}); got != "MyApp.Shared" {
+				t.Errorf("helper resolves to %q, want MyApp.Shared", got)
+			}
+			if got := s.lookupInUsingEntry("MyApp.Provider", "helper", nil, map[string]bool{}); len(got) != 1 || got[0].Line != 2 {
+				t.Errorf("helper definition = %+v, want line 2", got)
+			}
+			if got := s.findModulesWhoseUsingImports("MyApp.Shared"); !slices.Equal(got, []string{"MyApp.Provider"}) {
+				t.Errorf("providers = %v, want [MyApp.Provider]", got)
+			}
+		})
+	}
+}

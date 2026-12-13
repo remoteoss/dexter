@@ -504,52 +504,14 @@ func sharedTrailingComponents(a, b string) int {
 // heredocs and comments do not count. Index 0 is unused.
 func moduleOwnersByLine(source []byte, lineCount int) []string {
 	owners := make([]string, lineCount+1)
-	tokens := parser.Tokenize(source)
-	type frame struct {
-		name  string
-		depth int
-	}
-	var stack []frame
-	depth := 0
-	current := func() string {
-		if len(stack) == 0 {
-			return ""
-		}
-		return stack[len(stack)-1].name
-	}
-	filled := 0
-	fill := func(through int) {
-		for filled < through && filled < lineCount {
-			filled++
-			owners[filled] = current()
-		}
-	}
-	for i := 0; i < len(tokens); i++ {
-		token := tokens[i]
+	w := newModuleWalker(source, parser.Tokenize(source))
+	for line := 1; line <= lineCount; line++ {
 		// A line belongs to the module that is open at its first token.
-		fill(token.Line)
-		switch token.Kind {
-		case parser.TokDo, parser.TokFn:
-			parser.TrackBlockDepth(token.Kind, &depth)
-		case parser.TokEnd:
-			before := depth
-			parser.TrackBlockDepth(token.Kind, &depth)
-			if len(stack) > 0 && stack[len(stack)-1].depth == before {
-				stack = stack[:len(stack)-1]
-			}
-		case parser.TokDefmodule, parser.TokDefprotocol, parser.TokDefimpl:
-			name, next, hasDo := tokParseModuleDef(source, tokens, i+1, current())
-			if name == "" {
-				continue
-			}
-			if hasDo {
-				depth++
-				stack = append(stack, frame{name: name, depth: depth})
-			}
-			i = next - 1
+		for w.More() && w.Current().Line < line {
+			w.advance()
 		}
+		owners[line] = w.module()
 	}
-	fill(lineCount)
 	return owners
 }
 

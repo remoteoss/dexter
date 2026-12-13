@@ -388,7 +388,7 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 		sf.ensureTokens()
 		kept := cols[:0:0]
 		for _, c := range cols {
-			if q, qualified := qualifierBefore(lineText, c); qualified && q != "" {
+			if q, qualified := sf.qualifierBefore(site.line, lineText, c); qualified && q != "" {
 				kept = append(kept, c)
 				continue
 			}
@@ -404,7 +404,7 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 		sf.ensureTokens()
 		kept := cols[:0:0]
 		for _, c := range cols {
-			if _, qualified := qualifierBefore(lineText, c); !qualified {
+			if _, qualified := sf.qualifierBefore(site.line, lineText, c); !qualified {
 				if i, ok := sf.tokenIndex[sf.lineStarts[site.line-1]+c]; ok {
 					if lo, hi, known := tokenArity(sf.tf.source, sf.tf.tokens, i); known && !anyArityIn(site.ownArities, lo, hi) {
 						continue
@@ -425,7 +425,7 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 		// of its qualifier, or, unqualified, the member whose collection
 		// added the line (its own module, or the module the file imports).
 		module := site.module
-		if q, qualified := qualifierBefore(lineText, c); qualified && q != "" {
+		if q, qualified := sf.qualifierBefore(site.line, lineText, c); qualified && q != "" {
 			module = s.qualifierModule(sf, site.line, q)
 		}
 		if sf.arityOK(sf.lineStarts[site.line-1]+c, sf.arities.forModule(module)) {
@@ -522,7 +522,7 @@ func (s *Server) siteColumnsAnyArity(sf *siteFile, site renameSite, lineText, to
 		// the wrong module (a call in a module that `use`s another, or a
 		// call through a variable). A qualifier that is a member module, or
 		// a short form of one, is accepted at once.
-		q, qualified := qualifierBefore(lineText, cols[0])
+		q, qualified := sf.qualifierBefore(site.line, lineText, cols[0])
 		switch {
 		case !qualified:
 			if site.bareOK {
@@ -548,7 +548,7 @@ func (s *Server) siteColumnsAnyArity(sf *siteFile, site renameSite, lineText, to
 	cols = sf.codeColumns(site.line, cols)
 	out := make([]int, 0, len(cols))
 	for _, col := range cols {
-		q, qualified := qualifierBefore(lineText, col)
+		q, qualified := sf.qualifierBefore(site.line, lineText, col)
 		switch {
 		case !qualified:
 			// A variable can have the function's name; only a call, a
@@ -569,11 +569,44 @@ func (s *Server) siteColumnsAnyArity(sf *siteFile, site renameSite, lineText, to
 // (`MyApp.Alpha` in `MyApp.Alpha.foo`). qualified is false when no dot comes
 // before the token. q is "" when what comes before the dot is not a module:
 // a variable, a call result, or an Erlang module.
-func qualifierBefore(line string, col int) (q string, qualified bool) {
-	if col == 0 || line[col-1] != '.' {
+func (sf *siteFile) qualifierBefore(lineNum int, line string, col int) (q string, qualified bool) {
+	// Keep same-line lookups cheap. Only a name or dot at the start of
+	// the line can have a receiver on a preceding line.
+	end := col
+	if col > 0 && line[col-1] == '.' {
+		end--
+	}
+	if lineNum > 1 && strings.TrimSpace(line[:end]) == "" {
+		// A leading bare call is common. Avoid tokenizing the file unless
+		// the dot could be on this line or above a comment or blank line.
+		prev := strings.TrimSpace(sf.lines[lineNum-2])
+		if end == col && prev != "" && !strings.HasSuffix(prev, ".") && !strings.Contains(prev, "#") {
+			return "", false
+		}
+		sf.ensureTokens()
+		i, ok := sf.tokenIndex[sf.lineStarts[lineNum-1]+col]
+		if ok {
+			tokens := sf.tf.tokens
+			dot := prevSigTokenIndex(tokens, i-1)
+			if dot < 0 || tokens[dot].Kind != parser.TokDot {
+				return "", false
+			}
+			receiver := prevSigTokenIndex(tokens, dot-1)
+			if receiver < 0 || tokens[receiver].Kind != parser.TokModule {
+				return "", true
+			}
+			t := tokens[receiver]
+			return qualifierEndingAt(sf.lines[t.Line-1], t.End-sf.lineStarts[t.Line-1])
+		}
+	}
+	if end == col {
 		return "", false
 	}
-	j := col - 1
+	return qualifierEndingAt(line, end)
+}
+
+func qualifierEndingAt(line string, end int) (q string, qualified bool) {
+	j := end
 	for j > 0 {
 		c := line[j-1]
 		if c == '_' || c == '.' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
@@ -582,7 +615,7 @@ func qualifierBefore(line string, col int) (q string, qualified bool) {
 		}
 		break
 	}
-	q = line[j : col-1]
+	q = line[j:end]
 	if j > 0 && line[j-1] == ':' {
 		return "", true // :erlang_mod.foo
 	}
@@ -675,7 +708,7 @@ func (p *parsedSource) bareCallArities(name string) map[int][]int {
 		out[line] = append(out[line], a)
 	}
 	for i, t := range p.tokens {
-		if t.Kind != parser.TokIdent || parser.TokenText(p.src, t) != name || (i > 0 && p.tokens[i-1].Kind == parser.TokDot) {
+		if t.Kind != parser.TokIdent || parser.TokenText(p.src, t) != name || parser.FollowsDot(p.tokens, i) {
 			continue
 		}
 		if i > 0 && isHeadKeyword(p.tokens[i-1].Kind) {
@@ -771,50 +804,10 @@ func moduleLines(source []byte, tokens []parser.Token) []string {
 		last = tokens[n-1].Line
 	}
 	out := make([]string, last+2)
-	type moduleFrame struct {
-		name  string
-		depth int
+	w := newModuleWalker(source, tokens)
+	for line := 1; line < len(out); line++ {
+		out[line] = w.atLine(line)
 	}
-	var stack []moduleFrame
-	depth := 0
-	top := func() string {
-		if len(stack) > 0 {
-			return stack[len(stack)-1].name
-		}
-		return ""
-	}
-	cur := 0 // lines before cur are filled
-	fill := func(upTo int) {
-		for ; cur < upTo && cur < len(out); cur++ {
-			out[cur] = top()
-		}
-	}
-	for i := 0; i < n; i++ {
-		tok := tokens[i]
-		// The lines before this token have the state of the tokens before it.
-		fill(tok.Line)
-		switch tok.Kind {
-		case parser.TokDo, parser.TokFn:
-			parser.TrackBlockDepth(tok.Kind, &depth)
-		case parser.TokEnd:
-			prevDepth := depth
-			parser.TrackBlockDepth(tok.Kind, &depth)
-			if len(stack) > 0 && stack[len(stack)-1].depth == prevDepth {
-				stack = stack[:len(stack)-1]
-			}
-		case parser.TokDefmodule, parser.TokDefprotocol, parser.TokDefimpl:
-			name, nextPos, hasDo := tokParseModuleDef(source, tokens, i+1, top())
-			if name == "" {
-				continue
-			}
-			if hasDo {
-				depth++
-				stack = append(stack, moduleFrame{name: name, depth: depth})
-			}
-			i = nextPos - 1
-		}
-	}
-	fill(len(out))
 	return out
 }
 

@@ -827,29 +827,18 @@ func extractAliasBlockParentFromTokens(source []byte, tokens []parser.Token, tar
 	return "", false
 }
 
-// tokParseModuleDef reads the defmodule, defprotocol, or defimpl whose
-// keyword is tokens[from-1]: the module it defines inside currentModule (see
-// parser.NestedModuleName), and where its body starts. A defimpl gives the
-// protocol name as written: it is not nested, and its aliases are not
-// resolved here.
-func tokParseModuleDef(source []byte, tokens []parser.Token, from int, currentModule string) (name string, nextPos int, hasDo bool) {
-	name, _, _, nextPos, inlineEnd, hasDo := tokParseModuleDefAlias(source, tokens, from, currentModule)
-	if inlineEnd > 0 {
-		nextPos = inlineEnd
-	}
-	return name, nextPos, hasDo
-}
-
-// tokParseModuleDefAlias is tokParseModuleDef that also returns the alias a
-// nested defmodule or defprotocol adds in currentModule.
+// tokParseModuleDefAlias reads the module whose keyword is tokens[from-1],
+// its implicit alias, and its body boundaries. A defimpl uses the protocol
+// name as written. Only inline declarations have an explicit end index.
 func tokParseModuleDefAlias(source []byte, tokens []parser.Token, from int, currentModule string) (name, aliasShort, aliasFull string, nextPos, inlineEnd int, hasDo bool) {
 	n := len(tokens)
 	j := tokNextSig(tokens, n, from)
 	name, k := tokCollectModuleName(source, tokens, n, j)
+	// A dynamic module (defmodule unquote(name)) still has its own
+	// lexical scope, even though its name is unknown.
 	if name == "" {
-		return "", "", "", from, 0, false
-	}
-	if from == 0 || tokens[from-1].Kind != parser.TokDefimpl {
+		k = from
+	} else if from == 0 || tokens[from-1].Kind != parser.TokDefimpl {
 		name, aliasShort, aliasFull = parser.NestedModuleName(name, currentModule)
 	}
 	headEnd := parser.ScanModuleHeadEnd(source, tokens, k)
@@ -860,67 +849,82 @@ func tokParseModuleDefAlias(source []byte, tokens []parser.Token, from int, curr
 	return name, aliasShort, aliasFull, nextPos, inlineEnd, false
 }
 
-// extractEnclosingModuleFromTokens finds the innermost defmodule enclosing the given 0-based line.
-func extractEnclosingModuleFromTokens(source []byte, tokens []parser.Token, targetLine int) string {
-	n := len(tokens)
-	targetLine1 := targetLine + 1
+// moduleWalker tracks the module at each token. Block modules close at
+// their matching end, inline modules at the end of their expression.
+type moduleWalker struct {
+	*parser.TokenWalker
+	stack []moduleScope
+}
 
-	type moduleFrame struct {
-		name  string
-		depth int
-		end   int
+type moduleScope struct {
+	name      string
+	depth     int
+	inlineEnd int
+}
+
+func newModuleWalker(source []byte, tokens []parser.Token) moduleWalker {
+	return moduleWalker{TokenWalker: parser.NewTokenWalker(source, tokens)}
+}
+
+func (w *moduleWalker) module() string {
+	if len(w.stack) == 0 {
+		return ""
 	}
-	var stack []moduleFrame
-	depth := 0
+	return w.stack[len(w.stack)-1].name
+}
 
-	processModuleDef := func(i int) int {
-		currentModule := ""
-		if len(stack) > 0 {
-			currentModule = stack[len(stack)-1].name
-		}
-		name, _, _, nextPos, inlineEnd, hasDo := tokParseModuleDefAlias(source, tokens, i, currentModule)
-		if name == "" {
-			return i
-		}
-		if hasDo || nextPos < inlineEnd {
-			frameDepth := -1
-			if hasDo {
-				depth++
-				frameDepth = depth
+// advance consumes one token or a declaration head and reports whether
+// it entered a module body.
+func (w *moduleWalker) advance() bool {
+	if w.IsModuleDefiningToken() {
+		name, _, _, start, end, block := tokParseModuleDefAlias(w.Source, w.Tokens, w.Pos()+1, w.module())
+		if block || start < end {
+			if block {
+				w.AdvanceTo(start - 1)
+				w.Advance() // count the opening do
+			} else {
+				w.AdvanceTo(start)
 			}
-			stack = append(stack, moduleFrame{name: name, depth: frameDepth, end: inlineEnd})
+			w.stack = append(w.stack, moduleScope{name: name, depth: w.BlockDepth(), inlineEnd: end})
+			return true
 		}
-		return nextPos
+		w.AdvanceTo(start)
+	} else {
+		w.Advance()
 	}
-
-	for i := 0; i < n; i++ {
-		tok := tokens[i]
-		if tok.Line > targetLine1 {
+	for len(w.stack) > 0 {
+		top := w.stack[len(w.stack)-1]
+		if top.inlineEnd != 0 {
+			// Pop after consuming the terminator. atLine can still read
+			// the body's owner just before the terminating newline.
+			if w.Pos() <= top.inlineEnd {
+				break
+			}
+		} else if w.BlockDepth() >= top.depth {
 			break
 		}
-
-		for len(stack) > 0 && stack[len(stack)-1].end > 0 && i >= stack[len(stack)-1].end {
-			stack = stack[:len(stack)-1]
-		}
-		switch tok.Kind {
-		case parser.TokDo, parser.TokFn:
-			parser.TrackBlockDepth(tok.Kind, &depth)
-		case parser.TokEnd:
-			prevDepth := depth
-			parser.TrackBlockDepth(tok.Kind, &depth)
-			if len(stack) > 0 && stack[len(stack)-1].depth == prevDepth {
-				stack = stack[:len(stack)-1]
-			}
-		case parser.TokDefmodule, parser.TokDefprotocol, parser.TokDefimpl:
-			i = processModuleDef(i+1) - 1 // -1: loop post-increment will advance to the returned position
-			continue
-		}
+		w.stack = w.stack[:len(w.stack)-1]
 	}
+	return false
+}
 
-	if len(stack) > 0 {
-		return stack[len(stack)-1].name
+// atLine advances to the end of a 1-based line. Read the owner before
+// consuming the newline that terminates an inline module.
+func (w *moduleWalker) atLine(line int) string {
+	for w.More() {
+		t := w.Current()
+		if t.Line > line || (t.Line == line && (t.Kind == parser.TokEOL || t.Kind == parser.TokEOF)) {
+			break
+		}
+		w.advance()
 	}
-	return ""
+	return w.module()
+}
+
+// extractEnclosingModuleFromTokens finds the innermost defmodule enclosing the given 0-based line.
+func extractEnclosingModuleFromTokens(source []byte, tokens []parser.Token, targetLine int) string {
+	w := newModuleWalker(source, tokens)
+	return w.atLine(targetLine + 1)
 }
 
 // IsDefmoduleLine returns true if the given 0-based line contains a defmodule
@@ -2912,43 +2916,21 @@ func applyDispatchesOn(source []byte, tokens []parser.Token, n, from int, param 
 func sourceForModule(text, moduleName string) (string, bool) {
 	source := []byte(text)
 	tokens := parser.Tokenize(source)
-	type frame struct {
-		name  string
-		depth int
-		start int
-	}
-	var stack []frame
-	depth := 0
-
-	for i := 0; i < len(tokens); i++ {
-		switch tokens[i].Kind {
-		case parser.TokDo, parser.TokFn:
-			parser.TrackBlockDepth(tokens[i].Kind, &depth)
-		case parser.TokEnd:
-			prevDepth := depth
-			parser.TrackBlockDepth(tokens[i].Kind, &depth)
-			if len(stack) == 0 || stack[len(stack)-1].depth != prevDepth {
-				continue
-			}
-			closed := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if closed.name == moduleName {
-				prefix := strings.Repeat("\n", tokens[closed.start].Line-1)
-				return prefix + string(source[tokens[closed.start].Start:tokens[i].End]), true
-			}
-		case parser.TokDefmodule:
-			parent := ""
-			if len(stack) > 0 {
-				parent = stack[len(stack)-1].name
-			}
-			name, nextPos, hasDo := tokParseModuleDef(source, tokens, i+1, parent)
-			if name == "" || !hasDo {
-				continue
-			}
-			depth++
-			stack = append(stack, frame{name: name, depth: depth, start: i})
-			i = nextPos - 1
+	w := newModuleWalker(source, tokens)
+	for w.More() {
+		keyword := w.Current()
+		if !w.advance() || keyword.Kind != parser.TokDefmodule || w.module() != moduleName {
+			continue
 		}
+		end := w.stack[len(w.stack)-1].inlineEnd
+		if end == 0 {
+			end = parser.ScanBlockEnd(tokens, w.Pos()-1)
+			if tokens[end-1].Kind != parser.TokEnd {
+				return "", false
+			}
+		}
+		prefix := strings.Repeat("\n", keyword.Line-1)
+		return prefix + text[keyword.Start:tokens[end-1].End], true
 	}
 	return "", false
 }
@@ -3165,34 +3147,14 @@ func parseUsingBodyClause(text string, atomClause bool, bothKinds *bool) (import
 	// firstClauseHead is the head terminator of the first __using__ clause, which a
 	// module whose clauses all take an atom (atom dispatch) keeps.
 	firstClauseHead := -1
-	// modules holds the block depth of each open defmodule: the text is the
-	// source of one module, and a __using__ of a module nested in it is not
-	// its own.
-	var modules []int
-	blockDepth := 0
-	for i := 0; i < n; i++ {
-		tok := tokens[i]
-		switch tok.Kind {
-		case parser.TokDo, parser.TokFn:
-			parser.TrackBlockDepth(tok.Kind, &blockDepth)
-		case parser.TokEnd:
-			if len(modules) > 0 && modules[len(modules)-1] == blockDepth {
-				modules = modules[:len(modules)-1]
-			}
-			parser.TrackBlockDepth(tok.Kind, &blockDepth)
-		case parser.TokDefmodule:
-			head := parser.ScanModuleHeadEnd(source, tokens, i+1)
-			if head < n && tokens[head].Kind == parser.TokDo {
-				blockDepth++
-				modules = append(modules, blockDepth)
-				i = head
-			} else {
-				_, end := parser.ScanDeclarationBody(source, tokens, head)
-				i = end - 1
-			}
+	// The selected provider may itself be inline. Only declarations
+	// nested inside that provider belong to a different module.
+	for w := newModuleWalker(source, tokens); w.More(); w.advance() {
+		if len(w.stack) > 1 {
 			continue
 		}
-		if tok.Kind == parser.TokDefmacro && len(modules) <= 1 {
+		i, tok := w.Pos(), w.Current()
+		if tok.Kind == parser.TokDefmacro {
 			name, j, ok := parser.StaticDeclarationName(source, tokens, n, i)
 			if ok && name == "__using__" {
 				head := parser.ScanFunctionHeadEnd(source, tokens, j+1)
@@ -3806,7 +3768,7 @@ func findBareCallLines(source []byte, tokens, interp []parser.Token, functionNam
 		}
 
 		// Check this is a bare call (not preceded by dot)
-		if i > 0 && tokens[i-1].Kind == parser.TokDot {
+		if parser.FollowsDot(tokens, i) {
 			continue
 		}
 

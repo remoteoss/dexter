@@ -249,3 +249,73 @@ func TestRenameContext_CanceledWhileLockedChangesNothing(t *testing.T) {
 		t.Fatalf("a canceled rename wrote the file:\n%s", data)
 	}
 }
+
+func TestRenameSplitRemoteCalls(t *testing.T) {
+	source := func(module, remote, local string) string {
+		return strings.NewReplacer("TARGET", module, "REMOTE", remote, "LOCAL", local).Replace(`defmodule MyApp.Caller do
+  def first(x), do: TARGET
+    .REMOTE(x)
+  def second(x) do
+    x |> TARGET.
+      REMOTE()
+  end
+  def LOCAL(x), do: x
+  def local(x), do: LOCAL(x)
+end
+`)
+	}
+	for _, tc := range []struct{ module, function, want string }{
+		{"MyApp.Target", "", source("MyApp.Destination", "format", "format")},
+		{"MyApp.Target", "format", source("MyApp.Target", "render", "format")},
+		{"MyApp.Caller", "format", source("MyApp.Target", "format", "render")},
+	} {
+		t.Run(strings.TrimSuffix(tc.module+"."+tc.function, "."), func(t *testing.T) {
+			s, cleanup := setupTestServer(t)
+			defer cleanup()
+			indexFile(t, s.store, s.projectRoot, "lib/target.ex", "defmodule MyApp.Target do\n  def format(x), do: x\nend\n")
+			indexFile(t, s.store, s.projectRoot, "lib/caller.ex", source("MyApp.Target", "format", "format"))
+			var err error
+			if tc.function == "" {
+				_, err = s.RenameModule(tc.module, "MyApp.Destination")
+			} else {
+				_, err = s.RenameFunction(tc.module, tc.function, "render")
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := readFile(t, filepath.Join(s.projectRoot, "lib/caller.ex")); got != tc.want {
+				t.Errorf("got:\n%swant:\n%s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenameFunction_InlineModuleScope(t *testing.T) {
+	source := func(outer, inner string) string {
+		return strings.NewReplacer("OUTER", outer, "INNER", inner).Replace(`defmodule MyApp.Outer do
+  def OUTER(x), do: x
+  defmodule Inner, do: (
+    def INNER(x), do: x
+    def call(x), do: INNER(x)
+  )
+  def call(x), do: OUTER(x)
+end
+`)
+	}
+	for _, tc := range []struct{ module, want string }{
+		{"MyApp.Outer", source("render", "run")},
+		{"MyApp.Outer.Inner", source("run", "render")},
+	} {
+		t.Run(tc.module, func(t *testing.T) {
+			s, cleanup := setupTestServer(t)
+			defer cleanup()
+			indexFile(t, s.store, s.projectRoot, "lib/outer.ex", source("run", "run"))
+			if _, err := s.RenameFunction(tc.module, "run", "render"); err != nil {
+				t.Fatal(err)
+			}
+			if got := readFile(t, filepath.Join(s.projectRoot, "lib/outer.ex")); got != tc.want {
+				t.Errorf("got:\n%swant:\n%s", got, tc.want)
+			}
+		})
+	}
+}

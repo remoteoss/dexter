@@ -539,7 +539,7 @@ func ownBareCallLines(p *parsedSource, name string, own map[int]bool) []int {
 		if t.Kind != parser.TokIdent || parser.TokenText(p.src, t) != name {
 			continue
 		}
-		if i > 0 && p.tokens[i-1].Kind == parser.TokDot {
+		if parser.FollowsDot(p.tokens, i) {
 			continue
 		}
 		if lo, hi, known := tokenArity(p.src, p.tokens, i); known && !anyArityIn(own, lo, hi) {

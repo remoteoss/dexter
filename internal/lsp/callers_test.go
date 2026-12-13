@@ -401,12 +401,19 @@ defmodule MyApp.Source do
   """
   def split(x), do: MyApp.Target
     .format(x)
+  def after_dot(x), do: MyApp.Target.
+    format(x)
+  def format(x), do: x
+  def guarded(x) when not
+      is_nil(x) do
+    MyApp.Target.format(x)
+  end
 end`)
 	ctx := context.Background()
 	item := func(mod, fn string) protocol.CallHierarchyItem {
 		return protocol.CallHierarchyItem{Data: map[string]string{"module": mod, "function": fn}}
 	}
-	for name, line := range map[string]int{"render": 6, "split": 9} {
+	for name, line := range map[string]int{"render": 6, "split": 9, "after_dot": 11, "guarded": 15} {
 		out, err := s.OutgoingCalls(ctx, &protocol.CallHierarchyOutgoingCallsParams{Item: item("MyApp.Source", name)})
 		if err != nil || len(out) != 1 || out[0].To.Name != "MyApp.Target.format" || int(out[0].FromRanges[0].Start.Line)+1 != line {
 			t.Errorf("%s outgoing = %+v, %v", name, out, err)
@@ -417,7 +424,10 @@ end`)
 	for _, c := range in {
 		got[c.From.Name] = int(c.FromRanges[0].Start.Line) + 1
 	}
-	if err != nil || !maps.Equal(got, map[string]int{"MyApp.Source.render/1": 6, "MyApp.Source.split/1": 9}) {
+	if err != nil || !maps.Equal(got, map[string]int{
+		"MyApp.Source.render/1": 6, "MyApp.Source.split/1": 9,
+		"MyApp.Source.after_dot/1": 11, "MyApp.Source.guarded/1": 15,
+	}) {
 		t.Errorf("incoming = %v, %v", got, err)
 	}
 }

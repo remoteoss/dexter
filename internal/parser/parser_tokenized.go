@@ -872,7 +872,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			if tokenText(tok) == "__MODULE__" {
 				if ref, k, ok := selfModuleCall(source, tokens, n, i, selfModuleAt(tok.Line)); ok {
 					ref.FilePath, ref.Kind = path, callKind(i)
-					refs = append(refs, ref)
+					refs = appendCallRefs(refs, tok.Line, ref)
 					i = k
 				} else {
 					// `__MODULE__.Sub` names cm.Sub, not a module Sub.
@@ -901,7 +901,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				if !elixirKeyword[funcName] {
 					resolved := ResolveModuleRef(modName, aliases, cm)
 					if resolved != "" {
-						refs = append(refs, Reference{Module: resolved, Function: funcName, Arity: callArity(source, tokens, n, fn), Line: tokens[fn].Line, FilePath: path, Kind: callKind(i)})
+						refs = appendCallRefs(refs, tok.Line, Reference{Module: resolved, Function: funcName, Arity: callArity(source, tokens, n, fn), Line: tokens[fn].Line, FilePath: path, Kind: callKind(i)})
 					}
 				}
 				i = fn + 1
@@ -934,6 +934,12 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			continue
 
 		case TokIdent:
+			// The line reader may already have recorded this qualified call
+			// when it saw the receiver on an earlier line.
+			if FollowsDot(tokens, i) {
+				i++
+				continue
+			}
 			if quoteDepth == 0 && tok.End-tok.Start == 5 && string(source[tok.Start:tok.End]) == "quote" {
 				if i == inlineBodyStart {
 					markQuote(i, depth, inlineMacro)
@@ -949,7 +955,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				// Anonymous-function calls have a TokDot before the opening paren,
 				// and a qualified or variable call (`adapter.insert(1)`) has one
 				// before the name, so neither matches.
-				isParenthesizedCall := i+1 < n && tokens[i+1].Kind == TokOpenParen && (i == 0 || tokens[i-1].Kind != TokDot)
+				isParenthesizedCall := i+1 < n && tokens[i+1].Kind == TokOpenParen
 				if !isParenthesizedCall && captureArity(source, tokens, n, i) >= 0 {
 					// &name/2 captures the imported function.
 					if name := tokenText(tok); !elixirKeyword[name] {
@@ -958,7 +964,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 					i++
 					continue
 				}
-				if !isStatementStart && !isParenthesizedCall && tokens[i-1].Kind != TokDot {
+				if !isStatementStart && !isParenthesizedCall {
 					if args := NoParenArgCount(source, tokens, i); args >= 0 {
 						// A call without parentheses inside an expression:
 						// `value = name arg`, `do: name arg`.
@@ -1130,6 +1136,15 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	return defs, dedupeRefs(refs), nil
 }
 
+// A split call has two edit sites. Module rename needs the receiver line,
+// while function rename and call hierarchy need the function line.
+func appendCallRefs(refs []Reference, moduleLine int, call Reference) []Reference {
+	if moduleLine != call.Line {
+		refs = append(refs, Reference{Module: call.Module, Line: moduleLine, FilePath: call.FilePath, Kind: call.Kind})
+	}
+	return append(refs, call)
+}
+
 // callRefKind is the kind every interpolated reference carries: a typespec
 // holds no string, so the typespec/call distinction cannot arise there.
 func callRefKind(int) string { return "call" }
@@ -1175,7 +1190,7 @@ func collectModuleRefs(source []byte, path string, toks []Token, from, to int, a
 						ref.Arity = interpArities.Arity(toks[k-1])
 					}
 				}
-				refs = append(refs, ref)
+				refs = appendCallRefs(refs, tok.Line, ref)
 				j = k - 1
 			} else {
 				// `__MODULE__.Sub` names cm.Sub, not a module Sub.
@@ -1206,7 +1221,7 @@ func collectModuleRefs(source []byte, path string, toks []Token, from, to int, a
 			funcName := TokenText(source, toks[fn])
 			if !elixirKeyword[funcName] {
 				if resolved := ResolveModuleRef(modName, aliases, cm); resolved != "" {
-					refs = append(refs, Reference{Module: resolved, Function: funcName, Arity: arityAt(fn), Line: toks[fn].Line, FilePath: path, Kind: kindAt(j)})
+					refs = appendCallRefs(refs, tok.Line, Reference{Module: resolved, Function: funcName, Arity: arityAt(fn), Line: toks[fn].Line, FilePath: path, Kind: kindAt(j)})
 				}
 			}
 			j = fn
@@ -1568,7 +1583,7 @@ func callArityArgs(source []byte, tokens []Token, n, pos, noParenArgs int) int {
 			// `setup do ... end`: the do block is the only argument.
 			args = 1
 		}
-		if args < 0 && pos > 0 && tokens[pos-1].Kind == TokDot {
+		if args < 0 && FollowsDot(tokens, pos) {
 			// `Mod.fun`, `map.key`, and `f(x).key` are calls with no
 			// argument.
 			args = 0
@@ -2140,6 +2155,13 @@ func keywordArity(source []byte, toks []Token, n, key int) int {
 		}
 	}
 	return -1
+}
+
+// FollowsDot reports whether a name is qualified, including across comments
+// and line breaks between the dot and the name.
+func FollowsDot(tokens []Token, pos int) bool {
+	prev := prevSigToken(tokens, pos-1)
+	return prev >= 0 && tokens[prev].Kind == TokDot
 }
 
 // remoteFunctionToken accepts a line break on either side of the dot.

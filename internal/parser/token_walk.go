@@ -269,6 +269,10 @@ func declarationExpressionContinues(source []byte, tokens []Token, last, next in
 		switch prev.Kind {
 		case TokComma, TokColon, TokDot:
 			return true
+		case TokIdent:
+			if TokenText(source, prev) == "not" && !FollowsDot(tokens, last) {
+				return true
+			}
 		}
 		if continuesExpression(source, prev) && TokenText(source, prev) != ";" {
 			return true
