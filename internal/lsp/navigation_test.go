@@ -170,16 +170,20 @@ defmodule MyApp.Caller do
 	renamed := checkNavigation(t, src.String(), "run", lines)
 	t.Logf("checked %d call shapes", len(lines)-1)
 	t.Run("Elixir", func(t *testing.T) {
-		elixir, err := exec.LookPath("elixir")
-		if err != nil || testing.Short() {
-			t.Skip("compiler check requires elixir and a non-short test run")
-		}
-		for _, code := range []string{src.String(), renamed} {
-			cmd := exec.Command(elixir, "-e", "Code.eval_string(IO.read(:stdio, :eof))")
-			cmd.Stdin = strings.NewReader(code + assertions.String())
-			if out, err := cmd.CombinedOutput(); err != nil {
-				t.Fatalf("Elixir: %v\n%s", err, out)
-			}
-		}
+		checkElixir(t, src.String()+assertions.String())
+		checkElixir(t, renamed+assertions.String())
 	})
+}
+
+func checkElixir(t *testing.T, code string) {
+	t.Helper()
+	elixir, err := exec.LookPath("elixir")
+	if err != nil || testing.Short() {
+		t.Skip("compiler check requires elixir and a non-short test run")
+	}
+	cmd := exec.Command(elixir, "-e", "Code.eval_string(IO.read(:stdio, :eof))")
+	cmd.Stdin = strings.NewReader(code)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Elixir: %v\n%s", err, out)
+	}
 }

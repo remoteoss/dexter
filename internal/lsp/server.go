@@ -3686,12 +3686,13 @@ func (s *Server) parseUsingFile(filePath, moduleName string) *usingCacheEntry {
 		}
 		text = scoped
 	}
+	hs := newHelperSource(text)
 	var bothKinds bool
-	imported, inlineDefs, transUses, transCalls, optBindings, aliases, derives, branchUses, optUses := parseUsingBodyClause(text, false, &bothKinds)
+	imported, inlineDefs, transUses, transCalls, optBindings, aliases, derives, branchUses, optUses := hs.parseUsingBodyClause(false, &bothKinds)
 	var atomBody *usingBody
 	if bothKinds {
 		// `use Mod, :name` selects the other clause.
-		ai, ad, at, ac, ab, aa, adr, abu, aou := parseUsingBodyClause(text, true, nil)
+		ai, ad, at, ac, ab, aa, adr, abu, aou := hs.parseUsingBodyClause(true, nil)
 		atomBody = &usingBody{imports: ai, inlineDefs: ad, transUses: at, optUses: aou, transCalls: ac, optBindings: ab, aliases: aa, derives: adr, branchUses: abu}
 	}
 	return &usingCacheEntry{
@@ -3709,7 +3710,7 @@ func (s *Server) parseUsingFile(filePath, moduleName string) *usingCacheEntry {
 			derives:     derives,
 			branchUses:  branchUses,
 		},
-		dispatch: parseDispatchBodies(text),
+		dispatch: hs.parseDispatchBodies(),
 	}
 }
 
@@ -8529,7 +8530,7 @@ func (mr *moduleRename) aliasesAt(fp string, line int) map[string]string {
 // body: an alias in another function's body does not reach the line. The
 // other bodies (each a whole def ... end) are left out of the tokens.
 func aliasesInBodyScope(tf *TokenizedFile, line int) map[string]string {
-	spans := functionBodySpans(tf.source, tf.tokens)
+	spans := bodySpansBefore(tf.source, tf.tokens, len(tf.tokens))
 	tokens := make([]parser.Token, 0, len(tf.tokens))
 	next := 0
 	for _, b := range spans {
@@ -8547,7 +8548,7 @@ func aliasesInBodyScope(tf *TokenizedFile, line int) map[string]string {
 // aliasInBody reports whether an alias statement is inside a function body,
 // where its scope is that body and not the whole module.
 func aliasInBody(source []byte, tokens []parser.Token) bool {
-	for _, b := range functionBodySpans(source, tokens) {
+	for _, b := range bodySpansBefore(source, tokens, len(tokens)) {
 		for i := b[0]; i < b[1] && i < len(tokens); i++ {
 			if tokens[i].Kind == parser.TokAlias {
 				return true

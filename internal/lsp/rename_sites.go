@@ -828,26 +828,22 @@ func selfCallLines(p *parsedSource, name string) []int {
 	return lines
 }
 
-// quoteLines returns the lines inside a `quote do ... end` block, and the
-// line of an inline `quote do:`.
+// quoteLines returns lines covered by block and inline quotes.
 func quoteLines(src []byte, toks []parser.Token) map[int]bool {
 	lines := make(map[int]bool)
-	n := len(toks)
-	for i := 0; i < n; i++ {
-		if toks[i].Kind != parser.TokIdent || parser.TokenText(src, toks[i]) != "quote" {
+	w := parser.NewTokenWalker(src, toks)
+	for w.More() {
+		i := w.Pos()
+		w.Advance()
+		if toks[i].Kind != parser.TokIdent || parser.TokenText(src, toks[i]) != "quote" || parser.FollowsDot(toks, i) {
 			continue
 		}
-		do := parser.ScanQuoteHead(src, toks, i+1)
-		if do >= 0 && toks[do].Kind == parser.TokDo {
-			end := parser.ScanBlockEnd(toks, do)
-			last := toks[min(end, n)-1].Line
-			for l := toks[i].Line; l <= last; l++ {
-				lines[l] = true
+		end := parser.ScanQuoteEnd(src, toks, i+1)
+		if end > i+1 {
+			for line := toks[i].Line; line <= toks[end-1].Line; line++ {
+				lines[line] = true
 			}
-			continue
-		}
-		if do >= 0 {
-			lines[toks[do].Line] = true
+			w.AdvanceTo(end)
 		}
 	}
 	return lines

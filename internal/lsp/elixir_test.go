@@ -3637,6 +3637,20 @@ func TestModuleScopeConsistency(t *testing.T) {
 		wantOuterAlias string // alias only visible in outer
 	}{
 		{
+			name: "dynamic module inside a quote",
+			text: `defmodule MyApp.Outer do
+  defmacro build(name) do
+    quote do
+      defmodule unquote(name) do
+        def generated, do: :ok
+      end
+    end
+  end
+  def ordinary, do: :ok
+end`,
+			innerLine: 4, outerLine: 8, wantInnerMod: "", wantOuterMod: "MyApp.Outer",
+		},
+		{
 			name: "one-line inline module",
 			text: `defmodule MyApp.Outer do
   defmodule Inner, do: (def run(x), do: run(x))
@@ -3809,6 +3823,11 @@ func TestDepthTrackingConsistency(t *testing.T) {
 		line   int
 		wantOK bool // should not crash or return garbage
 	}{
+		{
+			name: "inline quote with nested declaration",
+			text: "defmodule MyApp.Provider do\n  defmacro build, do: quote(do: (\n    def generated, do: :ok\n  ))\n  def ordinary, do: :ok\nend",
+			line: 4, wantOK: true,
+		},
 		{
 			name: "block inside inline module",
 			text: "defmodule MyApp.Outer, do: (\n  defmodule Inner do\n    def run, do: :ok\n  end\n)",
