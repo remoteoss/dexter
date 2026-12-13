@@ -73,13 +73,14 @@ func ParseFile(path string) ([]Definition, []Reference, error) {
 //
 // A panic in the parser becomes an error for this one file, so that a parser
 // bug on unusual source cannot stop the process that indexes the workspace.
-func ParseText(path string, source []byte) (defs []Definition, refs []Reference, err error) {
+func ParseText[T string | []byte](path string, input T) (defs []Definition, refs []Reference, err error) {
 	defer func() {
 		if value := recover(); value != nil {
 			log.Printf("Error: parser panic on %s: %v\n%s", path, value, debug.Stack())
 			defs, refs, err = nil, nil, fmt.Errorf("internal parser error: %v", value)
 		}
 	}()
+	source := []byte(input)
 	result := TokenizeFull(source)
 	return parseTextFromTokens(path, source, result.Tokens, result.Interp, result.InterpSpans)
 }

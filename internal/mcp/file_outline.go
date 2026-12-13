@@ -36,7 +36,7 @@ func (h *Handler) fileOutline(ctx context.Context, args FileOutlineParams) (stri
 
 	// Parse fresh source so the outline is correct when either the index is
 	// stale or an attached editor has unsaved changes.
-	defs, _, err := parser.ParseText(path, []byte(text))
+	defs, _, err := parser.ParseText(path, text)
 	if err != nil {
 		return "", fmt.Errorf("parsing %s: %w", h.relPath(path), err)
 	}
