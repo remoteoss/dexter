@@ -911,9 +911,30 @@ func (w *moduleWalker) advance() bool {
 // atLine advances to the end of a 1-based line. Read the owner before
 // consuming the newline that terminates an inline module.
 func (w *moduleWalker) atLine(line int) string {
+	atEnd := func(t *parser.Token) bool {
+		return t.Line > line || (t.Line == line && (t.Kind == parser.TokEOL || t.Kind == parser.TokEOF))
+	}
 	for w.More() {
-		t := w.Current()
-		if t.Line > line || (t.Line == line && (t.Kind == parser.TokEOL || t.Kind == parser.TokEOF)) {
+		// The head scanners track their own brackets. Between declarations
+		// only block tokens and the inline terminator affect ownership.
+		stop := w.N
+		if n := len(w.stack); n > 0 && w.stack[n-1].inlineEnd != 0 {
+			stop = w.stack[n-1].inlineEnd
+		}
+		i := w.Pos()
+	scan:
+		for ; i < stop; i++ {
+			t := &w.Tokens[i]
+			if atEnd(t) {
+				break
+			}
+			switch t.Kind {
+			case parser.TokDo, parser.TokFn, parser.TokEnd, parser.TokDefmodule, parser.TokDefprotocol, parser.TokDefimpl:
+				break scan
+			}
+		}
+		w.AdvanceTo(i)
+		if !w.More() || atEnd(&w.Tokens[i]) {
 			break
 		}
 		w.advance()
