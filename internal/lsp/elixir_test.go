@@ -446,6 +446,24 @@ func TestFullExpressionAtCursor(t *testing.T) {
 	}
 }
 
+func TestExpressionAtCursor_SplitReceiver(t *testing.T) {
+	for _, src := range []string{
+		"MyApp.Worker\n  .run(x)",
+		"MyApp.Worker.\n  run(x)",
+		"MyApp.Worker. # comment\n  run(x)",
+		"MyApp.Worker\n  # comment\n  .run(x)",
+	} {
+		tf := NewTokenizedFile(src)
+		line := strings.Count(src, "\n")
+		col := strings.Index(src[strings.LastIndexByte(src, '\n')+1:], "run")
+		for _, ctx := range []CursorContext{tf.ExpressionAtCursor(line, col), tf.FullExpressionAtCursor(line, col)} {
+			if ctx.Expr() != "MyApp.Worker.run" || ctx.ExprStart != col || ctx.ExprEnd != col+3 {
+				t.Errorf("%q: got %+v, want qualified run with bounds on the cursor line", src, ctx)
+			}
+		}
+	}
+}
+
 func TestExpressionAtCursor_ExprBounds(t *testing.T) {
 	code := "    Foo.Bar.baz(123)"
 	tokens, source, lineStarts := tokenize(code)

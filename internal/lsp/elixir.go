@@ -422,7 +422,8 @@ type CursorContext struct {
 	// FunctionName is the lowercase identifier (e.g. "baz"). Empty for
 	// module-only expressions like "Foo.Bar".
 	FunctionName string
-	// ExprStart is the 0-based column of the expression start on its line.
+	// ExprStart and ExprEnd cover the expression on the cursor line.
+	// For a receiver on a previous line they cover just the function name.
 	ExprStart int
 	// ExprEnd is the 0-based column one past the end of the expression.
 	ExprEnd int
@@ -515,6 +516,24 @@ func (tf *TokenizedFile) arityRangeAt(line, col int, name string) (lo, hi int, o
 	return 0, 0, false
 }
 
+// splitCallQualifier reads the static receiver of a call split on either
+// side of the dot. A dot without a module still marks a qualified call.
+func splitCallQualifier(source []byte, tokens []parser.Token, name int) (string, bool) {
+	dot := prevSigTokenIndex(tokens, name-1)
+	if dot < 0 || tokens[dot].Kind != parser.TokDot {
+		return "", false
+	}
+	start := prevSigTokenIndex(tokens, dot-1)
+	if start < 0 || tokens[start].Kind != parser.TokModule {
+		return "", true
+	}
+	for start >= 2 && tokens[start-1].Kind == parser.TokDot && tokens[start-2].Kind == parser.TokModule {
+		start -= 2
+	}
+	mod, _ := parser.CollectModuleName(source, tokens, dot, start)
+	return mod, true
+}
+
 func expressionAtCursorImpl(tokens []parser.Token, source []byte, lineStarts []int, line, col int, full bool) CursorContext {
 	offset := parser.LineColToOffset(lineStarts, line, col)
 	if offset < 0 {
@@ -558,6 +577,17 @@ func expressionAtCursorImpl(tokens []parser.Token, source []byte, lineStarts []i
 	// Reject non-expression tokens (strings, comments, atoms, etc.)
 	if !isExprToken(tok.Kind) {
 		return CursorContext{}
+	}
+
+	// The contiguous chain below cannot cross an EOL. Use the same
+	// receiver as rename site collection before falling back to a bare name.
+	if tok.Kind == parser.TokIdent && idx >= 2 && tokens[idx-2].Line < tok.Line {
+		if mod, _ := splitCallQualifier(source, tokens, idx); mod != "" {
+			return CursorContext{
+				ModuleRef: mod, FunctionName: parser.TokenText(source, tok),
+				ExprStart: tok.Start - lineStarts[line], ExprEnd: tok.End - lineStarts[line],
+			}
+		}
 	}
 
 	// cursorIdx is the token the cursor is physically on — used for truncation

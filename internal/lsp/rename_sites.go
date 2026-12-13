@@ -586,17 +586,7 @@ func (sf *siteFile) qualifierBefore(lineNum int, line string, col int) (q string
 		sf.ensureTokens()
 		i, ok := sf.tokenIndex[sf.lineStarts[lineNum-1]+col]
 		if ok {
-			tokens := sf.tf.tokens
-			dot := prevSigTokenIndex(tokens, i-1)
-			if dot < 0 || tokens[dot].Kind != parser.TokDot {
-				return "", false
-			}
-			receiver := prevSigTokenIndex(tokens, dot-1)
-			if receiver < 0 || tokens[receiver].Kind != parser.TokModule {
-				return "", true
-			}
-			t := tokens[receiver]
-			return qualifierEndingAt(sf.lines[t.Line-1], t.End-sf.lineStarts[t.Line-1])
+			return splitCallQualifier(sf.tf.source, sf.tf.tokens, i)
 		}
 	}
 	if end == col {

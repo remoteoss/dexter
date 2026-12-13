@@ -3022,7 +3022,11 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 	}
 
 	moduleRef := exprCtx.ModuleRef
-	if moduleRef == "" {
+	exprStart := exprCtx.ExprStart
+	// Alias edits replace the receiver on this line. A split call can
+	// resolve to a receiver on an earlier line.
+	if moduleRef == "" || exprStart < 0 || exprStart > len(lines[lineNum]) ||
+		!strings.HasPrefix(lines[lineNum][exprStart:], moduleRef) {
 		return nil, nil
 	}
 
@@ -3049,7 +3053,6 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 			lastSegment := moduleLastSegment(moduleRef)
 			aliasText := indent + "alias " + moduleRef + "\n"
 
-			exprStart := exprCtx.ExprStart
 			var edits []protocol.TextEdit
 			// Insert the alias line
 			edits = append(edits, protocol.TextEdit{

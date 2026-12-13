@@ -6354,6 +6354,21 @@ end`)
 	}
 }
 
+func TestCodeAction_SplitCallKeepsFunctionLine(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+	indexFile(t, server.store, server.projectRoot, "lib/worker.ex", "defmodule MyApp.Worker do\n  def run(), do: :ok\nend\n")
+	const doc = "file:///test.ex"
+	server.docs.Set(doc, "MyApp.Worker.\n  run()")
+	actions, err := server.CodeAction(context.Background(), &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: doc},
+		Range:        protocol.Range{Start: protocol.Position{Line: 1, Character: 3}},
+	})
+	if err != nil || len(actions) != 0 {
+		t.Fatalf("unexpected alias action on a line without the receiver: %v, %v", actions, err)
+	}
+}
+
 func TestCodeAction_FullyQualifiedModule(t *testing.T) {
 	server, cleanup := setupTestServer(t)
 	defer cleanup()
