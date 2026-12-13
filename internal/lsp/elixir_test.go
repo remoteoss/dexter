@@ -3569,6 +3569,26 @@ func TestCallContextNoParen_KeywordFilter(t *testing.T) {
 // Consistency tests - ensure similar functions handle edge cases the same way
 // =============================================================================
 
+func TestFindFunctionDefinitionArity_ModuleCandidates(t *testing.T) {
+	tf := NewTokenizedFile(`defmodule MyApp.Outer do
+  defmodule First, do: (def run(x), do: x)
+  defmodule Second do
+    def run(x), do: x
+  end
+  def run(x, y), do: {x, y}
+  def run(x), do: x
+end
+defmodule MyApp.Last, do: (def run(x), do: x)`)
+	for mod, want := range map[string]int{
+		"MyApp.Outer.First": 2, "MyApp.Outer.Second": 4,
+		"MyApp.Outer": 7, "MyApp.Last": 9,
+	} {
+		if line, ok := tf.FindFunctionDefinitionArity("run", mod, 1); !ok || line != want {
+			t.Errorf("%s.run/1: got line %d, ok %v, want %d", mod, line, ok, want)
+		}
+	}
+}
+
 func TestInlineModuleDoesNotOwnFollowingBlock(t *testing.T) {
 	text := `defmodule MyApp.Outer do
   defmodule Inner, do: :ok

@@ -121,6 +121,8 @@ func (tf *TokenizedFile) FindFunctionDefinition(functionName string) (int, bool)
 // Only heads in module, the module the call resolved to, count: a nested
 // module's function of that name and arity is another function.
 func (tf *TokenizedFile) FindFunctionDefinitionArity(functionName, module string, arity int) (int, bool) {
+	// Matching heads arrive in source order, so resume at the previous match.
+	owners := newModuleWalker(tf.source, tf.tokens)
 	for i := 0; i < tf.n; i++ {
 		switch tf.tokens[i].Kind {
 		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
@@ -133,7 +135,7 @@ func (tf *TokenizedFile) FindFunctionDefinitionArity(functionName, module string
 			if !known || arity < lo || arity > hi {
 				continue
 			}
-			if extractEnclosingModuleFromTokens(tf.source, tf.tokens, tf.tokens[i].Line-1) == module {
+			if owners.atLine(tf.tokens[i].Line) == module {
 				return tf.tokens[i].Line, true
 			}
 		}
@@ -908,8 +910,8 @@ func (w *moduleWalker) advance() bool {
 	return false
 }
 
-// atLine advances to the end of a 1-based line. Read the owner before
-// consuming the newline that terminates an inline module.
+// atLine takes nondecreasing 1-based lines. Read the owner before consuming
+// the newline that terminates an inline module.
 func (w *moduleWalker) atLine(line int) string {
 	atEnd := func(t *parser.Token) bool {
 		return t.Line > line || (t.Line == line && (t.Kind == parser.TokEOL || t.Kind == parser.TokEOF))
@@ -925,7 +927,9 @@ func (w *moduleWalker) atLine(line int) string {
 	scan:
 		for ; i < stop; i++ {
 			t := &w.Tokens[i]
-			if atEnd(t) {
+			// An ordinary newline cannot change the owner. The stop
+			// above leaves inline terminators for the atEnd check below.
+			if t.Line > line {
 				break
 			}
 			switch t.Kind {

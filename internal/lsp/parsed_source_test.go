@@ -52,6 +52,20 @@ func TestParsedSource_LinesMatchTokenScans(t *testing.T) {
 	}
 }
 
+func BenchmarkFindDefinitionAcrossModules(b *testing.B) {
+	var src strings.Builder
+	for i := range 100 {
+		fmt.Fprintf(&src, "defmodule MyApp.Worker%d do\n  def run(x), do: x\nend\n", i)
+	}
+	tf := NewTokenizedFile(src.String())
+	b.ReportAllocs()
+	for b.Loop() {
+		if line, ok := tf.FindFunctionDefinitionArity("run", "MyApp.Worker99", 1); !ok || line != 299 {
+			b.Fatal(line, ok)
+		}
+	}
+}
+
 // BenchmarkModuleScope measures two uses of an already tokenized file.
 // Generate the source here so the benchmark also runs without Mix dependencies.
 func BenchmarkModuleScope(b *testing.B) {
