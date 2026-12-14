@@ -218,6 +218,11 @@ func TestRename_ModuleCallInQuoteIsTheCaller(t *testing.T) {
   defmacro quoted, do: quote(do: (
     def later, do: __MODULE__.handle()
   ))
+  defmacro message do
+    quote do: """
+    value: #{__MODULE__.handle()}
+    """
+  end
 end
 `
 	indexFile(t, server.store, root, "lib/my_lib.ex", lib)
@@ -227,7 +232,7 @@ end
 		t.Fatal(err)
 	}
 	for _, l := range locs {
-		if strings.HasSuffix(l.FilePath, "my_lib.ex") && (l.Line == 4 || l.Line == 11) {
+		if strings.HasSuffix(l.FilePath, "my_lib.ex") && (l.Line == 4 || l.Line == 11 || l.Line == 15) {
 			t.Errorf("references list the quote's __MODULE__.handle() (the caller's)")
 		}
 	}
@@ -235,7 +240,7 @@ end
 		t.Fatal(err)
 	}
 	got := readFile(t, filepath.Join(root, "lib/my_lib.ex"))
-	if !strings.Contains(got, "def run, do: __MODULE__.handle()") || !strings.Contains(got, "def later, do: __MODULE__.handle()") || !strings.Contains(got, "def handle_new, do: __MODULE__.other()") {
+	if got != strings.Replace(lib, "def handle,", "def handle_new,", 1) {
 		t.Errorf("my_lib.ex after the rename:\n%s", got)
 	}
 	// Outside the quote, __MODULE__ is the module itself.
@@ -432,7 +437,7 @@ end`
 	if got, _, _, _, _ := parseUsingBody(local); !slices.Equal(got, []string{"MyApp.Shared"}) {
 		t.Errorf("helper lost its own alias: %v", got)
 	}
-	for _, head := range []string{"defmodule Inner do", "defmodule unquote(name) do", "defmodule Inner, do: ("} {
+	for _, head := range []string{"defmodule Inner do", "defmodule unquote(name) do", "defmodule Inner, do: (", "defimpl MyApp.Protocol do"} {
 		close := "end"
 		if strings.HasSuffix(head, "(") {
 			close = ")"
@@ -453,5 +458,20 @@ end`
 				t.Errorf("%s in %s: imports %v, defs %v, uses %v", head, form, imports, defs, uses)
 			}
 		}
+	}
+}
+
+func TestUsing_UnfinishedInlineQuote(t *testing.T) {
+	const src = `defmodule MyApp.Provider do
+  defmacro build, do: quote(do: (
+    def generated, do: :hidden
+  defmacro __using__(_) do
+    quote do
+      import MyApp.Shared
+    end
+  end
+end`
+	if got, _, _, _, _ := parseUsingBody(src); !slices.Equal(got, []string{"MyApp.Shared"}) {
+		t.Errorf("missing provider after unfinished quote: %v", got)
 	}
 }

@@ -3824,6 +3824,11 @@ func TestDepthTrackingConsistency(t *testing.T) {
 		wantOK bool // should not crash or return garbage
 	}{
 		{
+			name: "unclosed inline quote before sibling",
+			text: "defmodule MyApp.Provider do\n  defmacro build, do: quote(do: (\n    def generated, do: :ok\n  def ordinary, do: :ok\nend",
+			line: 3, wantOK: true,
+		},
+		{
 			name: "inline quote with nested declaration",
 			text: "defmodule MyApp.Provider do\n  defmacro build, do: quote(do: (\n    def generated, do: :ok\n  ))\n  def ordinary, do: :ok\nend",
 			line: 4, wantOK: true,

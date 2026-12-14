@@ -249,15 +249,44 @@ func scanDeclarationExpressionEnd(source []byte, tokens []Token, from int) int {
 				}
 			}
 		}
-		if tok.Kind == TokEOF {
-			return w.Pos()
+		if tok.Kind == TokEOF || (tok.Kind == TokEnd && w.BlockDepth() == 0) {
+			break
 		}
 		if tok.Kind != TokEOL && tok.Kind != TokComment {
 			last = w.Pos()
 		}
 		w.Advance()
 	}
+	if w.Depth() > 0 {
+		return recoverDeclarationEnd(source, tokens, from, w.Pos())
+	}
 	return w.Pos()
+}
+
+// An unfinished expression in an editor can reach the enclosing end or
+// EOF with brackets still open. Only then use indentation to recover a
+// sibling declaration. Complete expressions never depend on formatting.
+func recoverDeclarationEnd(source []byte, tokens []Token, from, limit int) int {
+	indent := func(at int) int {
+		start := bytes.LastIndexByte(source[:at], '\n') + 1
+		i := start
+		for i < at && (source[i] == ' ' || source[i] == '\t') {
+			i++
+		}
+		return i - start
+	}
+	base := indent(tokens[from].Start)
+	w := NewTokenWalker(source, tokens[:limit])
+	w.SetPos(from)
+	for ; w.More(); w.Advance() {
+		if w.BlockDepth() == 0 && w.CurrentKind() == TokEOL {
+			next := w.Pos() + 1
+			if next < limit && IsStatementBoundaryToken(tokens[next].Kind) && indent(tokens[next].Start) <= base {
+				return w.Pos()
+			}
+		}
+	}
+	return limit
 }
 
 func declarationExpressionContinues(source []byte, tokens []Token, last, next int) bool {

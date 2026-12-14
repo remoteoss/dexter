@@ -449,6 +449,11 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	i := 0
 	for i < n || len(inlineScopes) > 0 {
 		if quoteEnd != 0 && i >= quoteEnd {
+			// A literal can be the last token of an inline quote. Resolve
+			// its interpolations while __MODULE__ still names the caller.
+			if interpPos < len(interp) {
+				flushInterpRefs(tokens[quoteEnd-1].End)
+			}
 			leaveQuote()
 		}
 		if i >= n {

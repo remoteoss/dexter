@@ -840,7 +840,8 @@ func quoteLines(src []byte, toks []parser.Token) map[int]bool {
 		}
 		end := parser.ScanQuoteEnd(src, toks, i+1)
 		if end > i+1 {
-			for line := toks[i].Line; line <= toks[end-1].Line; line++ {
+			last := toks[end-1].EndLine(src)
+			for line := toks[i].Line; line <= last; line++ {
 				lines[line] = true
 			}
 			w.AdvanceTo(end)

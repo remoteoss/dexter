@@ -4803,3 +4803,51 @@ end`
 		t.Errorf("calls = %v", calls)
 	}
 }
+
+func TestUnfinishedInlineQuote(t *testing.T) {
+	for _, ending := range []string{"\nend\n", "\n"} {
+		src := `defmodule MyApp.Provider do
+  defmacro build, do: quote do: (
+    def generated, do: :hidden
+
+  def ordinary, do: :ok
+  defmacro __using__(_), do: :ok` + ending
+		defs, _, err := ParseText("provider.ex", src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, d := range defs {
+			if d.Function != "" {
+				names = append(names, d.Function)
+			}
+		}
+		if !reflect.DeepEqual(names, []string{"build", "ordinary", "__using__"}) {
+			t.Errorf("ending %q: provider functions = %v", ending, names)
+		}
+	}
+}
+
+func TestInlineQuoteHeredocSelfCall(t *testing.T) {
+	const src = `defmodule MyApp.Provider do
+  defmacro build do
+    quote do: """
+    #{__MODULE__.handle()}
+    """
+  end
+  def message, do: "#{__MODULE__.handle()}"
+end`
+	_, refs, err := ParseText("provider.ex", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []int
+	for _, r := range refs {
+		if r.Module == "MyApp.Provider" && r.Function == "handle" {
+			lines = append(lines, r.Line)
+		}
+	}
+	if !reflect.DeepEqual(lines, []int{7}) {
+		t.Errorf("provider handle calls = %v, want [7]", lines)
+	}
+}

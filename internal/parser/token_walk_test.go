@@ -500,6 +500,9 @@ func TestScanQuoteEnd(t *testing.T) {
 	for _, tc := range []struct{ body, after string }{
 		{"quote do\n  fn -> :ok end\nend", "; next()"},
 		{"quote do: (\n  def run, do: :ok\n)", "\nnext()"},
+		{"quote do: (\ndef run, do: :ok\n)", "\nnext()"},
+		{"quote do: (\n  def generated, do: :ok", "\ndef next(), do: :ok"},
+		{"quote do: (\n  def generated, do: :ok", "\ndef next(), do: :ok\nend"},
 		{"quote(do: (\n  use MyApp.Shared\n)", ")\nnext()"},
 		{"quote([do: :ok", "])\nnext()"},
 		{"quote", "(opts); next()"},
