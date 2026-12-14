@@ -202,7 +202,7 @@ func TestRebuildMatchesIncremental(t *testing.T) {
 		return dump(t, s, dir), s, dir
 	}
 
-	incremental, _, _ := apply(t, false)
+	incremental, incrementalStore, _ := apply(t, false)
 	rebuilt, s, dir := apply(t, true)
 	if !reflect.DeepEqual(incremental, rebuilt) {
 		t.Fatalf("rebuild and incremental results differ (%d vs %d rows)", len(rebuilt), len(incremental))
@@ -212,8 +212,12 @@ func TestRebuildMatchesIncremental(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(names) != 6 {
-		t.Errorf("indexes after rebuild: %v", names)
+	want, err := incrementalStore.IndexNames()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(names, want) {
+		t.Errorf("indexes after rebuild: %v, want %v", names, want)
 	}
 	var id int64
 	if err := s.db.QueryRow("SELECT id FROM files WHERE path = ?", synthPath(dir, 1)).Scan(&id); err != nil || id != 2 {
