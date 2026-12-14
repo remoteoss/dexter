@@ -475,3 +475,45 @@ end`
 		t.Errorf("missing provider after unfinished quote: %v", got)
 	}
 }
+
+func TestRename_SelfCallsSharingQuoteLine(t *testing.T) {
+	const src = `defmodule MyApp.Provider do
+  def handle, do: :ok
+  defmacro build do
+    quote do: """
+    #{__MODULE__.handle()}
+    """; __MODULE__.handle()
+    quote(do: __MODULE__.handle()); __MODULE__.handle()
+    quote do: "#{__MODULE__.handle()}"; __MODULE__.handle()
+  end
+end
+`
+	s, cleanup := setupTestServer(t)
+	defer cleanup()
+	indexFile(t, s.store, s.projectRoot, "lib/provider.ex", src)
+	path := filepath.Join(s.projectRoot, "lib/provider.ex")
+	p := newSiteCollector(s).source(path)
+	if got := selfCallLines(p, "handle"); !slices.Equal(got, []int{6, 7, 8}) {
+		t.Errorf("self calls = %v, want [6 7 8]", got)
+	}
+	locs, err := s.ReferenceNames("MyApp.Provider", "handle", NameReferenceOptions{ExcludeStdlib: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []int
+	for _, loc := range locs {
+		lines = append(lines, loc.Line)
+	}
+	slices.Sort(lines)
+	if !slices.Equal(lines, []int{6, 7, 8}) {
+		t.Errorf("reference lines = %v", lines)
+	}
+	if _, err := s.RenameFunctionHeadless(context.Background(), "MyApp.Provider", "handle", "execute"); err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Replace(src, "def handle,", "def execute,", 1)
+	want = strings.ReplaceAll(want, "; __MODULE__.handle()", "; __MODULE__.execute()")
+	if got := readFile(t, path); got != want {
+		t.Errorf("wrong edits:\n%s", got)
+	}
+}

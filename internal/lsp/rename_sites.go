@@ -290,6 +290,7 @@ type siteFile struct {
 	// typeName holds the offsets of the name tokens in a typespec that are
 	// types: all but the name in a @spec or @callback head.
 	typeName map[int]bool
+	quotes   quoteSpans
 }
 
 // ensureTokens tokenizes the file once, on the first line that needs it.
@@ -540,7 +541,7 @@ func (s *Server) siteColumnsAnyArity(sf *siteFile, site renameSite, lineText, to
 				return cols
 			}
 		}
-		if s.qualifierIs(sf, site.line, q) {
+		if s.qualifierIs(sf, site.line, cols[0], q) {
 			return cols
 		}
 		return nil
@@ -556,7 +557,7 @@ func (s *Server) siteColumnsAnyArity(sf *siteFile, site renameSite, lineText, to
 			if site.bareOK && sf.call[sf.lineStarts[site.line-1]+col] {
 				out = append(out, col)
 			}
-		case q != "" && s.qualifierIs(sf, site.line, q):
+		case q != "" && s.qualifierIs(sf, site.line, col, q):
 			out = append(out, col)
 		case q == "" && site.dynamicOK:
 			out = append(out, col)
@@ -658,13 +659,18 @@ func (s *Server) qualifierModule(sf *siteFile, line int, q string) string {
 
 // qualifierIs reports whether the module expression q on line (1-based) of
 // the file names sf.module.
-func (s *Server) qualifierIs(sf *siteFile, line int, q string) bool {
+func (s *Server) qualifierIs(sf *siteFile, line, col int, q string) bool {
 	in := func(m string) bool { return slices.Contains(sf.modules, m) }
 	if in(q) {
 		return true
 	}
 	sf.ensureTokens()
 	if rest, ok := strings.CutPrefix(q, "__MODULE__"); ok {
+		// Another call on this line may have added the site. Check the
+		// exact occurrence before binding __MODULE__ to the provider.
+		if sf.quotes.contains(sf.tf.source, sf.tf.tokens, sf.lineStarts[line-1]+col) {
+			return false
+		}
 		enclosing := extractEnclosingModuleFromTokens(sf.tf.source, sf.tf.tokens, line-1)
 		return enclosing != "" && in(enclosing+rest)
 	}
@@ -808,18 +814,13 @@ func moduleLines(source []byte, tokens []parser.Token) []string {
 // code, in #{} interpolations too.
 func selfCallLines(p *parsedSource, name string) []int {
 	var lines []int
-	var quoted map[int]bool
+	var quotes quoteSpans
 	for _, toks := range [][]parser.Token{p.tokens, p.interp} {
 		for i := 0; i+2 < len(toks); i++ {
 			if (toks[i].Kind == parser.TokModule || toks[i].Kind == parser.TokIdent) && parser.TokenText(p.src, toks[i]) == "__MODULE__" &&
 				toks[i+1].Kind == parser.TokDot && toks[i+2].Kind == parser.TokIdent &&
 				parser.TokenText(p.src, toks[i+2]) == name {
-				if quoted == nil {
-					quoted = quoteLines(p.src, p.tokens)
-				}
-				// In a quote, __MODULE__ is the module that calls the macro,
-				// not this one.
-				if !quoted[toks[i+2].Line] {
+				if !quotes.contains(p.src, p.tokens, toks[i+2].Start) {
 					lines = append(lines, toks[i+2].Line)
 				}
 			}
@@ -828,26 +829,31 @@ func selfCallLines(p *parsedSource, name string) []int {
 	return lines
 }
 
-// quoteLines returns lines covered by block and inline quotes.
-func quoteLines(src []byte, toks []parser.Token) map[int]bool {
-	lines := make(map[int]bool)
-	w := parser.NewTokenWalker(src, toks)
-	for w.More() {
-		i := w.Pos()
-		w.Advance()
-		if toks[i].Kind != parser.TokIdent || parser.TokenText(src, toks[i]) != "quote" || parser.FollowsDot(toks, i) {
-			continue
-		}
-		end := parser.ScanQuoteEnd(src, toks, i+1)
-		if end > i+1 {
-			last := toks[end-1].EndLine(src)
-			for line := toks[i].Line; line <= last; line++ {
-				lines[line] = true
+// quoteSpans holds disjoint source byte ranges, built on the first self
+// call. Literals include all their interpolations, even on a closing line
+// shared with code outside the quote.
+type quoteSpans []parser.Span
+
+func (q *quoteSpans) contains(src []byte, tokens []parser.Token, offset int) bool {
+	if *q == nil {
+		*q = quoteSpans{}
+		w := parser.NewTokenWalker(src, tokens)
+		for w.More() {
+			i := w.Pos()
+			w.Advance()
+			if tokens[i].Kind != parser.TokIdent || parser.TokenText(src, tokens[i]) != "quote" || parser.FollowsDot(tokens, i) {
+				continue
 			}
-			w.AdvanceTo(end)
+			start, end := parser.ScanQuoteBody(src, tokens, i+1)
+			if start < end {
+				*q = append(*q, parser.Span{Start: tokens[start].Start, End: tokens[end-1].End})
+				w.AdvanceTo(end)
+			}
 		}
 	}
-	return lines
+	spans := *q
+	i := sort.Search(len(spans), func(i int) bool { return spans[i].End > offset })
+	return i < len(spans) && spans[i].Start <= offset
 }
 
 // importOptions are the only: or except: options of one import.

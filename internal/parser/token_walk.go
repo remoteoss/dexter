@@ -394,14 +394,21 @@ func ScanQuoteHead(source []byte, tokens []Token, from int) int {
 // ScanQuoteHead, from is the token after quote. If there is no body the
 // caller can resume at from.
 func ScanQuoteEnd(source []byte, tokens []Token, from int) int {
+	_, end := ScanQuoteBody(source, tokens, from)
+	return end
+}
+
+// ScanQuoteBody returns the half-open token range of a quote body, including
+// a block's closing end. The options preceding do run outside the quote.
+func ScanQuoteBody(source []byte, tokens []Token, from int) (start, end int) {
 	do := ScanQuoteHead(source, tokens, from)
 	if do < 0 {
-		return from
+		return from, from
 	}
 	if tokens[do].Kind == TokDo {
-		return ScanBlockEnd(tokens, do)
+		return do + 1, ScanBlockEnd(tokens, do)
 	}
-	return inlineQuoteEnd(source, tokens, do)
+	return do + 2, inlineQuoteEnd(source, tokens, do)
 }
 
 func inlineQuoteEnd(source []byte, tokens []Token, do int) int {
