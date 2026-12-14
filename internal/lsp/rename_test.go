@@ -468,6 +468,25 @@ func hasRename(edit *WorkspaceEdit, filePath, newText string) bool {
 
 // === PrepareRename tests ===
 
+func TestSplitRemoteCallAtCursor(t *testing.T) {
+	const src = `defmodule MyApp.Worker do
+  defmodule Preview, do: (def run(x), do: {:preview, x})
+  def run(x), do: {:live, x}
+end
+
+defmodule MyApp.Caller do
+  alias MyApp.Worker
+  alias MyApp.Worker.Preview
+  def live(x), do: Worker
+    .run(x)
+  def preview(x), do: x |> Preview.
+    run()
+end
+`
+	checkNavigation(t, src, "run", []int{3, 10})
+	checkNavigation(t, src, "run", []int{2, 12})
+}
+
 func TestPrepareRename_FunctionName(t *testing.T) {
 	server, cleanup := setupTestServer(t)
 	defer cleanup()

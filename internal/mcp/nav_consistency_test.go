@@ -121,7 +121,8 @@ func TestReferencesTool_CallersAndCallees(t *testing.T) {
 	e.indexFile("lib/my_app/flow.ex", `defmodule MyApp.Flow do
   alias MyApp.Workers.Mailer
 
-  def run(x) do
+  def run(x)
+      when is_atom(x) do
     job = Mailer.new(%{x: x})
     helper(MyApp.Alpha.old_name(job))
   end
@@ -144,16 +145,19 @@ end
 
 	out := e.callTool("dexter_references", map[string]any{"module": "MyApp.Alpha", "function": "old_name"})
 	wantContains(t, out,
-		"6: helper(MyApp.Alpha.old_name(job))  [in MyApp.Flow.run/1]",
+		"7: helper(MyApp.Alpha.old_name(job))  [in MyApp.Flow.run/1]",
 		`8: assert MyApp.Alpha.old_name(1) == 1  [in MyApp.AlphaTest test "returns its argument"]`,
 	)
 	wantNotContains(t, out, "MyApp.AlphaTest.helper/0")
 
+	out = e.callTool("dexter_references", map[string]any{"module": "MyApp.Flow", "function": "helper"})
+	wantContains(t, out, "7: helper(MyApp.Alpha.old_name(job))  [in MyApp.Flow.run/1]")
+
 	out = e.callTool("dexter_references", map[string]any{"module": "MyApp.Flow", "function": "run", "callees": true})
 	wantContains(t, out,
-		"MyApp.Workers.Mailer.new - defined at lib/shared_lib/inner_worker.ex:9; called at line 5",
-		"MyApp.Alpha.old_name - defined at lib/my_app/alpha.ex:2; called at line 6",
-		"MyApp.Flow.helper - defined at lib/my_app/flow.ex:9; called at line 6",
+		"MyApp.Workers.Mailer.new - defined at lib/shared_lib/inner_worker.ex:9; called at line 6",
+		"MyApp.Alpha.old_name - defined at lib/my_app/alpha.ex:2; called at line 7",
+		"MyApp.Flow.helper - defined at lib/my_app/flow.ex:10; called at line 7",
 	)
 
 	errText := e.callToolExpectError("dexter_references", map[string]any{"module": "MyApp.Flow", "callees": true})

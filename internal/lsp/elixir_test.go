@@ -446,6 +446,24 @@ func TestFullExpressionAtCursor(t *testing.T) {
 	}
 }
 
+func TestExpressionAtCursor_SplitReceiver(t *testing.T) {
+	for _, src := range []string{
+		"MyApp.Worker\n  .run(x)",
+		"MyApp.Worker.\n  run(x)",
+		"MyApp.Worker. # comment\n  run(x)",
+		"MyApp.Worker\n  # comment\n  .run(x)",
+	} {
+		tf := NewTokenizedFile(src)
+		line := strings.Count(src, "\n")
+		col := strings.Index(src[strings.LastIndexByte(src, '\n')+1:], "run")
+		for _, ctx := range []CursorContext{tf.ExpressionAtCursor(line, col), tf.FullExpressionAtCursor(line, col)} {
+			if ctx.Expr() != "MyApp.Worker.run" || ctx.ExprStart != col || ctx.ExprEnd != col+3 {
+				t.Errorf("%q: got %+v, want qualified run with bounds on the cursor line", src, ctx)
+			}
+		}
+	}
+}
+
 func TestExpressionAtCursor_ExprBounds(t *testing.T) {
 	code := "    Foo.Bar.baz(123)"
 	tokens, source, lineStarts := tokenize(code)
@@ -1704,6 +1722,22 @@ end`
 	check("my_macro", 1, "defmacro")
 }
 
+func TestParseUsingBody_DoesNotReadPastInlineMacro(t *testing.T) {
+	text := `defmodule MyApp.Provider do
+  defmacro __using__(_opts), do: :ok
+
+  if true do
+    quote do
+      import SharedLib.Hidden
+    end
+  end
+end`
+	imports, _, _, _, _ := parseUsingBody(text)
+	if len(imports) != 0 {
+		t.Errorf("imports outside __using__ leaked into use: %v", imports)
+	}
+}
+
 func TestParseUsingBody_SkipsUnquoteUse(t *testing.T) {
 	text := `defmodule Remote.Oban.Worker do
   defmacro __using__(opts) do
@@ -2172,7 +2206,9 @@ func TestParseUsingBody_IgnoresHelperCallsInsideInlineDefBodies(t *testing.T) {
 
   defmacro __using__(opts) do
     quote do
-      def run(value) do
+      def run(value)
+          when is_integer(value) and
+               value >= 0 do
         helper_name(opts)
         value
       end
@@ -2190,7 +2226,8 @@ func TestParseHelperQuoteBlock_IgnoresInlineDefBodies(t *testing.T) {
 	text := `defmodule MyLib do
   def helper_name(_opts) do
     quote do
-      def run(value) do
+      def run(value)
+      do
         import SharedLib.Hidden
         value
       end
@@ -2202,6 +2239,25 @@ end`
 	imported, _, _, _, _ := parseHelperQuoteBlock(lines, "helper_name", nil)
 	if len(imported) != 0 {
 		t.Fatalf("expected no imports from inside inline def body, got %v", imported)
+	}
+}
+
+func TestParseHelperQuoteBlock_RespectsInlineBody(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want []string
+	}{
+		{"quote in body", ",\n    do:\n      quote do\n        import SharedLib.Visible\n      end", []string{"SharedLib.Visible"}},
+		{"quote outside body", ", do: :ok\n  if true do\n    quote do\n      import SharedLib.Hidden\n    end\n  end", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := "defmodule MyApp.Provider do\n  defp helper_name(_opts)" + tc.body + "\nend\n"
+			imports, _, _, _, _ := parseHelperQuoteBlock(strings.Split(text, "\n"), "helper_name", nil)
+			if !slices.Equal(imports, tc.want) {
+				t.Errorf("imports = %v, want %v", imports, tc.want)
+			}
+		})
 	}
 }
 
@@ -3531,6 +3587,41 @@ func TestCallContextNoParen_KeywordFilter(t *testing.T) {
 // Consistency tests - ensure similar functions handle edge cases the same way
 // =============================================================================
 
+func TestFindFunctionDefinitionArity_ModuleCandidates(t *testing.T) {
+	tf := NewTokenizedFile(`defmodule MyApp.Outer do
+  defmodule First, do: (def run(x), do: x)
+  defmodule Second do
+    def run(x), do: x
+  end
+  def run(x, y), do: {x, y}
+  def run(x), do: x
+end
+defmodule MyApp.Last, do: (def run(x), do: x)`)
+	for mod, want := range map[string]int{
+		"MyApp.Outer.First": 2, "MyApp.Outer.Second": 4,
+		"MyApp.Outer": 7, "MyApp.Last": 9,
+	} {
+		if line, ok := tf.FindFunctionDefinitionArity("run", mod, 1); !ok || line != want {
+			t.Errorf("%s.run/1: got line %d, ok %v, want %d", mod, line, ok, want)
+		}
+	}
+}
+
+func TestInlineModuleDoesNotOwnFollowingBlock(t *testing.T) {
+	text := `defmodule MyApp.Outer do
+  defmodule Inner, do: :ok
+  if true do
+    def enabled, do: :ok
+  end
+end
+`
+	source := []byte(text)
+	tokens := parser.Tokenize(source)
+	if got := extractEnclosingModuleFromTokens(source, tokens, 3); got != "MyApp.Outer" {
+		t.Errorf("enclosing module = %q, want MyApp.Outer", got)
+	}
+}
+
 // TestModuleScopeConsistency verifies that functions handling module scope
 // produce consistent results for tricky edge cases.
 func TestModuleScopeConsistency(t *testing.T) {
@@ -3545,6 +3636,41 @@ func TestModuleScopeConsistency(t *testing.T) {
 		wantInnerAlias string // alias only visible in inner
 		wantOuterAlias string // alias only visible in outer
 	}{
+		{
+			name: "dynamic module inside a quote",
+			text: `defmodule MyApp.Outer do
+  defmacro build(name) do
+    quote do
+      defmodule unquote(name) do
+        def generated, do: :ok
+      end
+    end
+  end
+  def ordinary, do: :ok
+end`,
+			innerLine: 4, outerLine: 8, wantInnerMod: "", wantOuterMod: "MyApp.Outer",
+		},
+		{
+			name: "one-line inline module",
+			text: `defmodule MyApp.Outer do
+  defmodule Inner, do: (def run(x), do: run(x))
+  def run(x), do: x
+end`,
+			innerLine: 1, outerLine: 2, wantInnerMod: "MyApp.Outer.Inner", wantOuterMod: "MyApp.Outer",
+		},
+		{
+			name: "inline module",
+			text: `defmodule MyApp.Outer do
+  alias MyApp.OuterOnly
+  defmodule Inner, do: (
+    alias MyApp.InnerOnly
+    def run, do: :ok
+  )
+  def call, do: :ok
+end`,
+			innerLine: 4, outerLine: 6, wantInnerMod: "MyApp.Outer.Inner", wantOuterMod: "MyApp.Outer",
+			wantInnerAlias: "InnerOnly", wantOuterAlias: "OuterOnly",
+		},
 		{
 			name: "nested modules basic",
 			text: `defmodule MyApp.Outer do
@@ -3646,6 +3772,11 @@ end`,
 					tc.outerLine, outerMod, tc.wantOuterMod)
 			}
 
+			owners := moduleLines(source, tokens)
+			if owners[tc.innerLine+1] != innerMod || owners[tc.outerLine+1] != outerMod {
+				t.Errorf("rename scopes = %q, %q, want %q, %q", owners[tc.innerLine+1], owners[tc.outerLine+1], innerMod, outerMod)
+			}
+
 			// Test ExtractAliasesInScope
 			innerAliases := ExtractAliasesInScope(tc.text, tc.innerLine)
 			if tc.wantInnerAlias != "" {
@@ -3693,6 +3824,21 @@ func TestDepthTrackingConsistency(t *testing.T) {
 		wantOK bool // should not crash or return garbage
 	}{
 		{
+			name: "unclosed inline quote before sibling",
+			text: "defmodule MyApp.Provider do\n  defmacro build, do: quote(do: (\n    def generated, do: :ok\n  def ordinary, do: :ok\nend",
+			line: 3, wantOK: true,
+		},
+		{
+			name: "inline quote with nested declaration",
+			text: "defmodule MyApp.Provider do\n  defmacro build, do: quote(do: (\n    def generated, do: :ok\n  ))\n  def ordinary, do: :ok\nend",
+			line: 4, wantOK: true,
+		},
+		{
+			name: "block inside inline module",
+			text: "defmodule MyApp.Outer, do: (\n  defmodule Inner do\n    def run, do: :ok\n  end\n)",
+			line: 2, wantOK: true,
+		},
+		{
 			name:   "unmatched close paren",
 			text:   ") + foo(x)\nbar()",
 			line:   1,
@@ -3732,7 +3878,9 @@ func TestDepthTrackingConsistency(t *testing.T) {
 			tokens := parser.Tokenize(source)
 
 			// extractEnclosingModuleFromTokens
-			_ = extractEnclosingModuleFromTokens(source, tokens, tc.line)
+			if got, want := moduleLines(source, tokens)[tc.line+1], extractEnclosingModuleFromTokens(source, tokens, tc.line); got != want {
+				t.Errorf("rename scope = %q, want %q", got, want)
+			}
 
 			// ExtractAliasesInScope
 			_ = ExtractAliasesInScope(tc.text, tc.line)
@@ -3877,5 +4025,21 @@ end`
 	_, _, body.transUses, _, _, _, _, _, body.optUses = parseUsingBodyDetailed(text)
 	if !slices.Contains(body.graphUses(), "PL.Second") || !slices.Contains(body.graphUses(), "PL.Wrapper") {
 		t.Errorf("graphUses = %v, want PL.Wrapper and PL.Second", body.graphUses())
+	}
+}
+
+func TestHelperQuoteDeclarationBoundaries(t *testing.T) {
+	for _, tc := range []struct{ name, head, quote string }{
+		{"unparenthesized parameters", "defp build a, b do", "quote do"},
+		{"keyword parameter", "defp build a, key: b do", "quote do"},
+		{"nested do option", "defp build() do", "quote bind_quoted: [opts: [do: :ok]] do"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := []string{"defmodule MyApp.Builder do", tc.head, tc.quote, "import MyApp.Shared", "end", "end", "end"}
+			imports, _, _, _, _ := parseHelperQuoteBlock(lines, "build", nil)
+			if !slices.Equal(imports, []string{"MyApp.Shared"}) {
+				t.Errorf("helper imports = %v, want MyApp.Shared", imports)
+			}
+		})
 	}
 }

@@ -3022,7 +3022,11 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 	}
 
 	moduleRef := exprCtx.ModuleRef
-	if moduleRef == "" {
+	exprStart := exprCtx.ExprStart
+	// Alias edits replace the receiver on this line. A split call can
+	// resolve to a receiver on an earlier line.
+	if moduleRef == "" || exprStart < 0 || exprStart > len(lines[lineNum]) ||
+		!strings.HasPrefix(lines[lineNum][exprStart:], moduleRef) {
 		return nil, nil
 	}
 
@@ -3049,7 +3053,6 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 			lastSegment := moduleLastSegment(moduleRef)
 			aliasText := indent + "alias " + moduleRef + "\n"
 
-			exprStart := exprCtx.ExprStart
 			var edits []protocol.TextEdit
 			// Insert the alias line
 			edits = append(edits, protocol.TextEdit{
@@ -3683,12 +3686,13 @@ func (s *Server) parseUsingFile(filePath, moduleName string) *usingCacheEntry {
 		}
 		text = scoped
 	}
+	hs := newHelperSource(text)
 	var bothKinds bool
-	imported, inlineDefs, transUses, transCalls, optBindings, aliases, derives, branchUses, optUses := parseUsingBodyClause(text, false, &bothKinds)
+	imported, inlineDefs, transUses, transCalls, optBindings, aliases, derives, branchUses, optUses := hs.parseUsingBodyClause(false, &bothKinds)
 	var atomBody *usingBody
 	if bothKinds {
 		// `use Mod, :name` selects the other clause.
-		ai, ad, at, ac, ab, aa, adr, abu, aou := parseUsingBodyClause(text, true, nil)
+		ai, ad, at, ac, ab, aa, adr, abu, aou := hs.parseUsingBodyClause(true, nil)
 		atomBody = &usingBody{imports: ai, inlineDefs: ad, transUses: at, optUses: aou, transCalls: ac, optBindings: ab, aliases: aa, derives: adr, branchUses: abu}
 	}
 	return &usingCacheEntry{
@@ -3706,7 +3710,7 @@ func (s *Server) parseUsingFile(filePath, moduleName string) *usingCacheEntry {
 			derives:     derives,
 			branchUses:  branchUses,
 		},
-		dispatch: parseDispatchBodies(text),
+		dispatch: hs.parseDispatchBodies(),
 	}
 }
 
@@ -3869,15 +3873,12 @@ func (s *Server) unknownChainCanInject(name string) bool {
 // moduleUseCalls are the `use` calls of module in its file: a file can hold
 // several modules, each with its own uses.
 func moduleUseCalls(fileText, module string) []UseCall {
-	calls := ExtractModuleUsesWithOpts(fileText, ExtractAliases(fileText))
-	if len(calls) == 0 {
-		return calls
-	}
-	source := []byte(fileText)
-	tokens := parser.Tokenize(source)
+	tf := NewTokenizedFile(fileText)
+	calls := tf.moduleUses()
+	owners := newModuleWalker(tf.source, tf.tokens)
 	kept := calls[:0]
 	for _, c := range calls {
-		if c.line == 0 || extractEnclosingModuleFromTokens(source, tokens, c.line-1) == module {
+		if c.line == 0 || owners.atLine(c.line) == module {
 			kept = append(kept, c)
 		}
 	}
@@ -5126,7 +5127,7 @@ func (s *Server) resolveBareFunctionModuleWithOrigin(filePath, text string, tf *
 
 	// Use chains — use opts-aware resolution so `import unquote(mod)` patterns
 	// resolve to the consumer-provided module rather than always using the default.
-	useCalls := usesVisibleAt(tf.tokens, tf.ExtractUsesWithOpts(aliases), lineNum+1)
+	useCalls := tf.usesVisibleAt(aliases, lineNum+1)
 	for i := len(useCalls) - 1; i >= 0; i-- {
 		uc := useCalls[i]
 		if mod := s.resolveModuleViaUseChainFor(uc.Module, functionName, uc.dispatchAtom(), uc.Opts, map[string]bool{}); mod != "" {
@@ -5866,6 +5867,7 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 		name     string
 		depth    int
 		entryIdx int
+		end      int // exclusive token boundary of a function with an inline body
 	}
 
 	var entries []symbolEntry
@@ -5910,6 +5912,10 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 			if k == parser.TokComment {
 				continue
 			}
+			if len(moduleStack) > 0 && moduleStack[len(moduleStack)-1].end > 0 &&
+				(k == parser.TokOpenParen || k == parser.TokColon || k == parser.TokOther && tokText(tokens[j]) == ";") {
+				return true
+			}
 			if tokens[j].Line == tokLine {
 				return false
 			}
@@ -5920,6 +5926,14 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 
 	for i := 0; i < n; i++ {
 		tok := tokens[i]
+		for len(moduleStack) > 0 && moduleStack[len(moduleStack)-1].end > 0 && i >= moduleStack[len(moduleStack)-1].end {
+			moduleStack = moduleStack[:len(moduleStack)-1]
+		}
+		if len(funcStack) > 0 {
+			if end := funcStack[len(funcStack)-1].end; end > 0 && i >= end {
+				funcStack = funcStack[:len(funcStack)-1]
+			}
+		}
 
 		switch tok.Kind {
 		case parser.TokEnd:
@@ -5948,7 +5962,7 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 			indent := tokCol(tok)
 
 			j := nextSig(i + 1)
-			name, _ := parser.CollectModuleName(source, tokens, n, j)
+			name, afterName := parser.CollectModuleName(source, tokens, n, j)
 			if name == "" {
 				continue
 			}
@@ -5969,6 +5983,16 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 				nameCol = indent
 			}
 
+			headEnd := parser.ScanModuleHeadEnd(source, tokens, afterName)
+			hasDoBlock := headEnd < n && tokens[headEnd].Kind == parser.TokDo
+			rangeEnd := protocol.Position{Line: uint32(lastLine), Character: 0}
+			var start, end int
+			if !hasDoBlock {
+				start, end = parser.ScanDeclarationBody(source, tokens, headEnd)
+				endLine := tokens[end-1].EndLine(source) - 1
+				rangeEnd = s.outPos(lines, endLine, lineEndChar(endLine))
+				i = end - 1
+			}
 			entryIdx := len(entries)
 			moduleParentIdx := -1
 			if len(moduleStack) > 0 {
@@ -5981,7 +6005,7 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 					Kind:   kind,
 					Range: protocol.Range{
 						Start: protocol.Position{Line: uint32(lineIdx), Character: 0},
-						End:   protocol.Position{Line: uint32(lastLine), Character: 0},
+						End:   rangeEnd,
 					},
 					SelectionRange: protocol.Range{
 						Start: s.outPos(lines, lineIdx, nameCol),
@@ -5991,11 +6015,13 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 				module:    curMod,
 				parentIdx: moduleParentIdx,
 			})
-			_, nextPos, hasDoBlock := parser.ScanForwardToBlockDo(tokens, n, j)
 			if hasDoBlock {
 				depth++
 				moduleStack = append(moduleStack, blockFrame{name: fullName, depth: depth, entryIdx: entryIdx})
-				i = nextPos - 1
+				i = headEnd
+			} else if start < end {
+				moduleStack = append(moduleStack, blockFrame{name: fullName, depth: -1, entryIdx: entryIdx, end: end})
+				i = start - 1
 			}
 
 		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
@@ -6015,15 +6041,22 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 				continue
 			}
 			nameCol := tokCol(tokens[j])
-			j = nextSig(j + 1)
-			arity, _, _, _ := parser.CollectParams(source, tokens, n, j)
+			arity, _, _, headFrom := parser.CollectDeclarationParams(source, tokens, n, j+1)
 			nameWithArity := fmt.Sprintf("%s/%d", funcName, arity)
 
-			_, nextPos, hasDoBlock := parser.ScanForwardToBlockDo(tokens, n, j)
+			headEnd := parser.ScanFunctionHeadEnd(source, tokens, headFrom)
+			hasDoBlock := headEnd < n && tokens[headEnd].Kind == parser.TokDo
 
 			rangeEnd := s.outPos(lines, lineIdx, lineEndChar(lineIdx))
+			var bodyStart, bodyEnd int
 			if hasDoBlock {
 				rangeEnd = protocol.Position{Line: uint32(lastLine), Character: 0}
+			} else {
+				bodyStart, bodyEnd = parser.ScanDeclarationBody(source, tokens, headEnd)
+				if bodyEnd > i {
+					endLine := tokens[bodyEnd-1].EndLine(source) - 1
+					rangeEnd = s.outPos(lines, endLine, lineEndChar(endLine))
+				}
 			}
 
 			entryIdx := len(entries)
@@ -6048,7 +6081,10 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 			if hasDoBlock {
 				depth++
 				funcStack = append(funcStack, blockFrame{depth: depth, entryIdx: entryIdx})
-				i = nextPos - 1
+				i = headEnd
+			} else if bodyStart < bodyEnd {
+				funcStack = append(funcStack, blockFrame{depth: -1, entryIdx: entryIdx, end: bodyEnd})
+				i = bodyStart - 1
 			}
 
 		case parser.TokDefstruct:
@@ -8472,12 +8508,12 @@ func (mr *moduleRename) aliasesAt(fp string, line int) map[string]string {
 				mr.multiModule = make(map[string]bool)
 			}
 			mr.multiModule[fp] = true
-		} else if !aliasInBody(tf.tokens) {
+		} else if !aliasInBody(tf.source, tf.tokens) {
 			a := tf.ExtractAliases()
 			mr.fileAliases[fp] = a
 			return a
 		}
-		if aliasInBody(tf.tokens) {
+		if aliasInBody(tf.source, tf.tokens) {
 			if mr.scoped == nil {
 				mr.scoped = make(map[string]bool)
 			}
@@ -8494,12 +8530,12 @@ func (mr *moduleRename) aliasesAt(fp string, line int) map[string]string {
 // body: an alias in another function's body does not reach the line. The
 // other bodies (each a whole def ... end) are left out of the tokens.
 func aliasesInBodyScope(tf *TokenizedFile, line int) map[string]string {
-	spans := functionBodySpans(tf.tokens)
+	spans := bodySpansBefore(tf.source, tf.tokens, len(tf.tokens))
 	tokens := make([]parser.Token, 0, len(tf.tokens))
 	next := 0
 	for _, b := range spans {
 		end := min(b[1], len(tf.tokens))
-		if tf.tokens[b[0]].Line <= line && line <= tf.tokens[end-1].Line {
+		if tf.tokens[b[0]].Line <= line && line <= tf.tokens[end-1].EndLine(tf.source) {
 			continue // the body that holds the line
 		}
 		tokens = append(tokens, tf.tokens[next:b[0]]...)
@@ -8511,8 +8547,8 @@ func aliasesInBodyScope(tf *TokenizedFile, line int) map[string]string {
 
 // aliasInBody reports whether an alias statement is inside a function body,
 // where its scope is that body and not the whole module.
-func aliasInBody(tokens []parser.Token) bool {
-	for _, b := range functionBodySpans(tokens) {
+func aliasInBody(source []byte, tokens []parser.Token) bool {
+	for _, b := range bodySpansBefore(source, tokens, len(tokens)) {
 		for i := b[0]; i < b[1] && i < len(tokens); i++ {
 			if tokens[i].Kind == parser.TokAlias {
 				return true

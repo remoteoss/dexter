@@ -64,6 +64,13 @@ Two consumers read it:
 
 ## LSP feature map
 
+The indexer and language service share the declaration scanners in
+`internal/parser/token_walk.go` for function heads, module heads, and quotes.
+The indexer scans the head and then walks the body in its main pass. Features
+that need an explicit body range use `ScanDeclarationBody` on the same tokens.
+Index version 18 rebuilds stale declaration arities, inline-module members, and call
+references. Contract version 7 makes frontends replace daemons serving the previous index.
+
 | LSP method | Handler | Notes |
 |---|---|---|
 | `textDocument/definition` | `Definition` | Variable (tree-sitter) → current module → imports → use chains → Kernel |

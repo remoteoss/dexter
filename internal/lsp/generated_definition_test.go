@@ -739,10 +739,14 @@ func TestModuleOwnersByLine(t *testing.T) {
 end
 
 defmodule B do
+  defmodule Inner, do: (
+    def run(x), do: x
+  )
+  def run(x), do: x
 end
 `
 	owners := moduleOwnersByLine([]byte(source), strings.Count(source, "\n")+1)
-	for line, want := range map[int]string{1: "", 2: "A", 3: "A", 5: "A", 6: "A.Inner", 7: "A.Inner", 9: "A", 10: "A", 11: "", 13: "B"} {
+	for line, want := range map[int]string{1: "", 2: "A", 3: "A", 5: "A", 6: "A.Inner", 7: "A.Inner", 9: "A", 10: "A", 11: "", 13: "B", 14: "B.Inner", 16: "B", 17: "B"} {
 		if owners[line] != want {
 			t.Errorf("line %d owner = %q, want %q", line, owners[line], want)
 		}

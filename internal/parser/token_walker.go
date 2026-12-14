@@ -166,21 +166,6 @@ func (w *TokenWalker) CollectModuleName() string {
 	return name
 }
 
-// ScanForBlockDo scans forward for a block-opening TokDo.
-// Returns true and advances past the do if found.
-// Returns false and advances to the boundary token if not found.
-func (w *TokenWalker) ScanForBlockDo() bool {
-	doIdx, nextPos, hasDo := ScanForwardToBlockDo(w.Tokens, w.N, w.pos)
-	if hasDo {
-		w.pos = nextPos
-		w.blockDepth++
-		return true
-	}
-	w.pos = nextPos
-	_ = doIdx
-	return false
-}
-
 // ScanKeywordOption looks for `key: Value` after the current position.
 // If found, returns the value and advances past it.
 func (w *TokenWalker) ScanKeywordOption(key string) (value string, ok bool) {

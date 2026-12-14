@@ -290,6 +290,7 @@ type siteFile struct {
 	// typeName holds the offsets of the name tokens in a typespec that are
 	// types: all but the name in a @spec or @callback head.
 	typeName map[int]bool
+	quotes   quoteSpans
 }
 
 // ensureTokens tokenizes the file once, on the first line that needs it.
@@ -388,7 +389,7 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 		sf.ensureTokens()
 		kept := cols[:0:0]
 		for _, c := range cols {
-			if q, qualified := qualifierBefore(lineText, c); qualified && q != "" {
+			if q, qualified := sf.qualifierBefore(site.line, lineText, c); qualified && q != "" {
 				kept = append(kept, c)
 				continue
 			}
@@ -404,7 +405,7 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 		sf.ensureTokens()
 		kept := cols[:0:0]
 		for _, c := range cols {
-			if _, qualified := qualifierBefore(lineText, c); !qualified {
+			if _, qualified := sf.qualifierBefore(site.line, lineText, c); !qualified {
 				if i, ok := sf.tokenIndex[sf.lineStarts[site.line-1]+c]; ok {
 					if lo, hi, known := tokenArity(sf.tf.source, sf.tf.tokens, i); known && !anyArityIn(site.ownArities, lo, hi) {
 						continue
@@ -425,7 +426,7 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 		// of its qualifier, or, unqualified, the member whose collection
 		// added the line (its own module, or the module the file imports).
 		module := site.module
-		if q, qualified := qualifierBefore(lineText, c); qualified && q != "" {
+		if q, qualified := sf.qualifierBefore(site.line, lineText, c); qualified && q != "" {
 			module = s.qualifierModule(sf, site.line, q)
 		}
 		if sf.arityOK(sf.lineStarts[site.line-1]+c, sf.arities.forModule(module)) {
@@ -499,12 +500,11 @@ func tokenArity(src []byte, toks []parser.Token, i int) (lo, hi int, known bool)
 		}
 		return 0, 0, false
 	}
-	if j >= len(toks) || toks[j].Kind != parser.TokOpenParen {
-		return 0, 0, true
+	if toks[prev].Kind == parser.TokAttrSpec || toks[prev].Kind == parser.TokAttrCallback {
+		n, defaults, _, _ := parser.CollectParams(src, toks, len(toks), j)
+		return n - defaults, n, true
 	}
-	// A head: its parameters, with default arguments a range, counted as
-	// the index counts them.
-	n, defaults, _, _ := parser.CollectParams(src, toks, len(toks), j)
+	n, defaults, _, _ := parser.CollectDeclarationParams(src, toks, len(toks), j)
 	return n - defaults, n, true
 }
 
@@ -523,7 +523,7 @@ func (s *Server) siteColumnsAnyArity(sf *siteFile, site renameSite, lineText, to
 		// the wrong module (a call in a module that `use`s another, or a
 		// call through a variable). A qualifier that is a member module, or
 		// a short form of one, is accepted at once.
-		q, qualified := qualifierBefore(lineText, cols[0])
+		q, qualified := sf.qualifierBefore(site.line, lineText, cols[0])
 		switch {
 		case !qualified:
 			if site.bareOK {
@@ -541,7 +541,7 @@ func (s *Server) siteColumnsAnyArity(sf *siteFile, site renameSite, lineText, to
 				return cols
 			}
 		}
-		if s.qualifierIs(sf, site.line, q) {
+		if s.qualifierIs(sf, site.line, cols[0], q) {
 			return cols
 		}
 		return nil
@@ -549,7 +549,7 @@ func (s *Server) siteColumnsAnyArity(sf *siteFile, site renameSite, lineText, to
 	cols = sf.codeColumns(site.line, cols)
 	out := make([]int, 0, len(cols))
 	for _, col := range cols {
-		q, qualified := qualifierBefore(lineText, col)
+		q, qualified := sf.qualifierBefore(site.line, lineText, col)
 		switch {
 		case !qualified:
 			// A variable can have the function's name; only a call, a
@@ -557,7 +557,7 @@ func (s *Server) siteColumnsAnyArity(sf *siteFile, site renameSite, lineText, to
 			if site.bareOK && sf.call[sf.lineStarts[site.line-1]+col] {
 				out = append(out, col)
 			}
-		case q != "" && s.qualifierIs(sf, site.line, q):
+		case q != "" && s.qualifierIs(sf, site.line, col, q):
 			out = append(out, col)
 		case q == "" && site.dynamicOK:
 			out = append(out, col)
@@ -570,11 +570,37 @@ func (s *Server) siteColumnsAnyArity(sf *siteFile, site renameSite, lineText, to
 // (`MyApp.Alpha` in `MyApp.Alpha.foo`). qualified is false when no dot comes
 // before the token. q is "" when what comes before the dot is not a module:
 // a variable, a call result, or an Erlang module.
-func qualifierBefore(line string, col int) (q string, qualified bool) {
-	if col == 0 || line[col-1] != '.' {
-		return "", false
+func (sf *siteFile) qualifierBefore(lineNum int, line string, col int) (q string, qualified bool) {
+	// Resolve a complete same-line qualifier without tokenizing the file.
+	// A leading dot or a receiver at the start of the line can continue
+	// a path from a previous line, including MyApp. followed by Worker.run.
+	prefix := strings.TrimRight(line[:col], " \t")
+	if strings.HasSuffix(prefix, ".") {
+		end := len(prefix) - 1
+		q, qualified = qualifierEndingAt(line, end)
+		// With spaces around a dot we may have read just the suffix.
+		if q != "" {
+			prefix = strings.TrimRight(line[:end-len(q)], " \t")
+		}
 	}
-	j := col - 1
+	if !strings.HasSuffix(prefix, ".") {
+		if prefix != "" || lineNum <= 1 {
+			return q, qualified
+		}
+		prev := strings.TrimSpace(sf.lines[lineNum-2])
+		if prev != "" && !strings.HasSuffix(prev, ".") && !strings.Contains(prev, "#") {
+			return q, qualified
+		}
+	}
+	sf.ensureTokens()
+	if i, ok := sf.tokenIndex[sf.lineStarts[lineNum-1]+col]; ok {
+		return splitCallQualifier(sf.tf.source, sf.tf.tokens, i)
+	}
+	return q, qualified
+}
+
+func qualifierEndingAt(line string, end int) (q string, qualified bool) {
+	j := end
 	for j > 0 {
 		c := line[j-1]
 		if c == '_' || c == '.' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' {
@@ -583,7 +609,7 @@ func qualifierBefore(line string, col int) (q string, qualified bool) {
 		}
 		break
 	}
-	q = line[j : col-1]
+	q = line[j:end]
 	if j > 0 && line[j-1] == ':' {
 		return "", true // :erlang_mod.foo
 	}
@@ -633,13 +659,18 @@ func (s *Server) qualifierModule(sf *siteFile, line int, q string) string {
 
 // qualifierIs reports whether the module expression q on line (1-based) of
 // the file names sf.module.
-func (s *Server) qualifierIs(sf *siteFile, line int, q string) bool {
+func (s *Server) qualifierIs(sf *siteFile, line, col int, q string) bool {
 	in := func(m string) bool { return slices.Contains(sf.modules, m) }
 	if in(q) {
 		return true
 	}
 	sf.ensureTokens()
 	if rest, ok := strings.CutPrefix(q, "__MODULE__"); ok {
+		// Another call on this line may have added the site. Check the
+		// exact occurrence before binding __MODULE__ to the provider.
+		if sf.quotes.contains(sf.tf.source, sf.tf.tokens, sf.lineStarts[line-1]+col) {
+			return false
+		}
 		enclosing := extractEnclosingModuleFromTokens(sf.tf.source, sf.tf.tokens, line-1)
 		return enclosing != "" && in(enclosing+rest)
 	}
@@ -676,7 +707,7 @@ func (p *parsedSource) bareCallArities(name string) map[int][]int {
 		out[line] = append(out[line], a)
 	}
 	for i, t := range p.tokens {
-		if t.Kind != parser.TokIdent || parser.TokenText(p.src, t) != name || (i > 0 && p.tokens[i-1].Kind == parser.TokDot) {
+		if t.Kind != parser.TokIdent || parser.TokenText(p.src, t) != name || parser.FollowsDot(p.tokens, i) {
 			continue
 		}
 		if i > 0 && isHeadKeyword(p.tokens[i-1].Kind) {
@@ -772,50 +803,10 @@ func moduleLines(source []byte, tokens []parser.Token) []string {
 		last = tokens[n-1].Line
 	}
 	out := make([]string, last+2)
-	type moduleFrame struct {
-		name  string
-		depth int
+	w := newModuleWalker(source, tokens)
+	for line := 1; line < len(out); line++ {
+		out[line] = w.atLine(line)
 	}
-	var stack []moduleFrame
-	depth := 0
-	top := func() string {
-		if len(stack) > 0 {
-			return stack[len(stack)-1].name
-		}
-		return ""
-	}
-	cur := 0 // lines before cur are filled
-	fill := func(upTo int) {
-		for ; cur < upTo && cur < len(out); cur++ {
-			out[cur] = top()
-		}
-	}
-	for i := 0; i < n; i++ {
-		tok := tokens[i]
-		// The lines before this token have the state of the tokens before it.
-		fill(tok.Line)
-		switch tok.Kind {
-		case parser.TokDo, parser.TokFn:
-			parser.TrackBlockDepth(tok.Kind, &depth)
-		case parser.TokEnd:
-			prevDepth := depth
-			parser.TrackBlockDepth(tok.Kind, &depth)
-			if len(stack) > 0 && stack[len(stack)-1].depth == prevDepth {
-				stack = stack[:len(stack)-1]
-			}
-		case parser.TokDefmodule, parser.TokDefprotocol, parser.TokDefimpl:
-			name, nextPos, hasDo := tokParseModuleDef(source, tokens, i+1, top())
-			if name == "" {
-				continue
-			}
-			if hasDo {
-				depth++
-				stack = append(stack, moduleFrame{name: name, depth: depth})
-			}
-			i = nextPos - 1
-		}
-	}
-	fill(len(out))
 	return out
 }
 
@@ -823,18 +814,13 @@ func moduleLines(source []byte, tokens []parser.Token) []string {
 // code, in #{} interpolations too.
 func selfCallLines(p *parsedSource, name string) []int {
 	var lines []int
-	var quoted map[int]bool
+	var quotes quoteSpans
 	for _, toks := range [][]parser.Token{p.tokens, p.interp} {
 		for i := 0; i+2 < len(toks); i++ {
 			if (toks[i].Kind == parser.TokModule || toks[i].Kind == parser.TokIdent) && parser.TokenText(p.src, toks[i]) == "__MODULE__" &&
 				toks[i+1].Kind == parser.TokDot && toks[i+2].Kind == parser.TokIdent &&
 				parser.TokenText(p.src, toks[i+2]) == name {
-				if quoted == nil {
-					quoted = quoteLines(p.src, p.tokens)
-				}
-				// In a quote, __MODULE__ is the module that calls the macro,
-				// not this one.
-				if !quoted[toks[i+2].Line] {
+				if !quotes.contains(p.src, p.tokens, toks[i+2].Start) {
 					lines = append(lines, toks[i+2].Line)
 				}
 			}
@@ -843,26 +829,31 @@ func selfCallLines(p *parsedSource, name string) []int {
 	return lines
 }
 
-// quoteLines returns the lines inside a `quote do ... end` block, and the
-// line of an inline `quote do:`.
-func quoteLines(src []byte, toks []parser.Token) map[int]bool {
-	lines := make(map[int]bool)
-	n := len(toks)
-	for i := 0; i < n; i++ {
-		if toks[i].Kind != parser.TokIdent || parser.TokenText(src, toks[i]) != "quote" {
-			continue
-		}
-		if _, _, hasDo := parser.ScanForwardToBlockDo(toks, n, i+1); hasDo {
-			end := blockEnd(toks, i) // the token after the quote's end
-			last := toks[min(end, n)-1].Line
-			for l := toks[i].Line; l <= last; l++ {
-				lines[l] = true
+// quoteSpans holds disjoint source byte ranges, built on the first self
+// call. Literals include all their interpolations, even on a closing line
+// shared with code outside the quote.
+type quoteSpans []parser.Span
+
+func (q *quoteSpans) contains(src []byte, tokens []parser.Token, offset int) bool {
+	if *q == nil {
+		*q = quoteSpans{}
+		w := parser.NewTokenWalker(src, tokens)
+		for w.More() {
+			i := w.Pos()
+			w.Advance()
+			if tokens[i].Kind != parser.TokIdent || parser.TokenText(src, tokens[i]) != "quote" || parser.FollowsDot(tokens, i) {
+				continue
 			}
-			continue
+			start, end := parser.ScanQuoteBody(src, tokens, i+1)
+			if start < end {
+				*q = append(*q, parser.Span{Start: tokens[start].Start, End: tokens[end-1].End})
+				w.AdvanceTo(end)
+			}
 		}
-		lines[toks[i].Line] = true
 	}
-	return lines
+	spans := *q
+	i := sort.Search(len(spans), func(i int) bool { return spans[i].End > offset })
+	return i < len(spans) && spans[i].Start <= offset
 }
 
 // importOptions are the only: or except: options of one import.

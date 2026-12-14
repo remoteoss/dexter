@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"go.lsp.dev/protocol"
@@ -480,4 +481,34 @@ end`
 	if got := callerDefinition(t, server, src, 3, 23); len(got) != 0 {
 		t.Fatal("dispatch target from a sibling module leaked into MyAppWeb")
 	}
+}
+
+func TestDispatch_OnlyProviderDeclarations(t *testing.T) {
+	const dispatch = "  defmacro __using__(which), do: apply(__MODULE__, which, [])\n"
+	const target = `  def worker do
+    quote do
+      import MyApp.Shared
+    end
+  end
+`
+	for _, tc := range []struct{ name, src string }{
+		{"nested dispatcher", "  defmodule Inner do\n" + dispatch + "  end\n"},
+		{"quoted dispatcher", "  defmacro build do\n    quote do\n" + dispatch + "    end\n  end\n"},
+		{"apply in another function", "  defmacro __using__(which), do: which\n  defp call(which), do: apply(__MODULE__, which, [])\n"},
+		{"apply inside quote", "  defmacro __using__(which) do\n    quote do\n      apply(__MODULE__, which, [])\n    end\n  end\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := newHelperSource("defmodule MyApp.Provider do\n" + tc.src + target + "end").parseDispatchBodies(); len(got) != 0 {
+				t.Errorf("unexpected dispatch targets: %v", got)
+			}
+		})
+	}
+	t.Run("nested targets", func(t *testing.T) {
+		src := "defmodule MyApp.Provider do\n" + dispatch + "  defmodule Inner do\n" +
+			strings.Replace(target, "worker", "hidden", 1) + "  end\n" + target + "end"
+		got := newHelperSource(src).parseDispatchBodies()
+		if len(got) != 1 || got["worker"] == nil {
+			t.Errorf("dispatch targets = %v, want only worker", got)
+		}
+	})
 }

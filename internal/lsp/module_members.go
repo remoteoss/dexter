@@ -237,9 +237,9 @@ func (s *Server) fileUseCalls(path string, mtime int64) []UseCall {
 		// The session keeps the buffer's tokens; uses in a function body
 		// (a quote) are not the module's.
 		if tf := s.docs.GetTokenizedFile(docURI); tf != nil {
-			return usesVisibleAt(tf.tokens, tf.ExtractUsesWithOpts(tf.ExtractAliases()), 0)
+			return tf.moduleUses()
 		}
-		return ExtractModuleUsesWithOpts(text, ExtractAliases(text))
+		return NewTokenizedFile(text).moduleUses()
 	}
 	if mtime == store.BufferMtime {
 		// Indexed from a buffer: every version has this mtime, so it does
@@ -248,7 +248,7 @@ func (s *Server) fileUseCalls(path string, mtime int64) []UseCall {
 		if err != nil {
 			return nil
 		}
-		return ExtractModuleUsesWithOpts(string(data), ExtractAliases(string(data)))
+		return newTokenizedFileBytes(data).moduleUses()
 	}
 	if calls, ok := s.index.useCalls.get(path, mtime); ok {
 		return calls
@@ -257,8 +257,7 @@ func (s *Server) fileUseCalls(path string, mtime int64) []UseCall {
 	if err != nil {
 		return nil
 	}
-	text := string(data)
-	calls := ExtractModuleUsesWithOpts(text, ExtractAliases(text))
+	calls := newTokenizedFileBytes(data).moduleUses()
 	s.index.useCalls.put(path, mtime, calls)
 	return calls
 }
