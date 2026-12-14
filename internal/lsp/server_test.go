@@ -6188,6 +6188,56 @@ end`)
 	}
 }
 
+func TestCodeAction_ManyAliasTargets(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	var src strings.Builder
+	for i := range 110 {
+		// Case variants sort before the valid targets and must not use up the limit.
+		fmt.Fprintf(&src, "defmodule Alpha.Group%03d.API.Client do\nend\n", i)
+		fmt.Fprintf(&src, "defmodule MyApp.Group%03d.Api.Client do\nend\n", i)
+		if i < 32 {
+			fmt.Fprintf(&src, "defmodule MyApp.Group%03d.Worker do\nend\n", i)
+		}
+	}
+	indexFile(t, server.store, server.projectRoot, "lib/clients.ex", src.String())
+
+	const uri = "file:///test.ex"
+	for _, tc := range []struct {
+		ref, alias string
+		want       int
+	}{
+		{"Worker", "Worker", 32},
+		{"Api.Client", "Api", 100},
+	} {
+		t.Run(tc.ref, func(t *testing.T) {
+			server.docs.Set(uri, "defmodule MyApp.Caller do\n  def run, do: "+tc.ref+".request()\nend")
+			pos := protocol.Position{Line: 1, Character: 15}
+			actions, err := server.CodeAction(context.Background(), &protocol.CodeActionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+				Range:        protocol.Range{Start: pos, End: pos},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(actions) != tc.want {
+				t.Fatalf("got %d alias actions, want %d", len(actions), tc.want)
+			}
+			for i, action := range actions {
+				target := fmt.Sprintf("MyApp.Group%03d.%s", i, tc.alias)
+				if action.Title != "Add alias "+target {
+					t.Fatalf("action %d = %q, want alias for %s", i, action.Title, target)
+				}
+				edits := action.Edit.Changes[uri]
+				if len(edits) != 1 || edits[0].NewText != "  alias "+target+"\n" {
+					t.Fatalf("unexpected edits for %s: %+v", target, edits)
+				}
+			}
+		})
+	}
+}
+
 func TestCodeAction_NoActionWhenAliased(t *testing.T) {
 	server, cleanup := setupTestServer(t)
 	defer cleanup()

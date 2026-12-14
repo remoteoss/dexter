@@ -200,6 +200,7 @@ func cancelHandler(next jsonrpc2.Handler) jsonrpc2.Handler {
 // cancel them. They run off the reader's goroutine, so that the reader sees
 // $/cancelRequest while they run.
 var slowMethods = map[string]bool{
+	protocol.MethodTextDocumentCodeAction:     true,
 	protocol.MethodTextDocumentReferences:     true,
 	protocol.MethodWorkspaceSymbol:            true,
 	protocol.MethodTextDocumentRename:         true,

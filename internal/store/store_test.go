@@ -1508,6 +1508,23 @@ end
 	t.Fatalf("LookupCaseTemplateModules() = %+v, missing outer module after nested module", got)
 }
 
+// Automatic lightbulb requests often have no match. LIMIT cannot bound a scan
+// in that case, so the query must seek into the suffix index.
+func TestAliasCandidatesUsesIndexSearch(t *testing.T) {
+	s, _ := setupTestStore(t)
+	defer func() { _ = s.Close() }()
+
+	var id, parent, unused int
+	var detail string
+	row := s.db.QueryRow("EXPLAIN QUERY PLAN "+aliasCandidatesQuery, ".Worker", 100)
+	if err := row.Scan(&id, &parent, &unused, &detail); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(detail, "SEARCH definitions") || !strings.Contains(detail, "idx_definitions_alias") {
+		t.Fatalf("expected an alias index search, got %s", detail)
+	}
+}
+
 func TestLookupCaseTemplateModulesUsesHotPathIndexes(t *testing.T) {
 	s, _ := setupTestStore(t)
 	defer func() { _ = s.Close() }()

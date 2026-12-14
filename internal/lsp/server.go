@@ -3082,51 +3082,34 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 		}
 	}
 
-	// Case 2: Short or partially-qualified name not in the store
-	// (e.g. "Client" or "DocuSign.Client"). Search for matching modules.
-	if len(actions) == 0 {
-		results, err := s.store.SearchModulesBySuffix(moduleRef)
-		if err == nil {
-			for _, r := range results {
-				if r.Module == moduleRef {
-					continue
-				}
-				suffix := "." + moduleRef
-				if !strings.HasSuffix(r.Module, suffix) {
-					continue
-				}
-
-				aliasTarget := r.Module
-				if strings.Contains(moduleRef, ".") {
-					aliasTarget = strings.TrimSuffix(r.Module, moduleRef[len(firstSegment):])
-				}
-
-				aliasText := indent + "alias " + aliasTarget + "\n"
-				actions = append(actions, protocol.CodeAction{
-					Title: "Add alias " + aliasTarget,
-					Kind:  protocol.QuickFix,
-					Edit: &protocol.WorkspaceEdit{
-						Changes: map[protocol.DocumentURI][]protocol.TextEdit{
-							protocol.DocumentURI(docURI): {
-								{
-									Range: protocol.Range{
-										Start: protocol.Position{Line: uint32(insertLine), Character: 0},
-										End:   protocol.Position{Line: uint32(insertLine), Character: 0},
-									},
-									NewText: aliasText,
-								},
-							},
-						},
-					},
-				})
-
-				if len(actions) >= 5 {
-					break
-				}
-			}
-		}
+	if len(actions) > 0 {
+		return actions, nil
 	}
 
+	// Editors may request these automatically for the lightbulb. Bound the
+	// picker even for common short names with thousands of matches.
+	const aliasActionLimit = 100
+	modules, err := s.store.AliasCandidates(ctx, moduleRef, aliasActionLimit)
+	if err != nil {
+		return nil, err
+	}
+	// For Api.Client, alias MyApp.Api so the existing reference resolves.
+	tail := moduleRef[len(firstSegment):]
+	for _, module := range modules {
+		target := strings.TrimSuffix(module, tail)
+		actions = append(actions, protocol.CodeAction{
+			Title: "Add alias " + target,
+			Kind:  protocol.QuickFix,
+			Edit: &protocol.WorkspaceEdit{
+				Changes: map[protocol.DocumentURI][]protocol.TextEdit{
+					params.TextDocument.URI: {{
+						Range:   lineRange(insertLine),
+						NewText: indent + "alias " + target + "\n",
+					}},
+				},
+			},
+		})
+	}
 	return actions, nil
 }
 
