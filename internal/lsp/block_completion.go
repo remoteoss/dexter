@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -78,14 +79,16 @@ func (s *Server) OnTypeFormatting(ctx context.Context, params *protocol.Document
 		return nil, nil
 	}
 
-	// A matching end at a lower indentation belongs to a surrounding block.
+	// An outdented end may close a surrounding block, but indentation alone
+	// is ambiguous while the opener is being edited.
 	walker := parser.NewTokenWalker(source, tokens)
 	walker.SetPos(opener)
 	for ; walker.More(); walker.Advance() {
 		tok := walker.Current()
 		if tok.Kind == parser.TokEnd && walker.BlockDepth() == 1 {
 			prefix := source[bytes.LastIndexByte(source[:tok.Start], '\n')+1 : tok.Start]
-			if len(bytes.Trim(prefix, " \t")) > 0 || len(prefix) >= len(indent) {
+			if len(bytes.Trim(prefix, " \t")) > 0 || len(prefix) >= len(indent) ||
+				!endClosesOuterBlock(source, tokens, opener, walker.Pos(), prefix) {
 				return nil, nil
 			}
 			break
@@ -101,6 +104,34 @@ func (s *Server) OnTypeFormatting(ctx context.Context, params *protocol.Document
 		Range:   protocol.Range{Start: editPos, End: editPos},
 		NewText: newline + string(indent) + "end",
 	}}, nil
+}
+
+// endClosesOuterBlock uses indentation only when the token stream is missing
+// a closer and the existing end lines up with an enclosing block. If there
+// are enough ends to close all open blocks, keep that lexical pairing.
+func endClosesOuterBlock(source []byte, tokens []parser.Token, opener, closer int, indent []byte) bool {
+	walker := parser.NewTokenWalker(source, tokens)
+	var enclosing []parser.Token
+	for ; walker.Pos() < opener; walker.Advance() {
+		switch walker.CurrentKind() {
+		case parser.TokDo, parser.TokFn:
+			enclosing = append(enclosing, walker.Current())
+		case parser.TokEnd:
+			if len(enclosing) > 0 {
+				enclosing = enclosing[:len(enclosing)-1]
+			}
+		}
+	}
+	if !slices.ContainsFunc(enclosing, func(tok parser.Token) bool {
+		return bytes.Equal(leadingBlockIndent(source, tok), indent)
+	}) {
+		return false
+	}
+	walker.AdvanceWithDepthTracking(closer + 1)
+	for walker.More() && walker.BlockDepth() > 0 {
+		walker.Advance()
+	}
+	return walker.BlockDepth() > 0
 }
 
 // anonymousFunctionOpener finds the fn for its first clause's arrow. An arrow
