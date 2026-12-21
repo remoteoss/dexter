@@ -1886,6 +1886,9 @@ func NewInitializeResult() *protocol.InitializeResult {
 				TriggerCharacters:   []string{"(", ","},
 				RetriggerCharacters: []string{")"},
 			},
+			DocumentOnTypeFormattingProvider: &protocol.DocumentOnTypeFormattingOptions{
+				FirstTriggerCharacter: "\n",
+			},
 		},
 		ServerInfo: &protocol.ServerInfo{
 			Name:    "dexter",
@@ -6772,9 +6775,6 @@ func (s *Server) protocolImplLocations(impls []ProtocolImpl, defs []store.Lookup
 	return locations
 }
 
-func (s *Server) OnTypeFormatting(ctx context.Context, params *protocol.DocumentOnTypeFormattingParams) ([]protocol.TextEdit, error) {
-	return nil, nil
-}
 func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRenameParams) (*protocol.Range, error) {
 	docURI := string(params.TextDocument.URI)
 	text, ok := s.docs.GetOrLoad(docURI)
