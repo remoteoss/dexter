@@ -1716,6 +1716,16 @@ func (s *Store) LookupModule(module string) ([]LookupResult, error) {
 	)
 }
 
+// ModuleExists checks for an exact match with the same kinds as LookupModule.
+func (s *Store) ModuleExists(ctx context.Context, module string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM definitions
+		WHERE module = ? AND function = '' AND kind IN ('module', 'defprotocol', 'defimpl')
+	)`, module).Scan(&exists)
+	return exists, err
+}
+
 // ModuleFile returns the file of module's first definition (the one
 // LookupModule lists first) and its indexed mtime. ok is false when the
 // index has no such module.

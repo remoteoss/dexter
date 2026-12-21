@@ -1508,6 +1508,37 @@ end
 	t.Fatalf("LookupCaseTemplateModules() = %+v, missing outer module after nested module", got)
 }
 
+func TestModuleExists(t *testing.T) {
+	s, dir := setupTestStore(t)
+	defer func() { _ = s.Close() }()
+	path := makeFile(t, dir, "modules.ex")
+	defs := []parser.Definition{
+		{Module: "MyApp.Client", Kind: "module", Line: 1, FilePath: path},
+		{Module: "MyApp.Render", Kind: "defprotocol", Line: 2, FilePath: path},
+		{Module: "MyApp.Render.List", Kind: "defimpl", Line: 3, FilePath: path},
+		{Module: "MyApp.Helpers", Function: "run", Kind: "def", Line: 4, FilePath: path},
+	}
+	if err := s.IndexFileWithRefs(path, defs, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		module string
+		want   bool
+	}{
+		{"MyApp.Client", true},
+		{"MyApp.Render", true},
+		{"MyApp.Render.List", true},
+		{"MyApp.Helpers", false},
+		{"MyApp.CLIENT", false},
+		{"Client", false},
+	} {
+		got, err := s.ModuleExists(t.Context(), tc.module)
+		if err != nil || got != tc.want {
+			t.Errorf("ModuleExists(%q) = %v, %v, want %v, nil", tc.module, got, err, tc.want)
+		}
+	}
+}
+
 // Automatic lightbulb requests often have no match. LIMIT cannot bound a scan
 // in that case, so the query must seek into the suffix index.
 func TestAliasCandidatesUsesIndexSearch(t *testing.T) {

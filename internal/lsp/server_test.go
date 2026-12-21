@@ -6419,6 +6419,49 @@ func TestCodeAction_SplitCallKeepsFunctionLine(t *testing.T) {
 	}
 }
 
+func TestCodeAction_CancelWhileWaitingForAliasLookup(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	const uri = "file:///test.ex"
+	server.docs.Set(uri, "defmodule MyApp.Caller do\n  def run, do: Api.Client.request()\nend")
+	pos := protocol.Position{Line: 1, Character: 15}
+	params := &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+		Range:        protocol.Range{Start: pos, End: pos},
+	}
+
+	// Occupy both connections. The dotted reference checks for an exact
+	// module before looking up suffixes. Neither query should outlive ctx.
+	first, err := server.store.BeginBatch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = first.Rollback() }()
+	second, err := server.store.BeginBatch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Release a connection even if a regression blocks the request forever.
+	released := make(chan struct{})
+	watchdog := time.AfterFunc(2*time.Second, func() {
+		_ = second.Rollback()
+		close(released)
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	actions, err := server.CodeAction(ctx, params)
+	if !watchdog.Stop() {
+		<-released
+		t.Fatal("canceled code action waited for a database connection")
+	}
+	_ = second.Rollback()
+	if !errors.Is(err, context.DeadlineExceeded) || len(actions) != 0 {
+		t.Fatalf("got %d actions, %v, want no actions and deadline exceeded", len(actions), err)
+	}
+}
+
 func TestCodeAction_FullyQualifiedModule(t *testing.T) {
 	server, cleanup := setupTestServer(t)
 	defer cleanup()

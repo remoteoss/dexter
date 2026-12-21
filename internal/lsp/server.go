@@ -3049,7 +3049,11 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 	// Case 1: Fully qualified module in the store (e.g. "MyApp.RandomAPI.Client").
 	// Offer to alias it and replace the usage with the short form.
 	if strings.Contains(moduleRef, ".") {
-		if defResults, err := s.store.LookupModule(moduleRef); err == nil && len(defResults) > 0 {
+		exists, err := s.store.ModuleExists(ctx, moduleRef)
+		if err != nil {
+			return nil, err
+		}
+		if exists {
 			lastSegment := moduleLastSegment(moduleRef)
 			aliasText := indent + "alias " + moduleRef + "\n"
 
