@@ -1,6 +1,6 @@
 package version
 
-const Version = "0.8.1"
+const Version = "0.8.2"
 
 // IndexVersion is incremented whenever the index schema or parser changes in a
 // way that requires a full rebuild. Increment at most once per release and
