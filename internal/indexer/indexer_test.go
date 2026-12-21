@@ -118,13 +118,13 @@ func TestFullBuild_RestoresIndexes(t *testing.T) {
 	// idx_definitions_using, for instance, turns LookupUsingModules — and so
 	// the server's warmUsingCache — back into a scan of every definition.
 	//
-	// The bulk insert drops eleven; the other five were retired earlier and it
-	// clears them out on purpose, so createIndexes does not rebuild them.
+	// The bulk insert also drops retired indexes that createIndexes omits.
 	for _, want := range []string{
 		"idx_definitions_module_function",
 		"idx_definitions_file_id_line",
 		"idx_definitions_delegate_to",
 		"idx_definitions_using",
+		"idx_definitions_alias",
 		"idx_refs_module_function",
 		"idx_refs_file_id",
 	} {

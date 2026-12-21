@@ -6188,6 +6188,56 @@ end`)
 	}
 }
 
+func TestCodeAction_ManyAliasTargets(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	var src strings.Builder
+	for i := range 110 {
+		// Case variants sort before the valid targets and must not use up the limit.
+		fmt.Fprintf(&src, "defmodule Alpha.Group%03d.API.Client do\nend\n", i)
+		fmt.Fprintf(&src, "defmodule MyApp.Group%03d.Api.Client do\nend\n", i)
+		if i < 32 {
+			fmt.Fprintf(&src, "defmodule MyApp.Group%03d.Worker do\nend\n", i)
+		}
+	}
+	indexFile(t, server.store, server.projectRoot, "lib/clients.ex", src.String())
+
+	const uri = "file:///test.ex"
+	for _, tc := range []struct {
+		ref, alias string
+		want       int
+	}{
+		{"Worker", "Worker", 32},
+		{"Api.Client", "Api", 100},
+	} {
+		t.Run(tc.ref, func(t *testing.T) {
+			server.docs.Set(uri, "defmodule MyApp.Caller do\n  def run, do: "+tc.ref+".request()\nend")
+			pos := protocol.Position{Line: 1, Character: 15}
+			actions, err := server.CodeAction(context.Background(), &protocol.CodeActionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+				Range:        protocol.Range{Start: pos, End: pos},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(actions) != tc.want {
+				t.Fatalf("got %d alias actions, want %d", len(actions), tc.want)
+			}
+			for i, action := range actions {
+				target := fmt.Sprintf("MyApp.Group%03d.%s", i, tc.alias)
+				if action.Title != "Add alias "+target {
+					t.Fatalf("action %d = %q, want alias for %s", i, action.Title, target)
+				}
+				edits := action.Edit.Changes[uri]
+				if len(edits) != 1 || edits[0].NewText != "  alias "+target+"\n" {
+					t.Fatalf("unexpected edits for %s: %+v", target, edits)
+				}
+			}
+		})
+	}
+}
+
 func TestCodeAction_NoActionWhenAliased(t *testing.T) {
 	server, cleanup := setupTestServer(t)
 	defer cleanup()
@@ -6366,6 +6416,49 @@ func TestCodeAction_SplitCallKeepsFunctionLine(t *testing.T) {
 	})
 	if err != nil || len(actions) != 0 {
 		t.Fatalf("unexpected alias action on a line without the receiver: %v, %v", actions, err)
+	}
+}
+
+func TestCodeAction_CancelWhileWaitingForAliasLookup(t *testing.T) {
+	server, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	const uri = "file:///test.ex"
+	server.docs.Set(uri, "defmodule MyApp.Caller do\n  def run, do: Api.Client.request()\nend")
+	pos := protocol.Position{Line: 1, Character: 15}
+	params := &protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+		Range:        protocol.Range{Start: pos, End: pos},
+	}
+
+	// Occupy both connections. The dotted reference checks for an exact
+	// module before looking up suffixes. Neither query should outlive ctx.
+	first, err := server.store.BeginBatch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = first.Rollback() }()
+	second, err := server.store.BeginBatch()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Release a connection even if a regression blocks the request forever.
+	released := make(chan struct{})
+	watchdog := time.AfterFunc(2*time.Second, func() {
+		_ = second.Rollback()
+		close(released)
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	actions, err := server.CodeAction(ctx, params)
+	if !watchdog.Stop() {
+		<-released
+		t.Fatal("canceled code action waited for a database connection")
+	}
+	_ = second.Rollback()
+	if !errors.Is(err, context.DeadlineExceeded) || len(actions) != 0 {
+		t.Fatalf("got %d actions, %v, want no actions and deadline exceeded", len(actions), err)
 	}
 }
 

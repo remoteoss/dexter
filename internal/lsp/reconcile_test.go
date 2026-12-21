@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -271,14 +272,18 @@ func TestReconcile_CancelWorkBeforeColdBuild(t *testing.T) {
 	server, cleanup := setupTestServer(t)
 	defer cleanup()
 	writeTestFile(t, server.projectRoot, "lib/gen1.ex", moduleSource(1, 0))
+	before, err := server.store.IndexNames()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	server.index.CancelWork()
 	reindexOnce(t, server)
 	if !server.store.IsEmpty() {
 		t.Error("a canceled cold build stored files")
 	}
-	if names, err := server.store.IndexNames(); err != nil || len(names) != 6 {
-		t.Errorf("indexes after a canceled cold build: %v (%v)", names, err)
+	if names, err := server.store.IndexNames(); err != nil || !slices.Equal(names, before) {
+		t.Errorf("indexes after a canceled cold build: %v (%v), want %v", names, err, before)
 	}
 
 	next := NewServer(server.store, server.projectRoot)

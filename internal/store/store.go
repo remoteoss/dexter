@@ -535,6 +535,10 @@ const createIndexesSQL = `
 		-- leads with module and cannot be seeked by function alone. The partial
 		-- index holds only the __using__ rows, so the scan becomes a small range.
 		CREATE INDEX IF NOT EXISTS idx_definitions_using ON definitions(module, file_id) WHERE function = '__using__';
+		-- Alias lookups know at least the dot and one character. Seek by the
+		-- last two characters, then check the full suffix in module order.
+		CREATE INDEX IF NOT EXISTS idx_definitions_alias ON definitions(substr(module, -2), module)
+			WHERE function = '' AND kind IN ('module', 'defprotocol');
 	`
 
 // dropIndexesSQL removes every index the symbol tables have had, current and
@@ -551,6 +555,7 @@ const dropIndexesSQL = `
 		DROP INDEX IF EXISTS idx_refs_function_kind;
 		DROP INDEX IF EXISTS idx_definitions_delegate_to;
 		DROP INDEX IF EXISTS idx_definitions_using;
+		DROP INDEX IF EXISTS idx_definitions_alias;
 	`
 
 func (s *Store) CreateIndexes() error {
@@ -1471,13 +1476,8 @@ type CompletionResult struct {
 	Params   string
 }
 
-// SearchModulesBySuffix returns modules whose name ends with the given suffix.
-// For example, "Accounts" matches "MyApp.Accounts" and "RandomAPI.Client"
-// matches "MyApp.RandomAPI.Client".
 // ModuleNamesBySuffix returns up to limit names of modules, protocols, and
-// impls that are segment or end in "."+segment, in order. With no kind
-// filter the scan reads idx_definitions_module_function alone, which is
-// faster than SearchModulesBySuffix on a large index.
+// impls that are segment or end in "."+segment, in order.
 func (s *Store) ModuleNamesBySuffix(segment string, limit int) ([]string, error) {
 	rows, err := s.db.Query(
 		"SELECT DISTINCT module FROM definitions WHERE function = '' AND (module = ? OR module LIKE ?) ORDER BY module LIMIT ?",
@@ -1498,24 +1498,29 @@ func (s *Store) ModuleNamesBySuffix(segment string, limit int) ([]string, error)
 	return out, rows.Err()
 }
 
-func (s *Store) SearchModulesBySuffix(segment string) ([]CompletionResult, error) {
-	rows, err := s.db.Query(
-		"SELECT DISTINCT module FROM definitions WHERE (module = ? OR module LIKE ?) AND function = '' AND kind IN ('module', 'defprotocol') ORDER BY module LIMIT 20",
-		segment, "%."+segment,
-	)
+const aliasCandidatesQuery = `
+	SELECT DISTINCT module FROM definitions
+	WHERE function = '' AND kind IN ('module', 'defprotocol')
+	  AND substr(module, -2) = substr(?1, -2)
+	  AND substr(module, -length(?1)) = ?1
+	ORDER BY module LIMIT ?2`
+
+// AliasCandidates returns distinct modules and protocols ending in "."+ref.
+// Match the literal, case-sensitive suffix before limiting the result.
+func (s *Store) AliasCandidates(ctx context.Context, ref string, limit int) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, aliasCandidatesQuery, "."+ref, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
-	var results []CompletionResult
+	var results []string
 	for rows.Next() {
-		var r CompletionResult
-		if err := rows.Scan(&r.Module); err != nil {
+		var module string
+		if err := rows.Scan(&module); err != nil {
 			return nil, err
 		}
-		r.Kind = "module"
-		results = append(results, r)
+		results = append(results, module)
 	}
 	return results, rows.Err()
 }
@@ -1709,6 +1714,16 @@ func (s *Store) LookupModule(module string) ([]LookupResult, error) {
 		"SELECT f.path, d.line, d.kind, d.arity, d.delegate_to, d.delegate_as FROM definitions d JOIN files f ON f.id = d.file_id WHERE d.module = ? AND d.function = '' AND d.kind IN ('module', 'defprotocol', 'defimpl')",
 		module,
 	)
+}
+
+// ModuleExists checks for an exact match with the same kinds as LookupModule.
+func (s *Store) ModuleExists(ctx context.Context, module string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM definitions
+		WHERE module = ? AND function = '' AND kind IN ('module', 'defprotocol', 'defimpl')
+	)`, module).Scan(&exists)
+	return exists, err
 }
 
 // ModuleFile returns the file of module's first definition (the one
