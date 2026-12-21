@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.8.2] - 2026-12-20
+
+### Upgrading from 0.8.1
+
+- Restart any editors and MCP clients that were open during the upgrade. The first v0.8.2 client to connect to a project automatically replaces its running v0.8.1 daemon and rebuilds the index once. Navigation is limited until Dexter reports that the rebuild is complete.
+
+### Fixed
+
+- **Call hierarchy follows functions across line breaks.** When a guard starts on the next line, **Calls From** and `dexter_references` with `callees: true` now list calls in the function body. Incoming calls identify the enclosing function. Dexter also handles `do` and `do:` on separate lines.
+- **Navigation finds more Elixir declarations and calls.** Dexter now indexes infix operator definitions, parenthesized definitions, and literal function names in `unquote`. It also finds calls inside heredoc interpolation and counts arguments correctly when a piped call breaks before the dot.
+- **Add alias offers up to 100 matches.** The Quick Fix menu previously stopped at five. Dexter matches the full suffix and its capitalization before applying the limit. For example, if `Context` has too many matches, type `TicketReader.Context` in your code and invoke Quick Fix again. Indexed lookups keep the menu responsive in large projects, and editors can cancel stale requests.
+
 ## [0.8.1] - 2026-12-06
 
 ### Upgrading from 0.8.0
