@@ -6007,6 +6007,28 @@ func hasRange(ranges []protocol.FoldingRange, start, end uint32) bool {
 	return false
 }
 
+func TestFoldingRanges_Documentation(t *testing.T) {
+	for _, tc := range []struct {
+		prefix string
+		want   protocol.FoldingRangeKind
+	}{
+		{"@doc ", protocol.CommentFoldingRange},
+		{"@moduledoc ~S", protocol.CommentFoldingRange},
+		{"@typedoc ", protocol.CommentFoldingRange},
+		{"@doc ~s", protocol.CommentFoldingRange},
+		{"@moduledoc ", protocol.CommentFoldingRange},
+		{"@example ", ""},
+		{"value = ", ""},
+	} {
+		ranges := runFoldingRanges(t, tc.prefix+`"""
+Some text.
+"""`)
+		if len(ranges) != 1 || !hasRange(ranges, 0, 2) || ranges[0].Kind != tc.want {
+			t.Errorf("%q: want fold 0-2 with kind %q, got %+v", tc.prefix, tc.want, ranges)
+		}
+	}
+}
+
 func TestFoldingRanges_Map(t *testing.T) {
 	result := runFoldingRanges(t, `foo = %{
   a: 1,
