@@ -6399,20 +6399,23 @@ func (s *Server) FoldingRanges(ctx context.Context, params *protocol.FoldingRang
 		tok := tokens[i]
 
 		switch tok.Kind {
-		case parser.TokHeredoc:
-			// Heredocs are single tokens spanning multiple lines — fold them
-			// Find the end line by scanning for last newline in the token
-			startLine := tok.Line
-			endLine := startLine
-			for j := tok.Start; j < tok.End; j++ {
-				if source[j] == '\n' {
-					endLine++
+		case parser.TokHeredoc, parser.TokSigil:
+			var kind protocol.FoldingRangeKind
+			if i > 0 {
+				prev := tokens[i-1]
+				// The tokenizer leaves @typedoc as a generic attribute.
+				if prev.Kind == parser.TokAttrDoc || (prev.Kind == parser.TokAttr && string(source[prev.Start:prev.End]) == "@typedoc") {
+					kind = protocol.CommentFoldingRange
 				}
 			}
-			if endLine > startLine {
+			if tok.Kind == parser.TokSigil && kind == "" {
+				continue
+			}
+			if endLine := tok.EndLine(source); endLine > tok.Line {
 				ranges = append(ranges, protocol.FoldingRange{
-					StartLine: uint32(startLine - 1), // convert to 0-based
+					StartLine: uint32(tok.Line - 1),
 					EndLine:   uint32(endLine - 1),
+					Kind:      kind,
 				})
 			}
 
