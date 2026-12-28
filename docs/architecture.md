@@ -68,8 +68,9 @@ The indexer and language service share the declaration scanners in
 `internal/parser/token_walk.go` for function heads, module heads, and quotes.
 The indexer scans the head and then walks the body in its main pass. Features
 that need an explicit body range use `ScanDeclarationBody` on the same tokens.
-Index version 18 rebuilds stale declaration arities, inline-module members, and call
-references. Contract version 7 makes frontends replace daemons serving the previous index.
+Index version 19 rebuilds stale call references, including imported calls whose
+targets depend on scope and arity. Contract version 8 makes frontends replace
+daemons serving the previous index.
 
 | LSP method | Handler | Notes |
 |---|---|---|
@@ -83,15 +84,19 @@ references. Contract version 7 makes frontends replace daemons serving the previ
 | `textDocument/signatureHelp` | `SignatureHelp` | Resolves call context then looks up function |
 | `textDocument/codeAction` | `CodeAction` | Add alias quick-fix |
 | `callHierarchy/incomingCalls` | `IncomingCalls` | `ReferenceNames` (the same sites as references, the CLI, and MCP), grouped by `CallerResolver`: the enclosing def, or the `test "..."`/`describe`/other macro block, or the module body |
-| `callHierarchy/outgoingCalls` | `OutgoingCalls` | `CalleesOf`: indexed calls in each clause's body plus unqualified calls resolved as definition resolves them; each callee located with `LookupName` (use chain, generated), stdlib left out |
+| `callHierarchy/outgoingCalls` | `OutgoingCalls` | `CalleesOf`: indexed calls and the same unqualified calls and captures as references (`walkBareCalls`) across defaults, guards and bodies, resolved as definition resolves them; each callee located with `LookupName` (use chain, generated), stdlib left out |
 | `workspace/symbol` | `Symbols` | `SearchNames` (shared with MCP search): one row per function, injected and generated members for a `Module.function` query |
+
+### Testing call hierarchy
+
+When adding a call form, exercise it in `TestCallHierarchyMatchesElixir` in `internal/lsp/call_audit_test.go`. The test compiles a self-contained fixture with an Elixir tracer and compares both hierarchy directions independently by caller, resolved target, arity and line. It checks for unexpected edges as well as missing ones. This catches omissions shared by both directions that the parser's argument-count comparison cannot detect. Use `checkNavigation` for definition, references and the full rename from each occurrence, including a same-named function in another module. The Elixir integration job runs both checks.
 
 ## Core resolution flow
 
 All navigation features share the same bare-function resolution priority via `resolveBareFunctionModule`:
 
-1. **Current file** — `LookupFunctionInFile(filePath, fn, lineNum)`: checks the enclosing module first (respects sibling nested modules via `LookupEnclosingModule`), then other modules in the same file
-2. **Explicit imports** — `import SomeMod` declarations in scope (`ExtractAliasesInScope` is scope-aware per defmodule)
+1. **Enclosing module** — check its callable definitions at the call's arity
+2. **Explicit imports** — check imported definitions at that arity using the same `only:` and `except:` keys as indexing and rename. A same-file definition is a fallback for incomplete code.
 3. **Use chains** — `ExtractUsesWithOpts` extracts `use Mod, key: Val` with consumer opts, then `resolveModuleViaUseChainWithOpts` walks the `__using__` chain resolving dynamic `import unquote(var)` bindings with the actual opts
 4. **Kernel** — always in scope
 

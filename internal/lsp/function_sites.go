@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/remoteoss/dexter/internal/parser"
@@ -93,6 +94,15 @@ func (c *siteCollector) add(site renameSite) {
 	c.sites = append(c.sites, site)
 }
 
+func newParsedSource(text string) *parsedSource {
+	src := []byte(text)
+	res := parser.TokenizeFull(src)
+	return &parsedSource{
+		text: text, src: src, tokens: res.Tokens, lineStarts: res.LineStarts,
+		interp: res.Interp, interpSpans: res.InterpSpans,
+	}
+}
+
 // source returns the text and tokens of path, or nil when it cannot be read.
 func (c *siteCollector) source(path string) *parsedSource {
 	if p, ok := c.parsed[path]; ok {
@@ -100,9 +110,7 @@ func (c *siteCollector) source(path string) *parsedSource {
 	}
 	var p *parsedSource
 	if text, _, ok := c.s.readFileText(path); ok {
-		src := []byte(text)
-		res := parser.TokenizeFull(src)
-		p = &parsedSource{text: text, src: src, tokens: res.Tokens, interp: res.Interp, lineStarts: res.LineStarts}
+		p = newParsedSource(text)
 	}
 	c.parsed[path] = p
 	return p
@@ -160,9 +168,7 @@ func (c *siteCollector) prefetch(paths []string, name string) {
 			readable[i] = true
 			return nil
 		}
-		src := []byte(text)
-		res := parser.TokenizeFull(src)
-		results[i] = &parsedSource{text: text, src: src, tokens: res.Tokens, interp: res.Interp, lineStarts: res.LineStarts}
+		results[i] = newParsedSource(text)
 		readable[i] = true
 		return nil
 	})
@@ -409,7 +415,7 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		// Bare calls and captures: functionName(...), |> functionName,
 		// &functionName/1. Only the ones of the module: a nested module in
 		// the same file can have its own function of the same name.
-		for _, lineNum := range findBareCallLines(p.src, p.tokens, p.interp, functionName) {
+		for _, lineNum := range findBareCallLines(p.src, p.tokens, p.interp, p.interpSpans, functionName) {
 			if inModule(filePath, lineNum) {
 				c.add(renameSite{module: module, filePath: filePath, line: lineNum, bareOK: true, kind: kindAt(p, lineNum), ownArities: ownArities})
 			}
@@ -425,7 +431,7 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 	// cannot edit them, and references list only their indexed sites.
 	isMacro := false
 	for _, r := range defResults {
-		if r.Kind == "defmacro" || r.Kind == "defmacrop" {
+		if r.Kind == "defmacro" || r.Kind == "defmacrop" || r.Kind == "defguard" || r.Kind == "defguardp" {
 			isMacro = true
 		}
 	}
@@ -448,6 +454,12 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 	}
 	c.prefetch(scanPaths, functionName)
 	importScan := make(map[string]*importScanFile)
+	type allowedImport struct {
+		scope   scopedImport
+		arities map[int]bool
+		enabled bool
+	}
+	allowed := make(map[string][]allowedImport)
 	for _, r := range importRefs {
 		if r.Kind != "import" || !importFiles[r.FilePath] {
 			continue
@@ -462,19 +474,41 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		if f == nil {
 			continue
 		}
-		opts := f.importAt(r.Line)
+		imp := f.importAt(r.Line)
+		opts := imp.opts
 		// The function's key in an only: or except: list is renamed with
 		// it, on whatever line of the list it stands.
 		kind := siteImportOnly
-		if opts.kind == "except" {
+		if opts.Kind == "except" {
 			kind = siteImportExcept
 		}
-		for _, line := range opts.names[functionName] {
-			c.add(renameSite{module: module, filePath: r.FilePath, line: line, includeKeyword: true, kind: kind})
+		for _, key := range opts.Keys {
+			if key.Name == functionName {
+				c.add(renameSite{module: module, filePath: r.FilePath, line: key.Line, includeKeyword: true, kind: kind})
+			}
 		}
-		if opts.imports(functionName, isMacro) {
+		var arities map[int]bool
+		for a := range ownArities {
+			if opts.Allows(functionName, a) {
+				if len(ownArities) == 1 {
+					arities = ownArities
+					break
+				}
+				if arities == nil {
+					arities = make(map[int]bool)
+				}
+				arities[a] = true
+			}
+		}
+		enabled := arities != nil || len(ownArities) == 0 && opts.Allows(functionName, -1)
+		if opts.All == ":functions" && isMacro || opts.All == ":macros" && !isMacro {
+			enabled = false
+		}
+		if enabled {
 			importScan[r.FilePath] = f
 		}
+		// Keep exclusions too. A later import can clear an earlier one.
+		allowed[r.FilePath] = append(allowed[r.FilePath], allowedImport{imp, arities, enabled})
 	}
 	for filePath := range usingImporters {
 		if _, ok := importScan[filePath]; ok {
@@ -485,14 +519,27 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		}
 	}
 	type bareHit struct {
-		path string
+		path    string
+		arities map[int]bool
 		bareCallHit
 	}
 	var hits []bareHit
 	enclosingSet := map[string]bool{}
 	for filePath, f := range importScan {
 		for _, h := range f.callsOf(functionName) {
-			hits = append(hits, bareHit{filePath, h})
+			visible := usingImporters[filePath]
+			var arities map[int]bool
+			// LookupReferences returns the target module's imports in source order.
+			for _, imp := range slices.Backward(allowed[filePath]) {
+				if imp.scope.inScope(h.line) {
+					visible, arities = imp.enabled, imp.arities
+					break
+				}
+			}
+			if !visible {
+				continue
+			}
+			hits = append(hits, bareHit{filePath, arities, h})
 			if h.module != "" && h.module != module {
 				enclosingSet[h.module] = true
 			}
@@ -518,41 +565,9 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		site := renameSite{module: module, filePath: h.path, line: h.line, bareOK: true, kind: kind}
 		if h.module != "" && h.module != module {
 			site.localArities = local[h.module]
+			site.ownArities = h.arities
 		}
 		c.add(site)
 	}
 	return nil
-}
-
-// ownBareCallLines is findBareCallLines for the file of a module that
-// defines name with the arities own: a line whose calls of name all have a
-// known arity that is not one of them calls a function that the module
-// imports, and is left out. A call whose arity cannot be read stays.
-func ownBareCallLines(p *parsedSource, name string, own map[int]bool) []int {
-	lines := findBareCallLines(p.src, p.tokens, p.interp, name)
-	if len(own) == 0 || len(lines) == 0 {
-		return lines
-	}
-	foreign := make(map[int]bool)
-	mine := make(map[int]bool)
-	for i, t := range p.tokens {
-		if t.Kind != parser.TokIdent || parser.TokenText(p.src, t) != name {
-			continue
-		}
-		if parser.FollowsDot(p.tokens, i) {
-			continue
-		}
-		if lo, hi, known := tokenArity(p.src, p.tokens, i); known && !anyArityIn(own, lo, hi) {
-			foreign[t.Line] = true
-		} else {
-			mine[t.Line] = true
-		}
-	}
-	out := lines[:0:0]
-	for _, l := range lines {
-		if mine[l] || !foreign[l] {
-			out = append(out, l)
-		}
-	}
-	return out
 }

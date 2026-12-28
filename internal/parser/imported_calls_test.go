@@ -17,6 +17,62 @@ func TestParseText_ImportedCalls(t *testing.T) {
 		notWant []string
 	}{
 		{
+			name: "block belongs to outer call after anonymous function argument",
+			src: `defmodule MyApp.Worker do
+  import SharedLib.Tools
+  def run(value) do
+    combine :ok, fn -> :foo end, value do
+      :done
+    end
+  end
+end`,
+			want:    []string{"SharedLib.Tools.combine:4:call"},
+			notWant: []string{"SharedLib.Tools.value:4:call"},
+		},
+		{
+			name: "imported calls share pipe and signed argument syntax with local calls",
+			src: `defmodule MyApp.Worker do
+  import SharedLib.Tools, only: [decorate: 1]
+  def wrapped(x), do: x |> ((decorate))
+  def continued(x), do: x |>
+    decorate
+  def block do
+    decorate -1
+  end
+  def capture, do: &(
+    decorate/1
+  )
+  def no_call(decorate), do: decorate - 1
+end`,
+			want:    []string{"SharedLib.Tools.decorate:3:call", "SharedLib.Tools.decorate:5:call", "SharedLib.Tools.decorate:7:call", "SharedLib.Tools.decorate:10:call"},
+			notWant: []string{"SharedLib.Tools.decorate:12:call"},
+		},
+		{
+			name: "filters distinguish arities of the same name",
+			src: `defmodule MyApp.Worker do
+  import SharedLib.One, only: [valid: 1, valid: 3]
+  import SharedLib.Two, except: [valid: 1, valid: 3]
+  def one(x), do: valid(x)
+  def two(x), do: "#{valid(x, :ok)}"
+  def three(x), do: x |> valid(1, 2)
+end`,
+			want:    []string{"SharedLib.One.valid:4:call", "SharedLib.Two.valid:5:call", "SharedLib.One.valid:6:call"},
+			notWant: []string{"SharedLib.Two.valid:4:call", "SharedLib.One.valid:5:call", "SharedLib.Two.valid:6:call"},
+		},
+		{
+			name: "imported and local calls in interpolations",
+			src: `defmodule MyApp.Worker do
+  import SharedLib.Tools, only: [format: 2]
+  defp format(x), do: x
+  def local(x), do: "#{format(x)}"
+  def imported(x), do: "#{format(x, :tag)}"
+  def remote(x), do: "#{Other.format(x, :tag)}"
+  def variable(format), do: "#{format}"
+end`,
+			want:    []string{"SharedLib.Tools.format:5:call"},
+			notWant: []string{"SharedLib.Tools.format:4:call", "SharedLib.Tools.format:6:call", "SharedLib.Tools.format:7:call"},
+		},
+		{
 			name: "only list",
 			src: `defmodule A do
   import Q, only: [from: 2]
@@ -284,6 +340,8 @@ func TestCallArity(t *testing.T) {
 		{"x |> f", 1},
 		{"f(a) do\n :ok\nend", 2},
 		{"case f(a) do\n _ -> :ok\nend", 1},
+		{"outer :ok, fn -> :ok end, f do\n :ok\nend", -1},
+		{"outer :ok, fn -> if ok do :ok end end, f(a) do\n :ok\nend", 1},
 		{"x = Mod.f(a) do\n :ok\nend", 2},
 		{"g(f(a)) do\n :ok\nend", 1},
 		{"f(fn x -> x end, b)", 2},
@@ -292,6 +350,12 @@ func TestCallArity(t *testing.T) {
 		{"f a, b: 1", 2},
 		{"f", -1},
 		{"&f/3", 3},
+		{"&((f/3))", 3},
+		{"&(\n  f/3\n)", 3},
+		{"x |> ((f))", 1},
+		{"x |> ((Mod.f(a)))", 2},
+		{"x |> ((f(a).value))", 1},
+		{"&((f/3) + 1)", -1},
 		{"f(a, <<b, c>>)", 2},
 		{"f(<<b::size(8), c>>)", 1},
 		{"f(a >>> 1, b <<< 2)", 2},

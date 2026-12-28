@@ -29,11 +29,15 @@ func TestNoParenArgCount(t *testing.T) {
 		{"foo <<1, 2>>\n", 1},
 		{"foo <<< 1\n", -1},
 		{"foo x >>> 1, y\n", 2},
-		// A capture is an argument; a unary minus is not surely one.
+		// An adjacent sign starts an argument. Spaced operators do arithmetic.
 		{"foo &bar/1\n", 1},
 		{"foo &(&1 + 1), x\n", 2},
 		{"foo && bar\n", -1},
-		{"foo -1\n", -1},
+		{"foo -1\n", 1},
+		{"foo +1\n", 1},
+		{"foo - 1\n", -1},
+		{"foo-1\n", -1},
+		{"foo ++ xs\n", -1},
 		{"foo <<\n  1,\n  2\n>>\n", 1},
 		{"foo <<\n  1\n>>, x\n", 2},
 	}

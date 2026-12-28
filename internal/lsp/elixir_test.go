@@ -3625,6 +3625,29 @@ end
 // TestModuleScopeConsistency verifies that functions handling module scope
 // produce consistent results for tricky edge cases.
 func TestModuleScopeConsistency(t *testing.T) {
+	t.Run("guard imports in an inline module", func(t *testing.T) {
+		const src = `defmodule MyApp.Outer do
+  import SharedLib.Base, only: [valid: 1]
+  defmodule Inner, do: (
+    import SharedLib.Extra, only: [valid: 2]
+    def run(x) when valid(x) and valid(x, 1), do: x
+  )
+  def check(x) when valid(x), do: x
+end`
+		tf := NewTokenizedFile(src)
+		for _, tc := range []struct {
+			line, arity int
+			want        []string
+		}{
+			{4, 1, []string{"SharedLib.Base"}}, {4, 2, []string{"SharedLib.Extra"}},
+			{6, 1, []string{"SharedLib.Base"}}, {6, 2, nil},
+		} {
+			got := tf.importsFor("valid", tc.arity, tc.line, nil)
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("line %d valid/%d imports %v, want %v", tc.line+1, tc.arity, got, tc.want)
+			}
+		}
+	})
 	// These test cases have historically caused divergence between similar functions
 	testCases := []struct {
 		name           string
@@ -3882,6 +3905,8 @@ func TestDepthTrackingConsistency(t *testing.T) {
 				t.Errorf("rename scope = %q, want %q", got, want)
 			}
 
+			_ = scopedImports(source, tokens, 0)
+
 			// ExtractAliasesInScope
 			_ = ExtractAliasesInScope(tc.text, tc.line)
 
@@ -3984,7 +4009,7 @@ func findBareFunctionCalls(text string, functionName string) []int {
 	}
 	source := []byte(text)
 	full := parser.TokenizeFull(source)
-	return findBareCallLines(source, full.Tokens, full.Interp, functionName)
+	return findBareCallLines(source, full.Tokens, full.Interp, full.InterpSpans, functionName)
 }
 
 // Keyword.merge names modules the options can pass on: the use-chain graph
@@ -4039,6 +4064,27 @@ func TestHelperQuoteDeclarationBoundaries(t *testing.T) {
 			imports, _, _, _, _ := parseHelperQuoteBlock(lines, "build", nil)
 			if !slices.Equal(imports, []string{"MyApp.Shared"}) {
 				t.Errorf("helper imports = %v, want MyApp.Shared", imports)
+			}
+		})
+	}
+}
+
+// A generated router has many calls but few matches for most names.
+// Measure the scan independently of tokenization and database lookups.
+func BenchmarkFindBareCallLines(b *testing.B) {
+	group := "scope \"/items\" do\n" + strings.Repeat("  get \"/:id\", MyApp.Controller, :show\n", 100) + "end\n"
+	src := []byte(strings.Repeat(group, 100))
+	res := parser.TokenizeFull(src)
+	for _, tc := range []struct {
+		name string
+		want int
+	}{{"scope", 100}, {"get", 10000}} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if lines := findBareCallLines(src, res.Tokens, res.Interp, res.InterpSpans, tc.name); len(lines) != tc.want {
+					b.Fatalf("got %d matches, want %d", len(lines), tc.want)
+				}
 			}
 		})
 	}

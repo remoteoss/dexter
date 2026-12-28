@@ -257,3 +257,21 @@ func (w *TokenWalker) TextAt(pos int) string {
 	}
 	return TokenText(w.Source, w.Tokens[pos])
 }
+
+// NextIdentifier advances to the first matching identifier at or after the
+// current position, without tracking depth. An empty name matches any identifier.
+// Advance past the match before calling again.
+func (w *TokenWalker) NextIdentifier(name string) bool {
+	tokens, source := w.Tokens, w.Source
+	for i := w.pos; i < len(tokens); i++ {
+		if tokens[i].Kind != TokIdent {
+			continue
+		}
+		if name == "" || TokenText(source, tokens[i]) == name {
+			w.pos = i
+			return true
+		}
+	}
+	w.pos = len(tokens)
+	return false
+}

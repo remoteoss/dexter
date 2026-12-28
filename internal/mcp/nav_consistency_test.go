@@ -305,3 +305,28 @@ end
 	out = e.callTool("dexter_search", map[string]any{"query": "qqqnothing"})
 	wantContains(t, out, "not file names; a space works as a dot")
 }
+
+func TestReferencesTool_SplitGuardImports(t *testing.T) {
+	e := setupUseChainProject(t)
+	e.indexFile("lib/my_app/guards.ex", `defmodule SharedLib.One do
+  defguard valid(x) when is_integer(x)
+end
+defmodule SharedLib.Two do
+  defguard valid(x, y) when x == y
+end
+defmodule MyApp.Flow do
+  import SharedLib.One
+  import SharedLib.Two
+  defguardp ready(x) when valid(x)
+  def run(x)
+      when ready(x)
+      when valid(x, :ok), do: x
+end
+`)
+	out := e.callTool("dexter_references", map[string]any{"module": "SharedLib.One", "function": "valid"})
+	wantContains(t, out, "10: defguardp ready(x) when valid(x)")
+	wantNotContains(t, out, "valid(x, :ok)")
+	out = e.callTool("dexter_references", map[string]any{"module": "MyApp.Flow", "function": "run", "callees": true})
+	wantContains(t, out, "MyApp.Flow.ready - defined at lib/my_app/guards.ex:10; called at line 12", "SharedLib.Two.valid - defined at lib/my_app/guards.ex:5; called at line 13")
+	wantNotContains(t, out, "SharedLib.One.valid")
+}

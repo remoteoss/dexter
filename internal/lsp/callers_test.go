@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -430,4 +431,195 @@ end`)
 	}) {
 		t.Errorf("incoming = %v, %v", got, err)
 	}
+}
+
+func TestCallHierarchyLocalGuards(t *testing.T) {
+	s, cleanup := setupTestServer(t)
+	defer cleanup()
+	const src = `defmodule MyApp.Worker do
+  defguardp valid(x) when is_integer(x)
+  defguard positive(x) when valid(x) and x > 0
+
+  def process(x)
+      when valid(x) and x < 0 do
+    normalize(x)
+  end
+  def process(x) when valid(x) and positive(x), do: x
+
+  defp normalize(x), do: -x
+end
+
+defmodule SharedLib.Worker do
+  defguardp valid(x) when is_atom(x)
+  def process(x) when valid(x), do: x
+end
+`
+	checkNavigation(t, src, "valid", []int{2, 3, 6, 9})
+	indexFile(t, s.store, s.projectRoot, "lib/worker.ex", src)
+	in, err := s.IncomingCalls(context.Background(), &protocol.CallHierarchyIncomingCallsParams{
+		Item: protocol.CallHierarchyItem{Data: map[string]string{"module": "MyApp.Worker", "function": "valid"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	callers := map[string][]int{}
+	for _, c := range in {
+		for _, r := range c.FromRanges {
+			callers[c.From.Name] = append(callers[c.From.Name], int(r.Start.Line)+1)
+		}
+	}
+	expected := map[string][]int{"MyApp.Worker.positive/1": {3}, "MyApp.Worker.process/1": {6, 9}}
+	if !maps.EqualFunc(callers, expected, slices.Equal[[]int]) {
+		t.Errorf("valid incoming = %v, want %v", callers, expected)
+	}
+	for name, want := range map[string]map[string][]int{
+		"process":  {"valid": {6, 9}, "normalize": {7}, "positive": {9}},
+		"positive": {"valid": {3}},
+	} {
+		out, err := s.OutgoingCalls(context.Background(), &protocol.CallHierarchyOutgoingCallsParams{
+			Item: protocol.CallHierarchyItem{Data: map[string]string{"module": "MyApp.Worker", "function": name}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string][]int{}
+		for _, call := range out {
+			fn := strings.TrimPrefix(call.To.Name, "MyApp.Worker.")
+			for _, r := range call.FromRanges {
+				got[fn] = append(got[fn], int(r.Start.Line)+1)
+			}
+		}
+		if !maps.EqualFunc(got, want, slices.Equal[[]int]) {
+			t.Errorf("%s outgoing = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestCallHierarchyLocalSites(t *testing.T) {
+	const src = `defmodule SharedLib.Worker do
+  def format(x), do: x
+end
+
+defmodule MyApp.Worker do
+  defp format(x), do: x
+  def defaulted(x \\ format(1)), do: x
+  def interpolated(x), do: "#{format(x)}"
+  def inline(x), do: format x
+  def assigned(x) do
+    y = format x
+    y
+  end
+  def captured(), do: &format/1
+  def piped(x), do: x |> format
+  def block(x) do
+    format x
+  end
+  def mixed(x) do
+    text = "#{format(x)}"
+    {text, format(x)}
+  end
+  def unrelated(format), do: {format, SharedLib.Worker.format(format)}
+  def in_pipe(x), do: "#{x |> format}"
+  def in_call(x), do: "#{format x}"
+  def in_capture(), do: "#{inspect(&format/1)}"
+  def wrapped_capture(), do: &(format/1)
+  def wrapped_pipe(x), do: x |> (format)
+  def wrapped_call(x), do: x |> (format())
+  def mapped(xs), do: Enum.map(xs, &format(&1))
+  def matched(x) do
+    with {:ok, value} <- format(x), do: value
+  end
+  def binary(x), do: <<format(x)::8>>
+  def nested(x), do: fn -> format(x) end
+  def template(x), do: ~s[value=#{format(x)}]
+  def isolated(x), do: """
+  #{format(x)}
+  """
+  def conditional(x) do
+    case x do
+      {:ok, v} -> format(v)
+      _ -> :error
+    end
+  end
+  def negative(), do: format -1
+  def positive(), do: format +1
+  def deep_pipe(x), do: x |> ((format))
+  def deep_capture(), do: &((format/1))
+  def multiline_capture(), do: &(
+    format/1
+  )
+end`
+	const mod = "MyApp.Worker"
+	want := map[string][]int{
+		"defaulted/1": {7}, "interpolated/1": {8}, "inline/1": {9},
+		"assigned/1": {11}, "captured/0": {14}, "piped/1": {15},
+		"block/1": {17}, "mixed/1": {20, 21},
+		"in_pipe/1": {24}, "in_call/1": {25}, "in_capture/0": {26},
+		"wrapped_capture/0": {27}, "wrapped_pipe/1": {28}, "wrapped_call/1": {29},
+		"mapped/1": {30}, "matched/1": {32}, "binary/1": {34}, "nested/1": {35},
+		"template/1": {36}, "isolated/1": {38}, "conditional/1": {42},
+		"negative/0": {46}, "positive/0": {47}, "deep_pipe/1": {48}, "deep_capture/0": {49}, "multiline_capture/0": {51},
+	}
+	s, cleanup := setupTestServer(t)
+	defer cleanup()
+	indexFile(t, s.store, s.projectRoot, "lib/worker.ex", src)
+	item := func(fn string) protocol.CallHierarchyItem {
+		return protocol.CallHierarchyItem{Data: map[string]string{"module": mod, "function": fn}}
+	}
+	ctx := context.Background()
+	in, err := s.IncomingCalls(ctx, &protocol.CallHierarchyIncomingCallsParams{Item: item("format")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][]int{}
+	for _, c := range in {
+		name := strings.TrimPrefix(c.From.Name, mod+".")
+		for _, r := range c.FromRanges {
+			got[name] = append(got[name], int(r.Start.Line)+1)
+		}
+	}
+	if !maps.EqualFunc(got, want, slices.Equal[[]int]) {
+		t.Errorf("incoming = %v, want %v", got, want)
+	}
+	for caller, lines := range want {
+		fn, _, _ := strings.Cut(caller, "/")
+		out, err := s.OutgoingCalls(ctx, &protocol.CallHierarchyOutgoingCallsParams{Item: item(fn)})
+		if err != nil || len(out) != 1 || out[0].To.Name != mod+".format" {
+			t.Errorf("%s outgoing = %+v, %v", fn, out, err)
+			continue
+		}
+		var actual []int
+		for _, r := range out[0].FromRanges {
+			actual = append(actual, int(r.Start.Line)+1)
+		}
+		if !slices.Equal(actual, lines) {
+			t.Errorf("%s outgoing lines = %v, want %v", fn, actual, lines)
+		}
+	}
+	out, err := s.CalleesOf(mod, "unrelated")
+	if err != nil || len(out) != 1 || out[0].Module != "SharedLib.Worker" || out[0].Function != "format" {
+		t.Errorf("unrelated outgoing = %+v, %v", out, err)
+	}
+	lines := []int{6}
+	for _, sites := range want {
+		lines = append(lines, sites...)
+	}
+	slices.Sort(lines)
+	renamed := checkNavigation(t, src, "format", lines)
+	t.Run("Elixir", func(t *testing.T) {
+		const assertions = `
+1 = MyApp.Worker.wrapped_capture().(1)
+2 = MyApp.Worker.wrapped_pipe(2)
+3 = MyApp.Worker.deep_capture().(3)
+3 = MyApp.Worker.multiline_capture().(3)
+4 = MyApp.Worker.deep_pipe(4)
+-1 = MyApp.Worker.negative()
+1 = MyApp.Worker.positive()
+"5" = MyApp.Worker.in_pipe(5)
+"6" = MyApp.Worker.in_call(6)
+{7, 7} = MyApp.Worker.unrelated(7)
+`
+		checkElixir(t, src+assertions)
+		checkElixir(t, renamed+assertions)
+	})
 }

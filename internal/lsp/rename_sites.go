@@ -285,8 +285,9 @@ type siteFile struct {
 	// arities, when set, are the only arities to rename (a callback
 	// family); tokenIndex maps the offset of a name token to its index in
 	// the main token stream, for arityOK.
-	arities    *arityFilter
-	tokenIndex map[int]int
+	arities     *arityFilter
+	tokenIndex  map[int]int
+	interpArity map[int]int // call arity by byte offset inside #{}
 	// typeName holds the offsets of the name tokens in a typespec that are
 	// types: all but the name in a @spec or @callback head.
 	typeName map[int]bool
@@ -323,14 +324,21 @@ func (sf *siteFile) ensureTokens() {
 		}
 		i = end
 	}
+	interp := parser.InterpArities{Source: src, Spans: res.InterpSpans}
 	for k, toks := range [][]parser.Token{res.Tokens, res.Interp} {
 		for i, t := range toks {
 			if t.Kind == parser.TokIdent && t.End-t.Start == len(name) && string(src[t.Start:t.End]) == name {
 				sf.code[t.Start] = true
 				if k == 0 {
 					sf.tokenIndex[t.Start] = i
-				}
-				if isCallToken(src, toks, i, k == 1) {
+					if _, call := parser.BareCall(src, toks, i, false); call || parser.IsHeadName(toks, i) {
+						sf.call[t.Start] = true
+					}
+				} else if a := interp.Arity(t); a >= 0 {
+					if sf.interpArity == nil {
+						sf.interpArity = make(map[int]int)
+					}
+					sf.interpArity[t.Start] = a
 					sf.call[t.Start] = true
 				}
 			}
@@ -393,10 +401,8 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 				kept = append(kept, c)
 				continue
 			}
-			if i, ok := sf.tokenIndex[sf.lineStarts[site.line-1]+c]; ok {
-				if lo, hi, known := tokenArity(sf.tf.source, sf.tf.tokens, i); known && !anyArityIn(site.localArities, lo, hi) {
-					kept = append(kept, c)
-				}
+			if lo, hi, known := sf.arityAt(sf.lineStarts[site.line-1] + c); known && !anyArityIn(site.localArities, lo, hi) {
+				kept = append(kept, c)
 			}
 		}
 		cols = kept
@@ -405,14 +411,9 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 		sf.ensureTokens()
 		kept := cols[:0:0]
 		for _, c := range cols {
-			if _, qualified := sf.qualifierBefore(site.line, lineText, c); !qualified {
-				if i, ok := sf.tokenIndex[sf.lineStarts[site.line-1]+c]; ok {
-					if lo, hi, known := tokenArity(sf.tf.source, sf.tf.tokens, i); known && !anyArityIn(site.ownArities, lo, hi) {
-						continue
-					}
-				}
+			if _, qualified := sf.qualifierBefore(site.line, lineText, c); qualified || sf.arityOK(sf.lineStarts[site.line-1]+c, site.ownArities) {
+				kept = append(kept, c)
 			}
-			kept = append(kept, c)
 		}
 		cols = kept
 	}
@@ -436,27 +437,18 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 	return out
 }
 
-// arityOK reports whether the name token at offset has one of sf.arities: a
-// definition or a @spec head (with default arguments, a range of arities), a
-// call (one more argument when a pipe gives the first), a capture `&f/2`, or
-// a keyword key `f: 2`. An occurrence whose arity Dexter cannot read (in a
-// #{} interpolation, a call without parentheses) counts.
+func (sf *siteFile) arityAt(offset int) (lo, hi int, known bool) {
+	if i, ok := sf.tokenIndex[offset]; ok {
+		return tokenArity(sf.tf.source, sf.tf.tokens, i)
+	}
+	a, ok := sf.interpArity[offset]
+	return a, a, ok
+}
+
+// Keep unreadable calls. A declaration with defaults covers a range.
 func (sf *siteFile) arityOK(offset int, arities map[int]bool) bool {
-	i, ok := sf.tokenIndex[offset]
-	if !ok {
-		return true
-	}
-	toks, src := sf.tf.tokens, sf.tf.source
-	lo, hi, known := tokenArity(src, toks, i)
-	if !known {
-		return true
-	}
-	for a := range arities {
-		if a >= lo && a <= hi {
-			return true
-		}
-	}
-	return false
+	lo, hi, known := sf.arityAt(offset)
+	return !known || anyArityIn(arities, lo, hi)
 }
 
 // tokenArity reads the arity at the name token toks[i]; see arityOK. lo and
@@ -692,63 +684,6 @@ type parsedSource struct {
 	typespec []bool   // the lines in a typespec; see inTypespec
 }
 
-// bareCallArities returns, for each line, the arities of the unqualified
-// occurrences of name: a call, a capture, a pipe target, or a keyword key,
-// not a definition's own name. An occurrence whose arity cannot be read
-// gives -1. A call inside #{} is read from its interpolation.
-func (p *parsedSource) bareCallArities(name string) map[int][]int {
-	out := make(map[int][]int)
-	add := func(line, a int) {
-		for _, have := range out[line] {
-			if have == a {
-				return
-			}
-		}
-		out[line] = append(out[line], a)
-	}
-	for i, t := range p.tokens {
-		if t.Kind != parser.TokIdent || parser.TokenText(p.src, t) != name || parser.FollowsDot(p.tokens, i) {
-			continue
-		}
-		if i > 0 && isHeadKeyword(p.tokens[i-1].Kind) {
-			// A definition's own name is not a call of it. A line with only
-			// a head gets an empty list: it has no call.
-			if _, seen := out[t.Line]; !seen {
-				out[t.Line] = []int{}
-			}
-			continue
-		}
-		lo, hi, known := tokenArity(p.src, p.tokens, i)
-		if !known {
-			add(t.Line, -1)
-			continue
-		}
-		for a := lo; a <= hi; a++ {
-			add(t.Line, a)
-		}
-	}
-	interpArities := parser.InterpArities{Source: p.src, Spans: p.interpSpans}
-	for i, t := range p.interp {
-		if t.Kind != parser.TokIdent || parser.TokenText(p.src, t) != name || (i > 0 && p.interp[i-1].Kind == parser.TokDot) {
-			continue
-		}
-		add(t.Line, interpArities.Arity(t))
-	}
-	return out
-}
-
-// isHeadKeyword reports whether a token kind starts a definition head, whose
-// next name is the defined function.
-func isHeadKeyword(k parser.TokenKind) bool {
-	switch k {
-	case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
-		parser.TokDefguard, parser.TokDefguardp, parser.TokDefdelegate,
-		parser.TokAttrSpec, parser.TokAttrCallback:
-		return true
-	}
-	return false
-}
-
 // moduleAt is extractEnclosingModuleFromTokens for the 1-based line, from one
 // pass over the tokens for all the lines of the file.
 func (p *parsedSource) moduleAt(line int) string {
@@ -856,93 +791,6 @@ func (q *quoteSpans) contains(src []byte, tokens []parser.Token, offset int) boo
 	return i < len(spans) && spans[i].Start <= offset
 }
 
-// importOptions are the only: or except: options of one import.
-type importOptions struct {
-	kind  string           // "", "only", or "except"
-	names map[string][]int // function → the lines of its keys in the list
-	all   string           // only: :functions or only: :macros
-}
-
-// imports reports whether the import brings name (a macro when macro) in.
-func (o importOptions) imports(name string, macro bool) bool {
-	switch o.kind {
-	case "only":
-		if _, ok := o.names[name]; ok {
-			return true
-		}
-		return (o.all == ":functions" && !macro) || (o.all == ":macros" && macro)
-	case "except":
-		_, ok := o.names[name]
-		return !ok
-	}
-	return true
-}
-
-// parseImportOptions reads the options of the import on line (1-based) from
-// the file's tokens, so a keyword list over several lines counts: `only: [`
-// on one line and `foo: 1` on the next.
-func parseImportOptions(p *parsedSource, line int) importOptions {
-	opts := importOptions{names: map[string][]int{}}
-	toks := p.tokens
-	i := 0
-	for i < len(toks) && (toks[i].Kind != parser.TokImport || toks[i].Line != line) {
-		i++
-	}
-	if i == len(toks) {
-		return opts
-	}
-	// The module name, then a comma before any option.
-	i++
-	for i < len(toks) && (toks[i].Kind == parser.TokModule || toks[i].Kind == parser.TokDot || toks[i].Kind == parser.TokIdent) {
-		i++
-	}
-	if i >= len(toks) || toks[i].Kind != parser.TokComma {
-		return opts
-	}
-	depth := 0
-	key := ""
-	lastSig := parser.TokComma
-	for i++; i < len(toks); i++ {
-		t := toks[i]
-		switch t.Kind {
-		case parser.TokEOF:
-			return opts
-		case parser.TokEOL, parser.TokComment:
-			// A statement goes on after a comma, a colon, or an open bracket.
-			if depth == 0 && lastSig != parser.TokComma && lastSig != parser.TokColon {
-				return opts
-			}
-			continue
-		case parser.TokOpenBracket, parser.TokOpenParen, parser.TokOpenBrace:
-			depth++
-		case parser.TokCloseBracket, parser.TokCloseParen, parser.TokCloseBrace:
-			depth--
-			if depth < 0 {
-				return opts
-			}
-		case parser.TokDo, parser.TokEnd:
-			return opts
-		case parser.TokIdent:
-			if i+1 < len(toks) && toks[i+1].Kind == parser.TokColon {
-				name := parser.TokenText(p.src, t)
-				switch {
-				case depth == 0 && (name == "only" || name == "except"):
-					key = name
-					opts.kind = name
-				case depth == 1 && key != "":
-					opts.names[name] = append(opts.names[name], t.Line)
-				}
-			}
-		case parser.TokAtom:
-			if depth == 0 && key == "only" {
-				opts.all = parser.TokenText(p.src, t)
-			}
-		}
-		lastSig = t.Kind
-	}
-	return opts
-}
-
 // hasImplBefore reports whether the attributes right above line (1-based)
 // hold an @impl. Blank lines, comments, other attributes, and the text of a
 // heredoc (a @doc) between them are passed over.
@@ -967,49 +815,6 @@ func hasImplBefore(text string, line int) bool {
 		}
 	}
 	return false
-}
-
-// isCallToken reports whether the identifier toks[i] is a call (`foo(`,
-// `foo arg`, `|> foo`), a capture (`&foo/1`), or the name in a definition or
-// a @spec, rather than a variable of the same name. interp is true for the
-// #{} stream, which has no parentheses: there the source decides.
-func isCallToken(src []byte, toks []parser.Token, i int, interp bool) bool {
-	t := toks[i]
-	if interp {
-		j := t.End
-		for j < len(src) && (src[j] == ' ' || src[j] == '\t') {
-			j++
-		}
-		return j < len(src) && src[j] == '('
-	}
-	if i > 0 {
-		switch p := toks[i-1]; p.Kind {
-		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
-			parser.TokDefguard, parser.TokDefguardp, parser.TokDefdelegate,
-			parser.TokAttrSpec, parser.TokAttrCallback, parser.TokPipe:
-			return true
-		case parser.TokOther:
-			if parser.TokenText(src, p) == "&" {
-				return true
-			}
-		case parser.TokEOL:
-			// `|>` at the end of the line before.
-			for k := i - 1; k >= 0; k-- {
-				if toks[k].Kind == parser.TokPipe {
-					return true
-				}
-				if toks[k].Kind != parser.TokEOL && toks[k].Kind != parser.TokComment {
-					break
-				}
-			}
-		}
-	}
-	if i+1 < len(toks) && toks[i+1].Kind == parser.TokOpenParen {
-		return true
-	}
-	// A call without parentheses, `foo arg`, by the rule that the parser
-	// and findBareCallLines use, so that the line and the column agree.
-	return parser.NoParenArgCount(src, toks, i) >= 0
 }
 
 // anyArityIn reports whether arities has an arity from lo to hi.

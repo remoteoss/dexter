@@ -117,18 +117,9 @@ func (s *Server) LookupName(module, function string, opts NameLookupOptions) ([]
 	}
 	if len(results) == 0 && opts.Kind != NameKindType {
 		if generated, found := s.generatedSymbol(module, "", function); found && len(generated) > 0 {
-			// A line the compiled module records for the function is its own
-			// definition, so even an exact lookup takes it.
-			var precise bool
-			results, precise = s.generatedDefinitionResultsFor(module, "", generated)
-			if !precise && opts.ExactModule {
-				if results, err = s.store.LookupModule(module); err != nil {
-					return nil, err
-				}
-			}
-			if !precise && len(results) > 0 {
-				results[0].Arity = generated[0].Arity
-				results[0].Kind = generated[0].Kind
+			results, err = s.generatedNameResults(module, generated, opts)
+			if err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -150,6 +141,31 @@ func (s *Server) LookupName(module, function string, opts NameLookupOptions) ([]
 		locations[0].Also = s.lookupLocations(also, opts.ExcludeStdlib)
 	}
 	return locations, nil
+}
+
+// generatedNameResults resolves a confirmed BEAM export without repeating
+// the source and use-chain search. The cache owns the functions slice.
+func (s *Server) generatedNameResults(module string, functions []beam.Function, opts NameLookupOptions) ([]store.LookupResult, error) {
+	if opts.HasArity {
+		for i, f := range functions {
+			if f.Arity == opts.CallArity {
+				functions = functions[i : i+1]
+				break
+			}
+		}
+	}
+	results, precise := s.generatedDefinitionResultsFor(module, "", functions)
+	if !precise && opts.ExactModule {
+		var err error
+		if results, err = s.store.LookupModule(module); err != nil {
+			return nil, err
+		}
+	}
+	if !precise && len(results) > 0 {
+		results[0].Arity = functions[0].Arity
+		results[0].Kind = functions[0].Kind
+	}
+	return results, nil
 }
 
 // declaredLineOfInjected is where the compiled module says it declared a
@@ -248,17 +264,39 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 		}()
 	}
 
+	var moduleRefs []store.ReferenceResult
+	if function != "" && function != "__using__" {
+		moduleRefs, _ = s.store.LookupReferences(module, "")
+	}
+	// An unrestricted import records bare calls under every potential
+	// provider. Even a module with a single definition can have index
+	// rows that belong to another module's function of a different arity.
+	imported := function != "" && opts.Kind != NameKindType && slices.ContainsFunc(moduleRefs, func(r store.ReferenceResult) bool {
+		return r.Kind == "import"
+	})
 	if opts.HasArity && function != "" {
-		// When every definition of the name is the requested function,
-		// there is nothing to filter, and the request is the name's.
 		var whole bool
-		if opts.arities, whole = s.aritySet(module, function, opts.Arity); whole {
+		if opts.arities, whole = s.aritySet(module, function, opts.Arity); whole && !imported {
 			opts.HasArity, opts.arities = false, nil
 		}
 	}
-	// The arity of each reference is read only for a filter.
 	lookupRefs := s.referenceLookup(opts)
-	refResults, err := lookupRefs(module, function)
+	var refResults []store.ReferenceResult
+	var err error
+	if imported && !opts.HasArity {
+		// CLI and MCP can ask for every arity, including a type of the
+		// same name. Restrict only direct references, not use chains.
+		defs, _ := s.store.LookupFunction(module, function)
+		var arities []int
+		for _, d := range filterLookupKind(defs, opts.Kind) {
+			if !slices.Contains(arities, d.Arity) {
+				arities = append(arities, d.Arity)
+			}
+		}
+		refResults, err = s.store.LookupReferencesWithArity(module, function, arities)
+	} else {
+		refResults, err = lookupRefs(module, function)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -274,9 +312,8 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 			}
 		}
 	} else {
-		moduleRefs := refResults
-		if function != "" {
-			moduleRefs, _ = s.store.LookupReferences(module, "")
+		if function == "" {
+			moduleRefs = refResults
 		}
 		refResults = append(refResults, s.injectedAliasReferences(module, function, moduleRefs)...)
 
@@ -543,7 +580,7 @@ func (s *Server) nameLocations(module, function string, refResults []store.Refer
 // no definition of the arity in the index (a generated or injected one) is
 // that arity alone.
 // whole is true when every definition of the name is in the set: the name
-// is one function, so no reference can be of another arity.
+// is one function. Unrestricted imports can still have other arities.
 func (s *Server) aritySet(module, function string, arity int) (set map[int]bool, whole bool) {
 	set = map[int]bool{arity: true}
 	defs, err := s.store.LookupFunction(module, function)

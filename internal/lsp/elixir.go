@@ -3793,97 +3793,59 @@ func FindModuleAttributeDefinition(text string, attrName string) (int, bool) {
 	return FindModuleAttributeDefinitionTokenized(text, attrName)
 }
 
+// walkBareCalls visits local calls and captures in the given token range.
+// References filter by name before testing call syntax. Outgoing calls pass
+// an empty name and a single declaration, including defaults and guards.
+// Interpolations have their own file-wide stream, ordered by byte offset.
+func walkBareCalls(source []byte, tokens, interp []parser.Token, spans []parser.Span, name string, needArity bool, visit func(parser.Token, int)) {
+	if len(tokens) == 0 {
+		return
+	}
+	arities := parser.InterpArities{Source: source, Spans: spans}
+	j := 0
+	if len(interp) > 0 && tokens[0].Start > 0 {
+		j = sort.Search(len(interp), func(i int) bool { return interp[i].Start >= tokens[0].Start })
+	}
+	visitInterpBefore := func(end int) {
+		for j < len(interp) && interp[j].Start < end {
+			t := interp[j]
+			if t.Kind == parser.TokIdent && (name == "" || parser.TokenText(source, t) == name) &&
+				(j == 0 || interp[j-1].Kind != parser.TokDot) {
+				if arity := arities.Arity(t); arity >= 0 {
+					visit(t, arity)
+				}
+			}
+			j++
+		}
+	}
+	// Matching a name needs no depth tracking. Merge the interpolation
+	// stream only at calls, keeping both streams in source order.
+	w := parser.NewTokenWalker(source, tokens)
+	for w.NextIdentifier(name) {
+		if arity, call := parser.BareCall(source, tokens, w.Pos(), needArity); call {
+			if j < len(interp) {
+				visitInterpBefore(w.Current().Start)
+			}
+			visit(w.Current(), arity)
+		}
+		w.Advance()
+	}
+	if j < len(interp) {
+		visitInterpBefore(tokens[len(tokens)-1].End)
+	}
+}
+
 // findBareCallLines returns the 1-based lines of the unqualified calls to
 // functionName in the tokens of source: functionName(...), functionName arg,
 // |> functionName, and &functionName/1. Definition lines are excluded.
-func findBareCallLines(source []byte, tokens, interp []parser.Token, functionName string) []int {
-	n := len(tokens)
-
-	seenLines := make(map[int]bool)
-
-	for i := 0; i < n; i++ {
-		tok := tokens[i]
-
-		if tok.Kind != parser.TokIdent {
-			continue
-		}
-		if parser.TokenText(source, tok) != functionName {
-			continue
-		}
-		// The name of a def, @spec, or @callback head is not a call. A call
-		// on the same line is: `def f(x), do: f(x, [])` calls f/2.
-		if i > 0 && isHeadKeyword(tokens[i-1].Kind) {
-			continue
-		}
-
-		// Check this is a bare call (not preceded by dot)
-		if parser.FollowsDot(tokens, i) {
-			continue
-		}
-
-		// Check it's followed by ( or preceded by |>
-		isCall := false
-		j := tokNextSig(tokens, n, i+1)
-		if j < n && tokens[j].Kind == parser.TokOpenParen {
-			isCall = true
-		}
-		// A capture without a module: &functionName/arity
-		if !isCall && i > 0 && tokens[i-1].Kind == parser.TokOther && parser.TokenText(source, tokens[i-1]) == "&" {
-			isCall = true
-		}
-		// A call without parentheses: functionName arg, ...
-		if !isCall && parser.NoParenArgCount(source, tokens, i) >= 0 {
-			isCall = true
-		}
-		// A call whose only argument is a do block: `functionName do ... end`
-		// (not `if name do`, where the do is if's).
-		if !isCall && j < n && tokens[j].Kind == parser.TokDo && parser.CallArity(source, tokens, i) >= 1 {
-			isCall = true
-		}
-		// Check for pipe call: |> functionName
-		if !isCall && i > 0 {
-			// Look back for |> (may have EOL/comments between)
-			for k := i - 1; k >= 0; k-- {
-				if tokens[k].Kind == parser.TokPipe {
-					isCall = true
-					break
-				}
-				if tokens[k].Kind != parser.TokEOL && tokens[k].Kind != parser.TokComment {
-					break
-				}
-			}
-		}
-
-		if isCall && !seenLines[tok.Line] {
-			seenLines[tok.Line] = true
-		}
-	}
-
-	// Calls inside #{} interpolations. The interpolation stream holds no
-	// parentheses, so a call is an identifier followed by '(' in the source;
-	// without one it can be a variable of the same name, and it stays.
-	for i, tok := range interp {
-		if tok.Kind != parser.TokIdent || parser.TokenText(source, tok) != functionName {
-			continue
-		}
-		if i > 0 && interp[i-1].Kind == parser.TokDot && interp[i-1].End == tok.Start {
-			continue
-		}
-		j := tok.End
-		for j < len(source) && (source[j] == ' ' || source[j] == '\t') {
-			j++
-		}
-		if j < len(source) && source[j] == '(' {
-			seenLines[tok.Line] = true
-		}
-	}
-
+func findBareCallLines(source []byte, tokens, interp []parser.Token, spans []parser.Span, functionName string) []int {
+	// Both streams are visited in source order.
 	var lineNums []int
-	for line := range seenLines {
-		lineNums = append(lineNums, line)
-	}
-	// Sort for deterministic output
-	slices.Sort(lineNums)
+	walkBareCalls(source, tokens, interp, spans, functionName, false, func(tok parser.Token, _ int) {
+		if len(lineNums) == 0 || lineNums[len(lineNums)-1] != tok.Line {
+			lineNums = append(lineNums, tok.Line)
+		}
+	})
 	return lineNums
 }
 

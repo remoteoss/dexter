@@ -585,13 +585,38 @@ func ScanKeywordOptionValue(source []byte, tokens []Token, n, from int, key stri
 	return TokenText(source, tokens[afterColon]), afterColon + 1, true
 }
 
-// ScanImportOptionKeys returns the indexes of the keys of the only: and
-// except: lists of an import (`import Mod, only: [a: 1, b: 2]`), which can go
-// over several lines. from is the token after the module name. An only: atom
-// (:functions, :macros) gives no keys.
-func ScanImportOptionKeys(source []byte, tokens []Token, n, from int) (only, except []int) {
+// ImportOptions describes one import. An empty only: list excludes all calls.
+type ImportOptions struct {
+	Kind string // "only", "except", or ""
+	All  string // :macros or :functions
+	Keys []ImportKey
+}
+
+type ImportKey struct {
+	Name        string
+	Arity, Line int
+}
+
+// Allows checks an explicit name/arity filter. A caller without the arity
+// can still discard names absent from an only: list. A category such as
+// :macros needs the definition's kind, which is unavailable while indexing.
+func (o ImportOptions) Allows(name string, arity int) bool {
+	if o.Kind == "" || o.All != "" {
+		return true
+	}
+	for _, key := range o.Keys {
+		if key.Name == name && (arity < 0 || key.Arity < 0 || key.Arity == arity) {
+			return o.Kind == "only" || arity < 0
+		}
+	}
+	return o.Kind != "only"
+}
+
+// ScanImportOptions reads only: and except: lists, including across lines.
+// from is the token after the module name.
+func ScanImportOptions(source []byte, tokens []Token, n, from int) (opts ImportOptions) {
 	if from >= n || tokens[from].Kind != TokComma {
-		return nil, nil
+		return opts
 	}
 	depth := 0
 	list := ""
@@ -600,11 +625,11 @@ func ScanImportOptionKeys(source []byte, tokens []Token, n, from int) (only, exc
 		t := tokens[i]
 		switch t.Kind {
 		case TokEOF, TokDo, TokEnd:
-			return only, except
+			return opts
 		case TokEOL, TokComment:
 			// A statement goes on after a comma, a colon, or an open bracket.
 			if depth == 0 && lastSig != TokComma && lastSig != TokColon {
-				return only, except
+				return opts
 			}
 			continue
 		case TokOpenBracket, TokOpenParen, TokOpenBrace:
@@ -612,23 +637,28 @@ func ScanImportOptionKeys(source []byte, tokens []Token, n, from int) (only, exc
 		case TokCloseBracket, TokCloseParen, TokCloseBrace:
 			depth--
 			if depth < 0 {
-				return only, except
+				return opts
+			}
+		case TokAtom:
+			if depth == 0 && list == "only" {
+				opts.All = TokenText(source, t)
 			}
 		case TokIdent:
 			if i+1 < n && tokens[i+1].Kind == TokColon {
 				switch name := TokenText(source, t); {
 				case depth == 0:
 					list = name
-				case depth == 1 && list == "only":
-					only = append(only, i)
-				case depth == 1 && list == "except":
-					except = append(except, i)
+					if list == "only" || list == "except" {
+						opts.Kind = list
+					}
+				case depth == 1 && (list == "only" || list == "except"):
+					opts.Keys = append(opts.Keys, ImportKey{Name: name, Arity: keywordArity(source, tokens, n, i), Line: t.Line})
 				}
 			}
 		}
 		lastSig = t.Kind
 	}
-	return only, except
+	return opts
 }
 
 // ScanMultiAliasChildren collects child module names from `alias Parent.{A, B}`.

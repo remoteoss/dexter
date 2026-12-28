@@ -2631,13 +2631,14 @@ type OutgoingRef struct {
 	Module   string
 	Function string
 	Line     int
+	Arity    int
 }
 
 // LookupRefsInRange returns all call refs in filePath between startLine and
 // endLine (inclusive, 1-based). Used for outgoing call hierarchy.
 func (s *Store) LookupRefsInRange(filePath string, startLine, endLine int) ([]OutgoingRef, error) {
 	rows, err := s.db.Query(
-		"SELECT module, function, line FROM refs WHERE file_id = "+fileIDSubquery+" AND line >= ? AND line <= ? AND kind = 'call' AND function != ''",
+		"SELECT module, function, line, arity FROM refs WHERE file_id = "+fileIDSubquery+" AND line >= ? AND line <= ? AND kind = 'call' AND function != ''",
 		filePath, startLine, endLine,
 	)
 	if err != nil {
@@ -2648,7 +2649,7 @@ func (s *Store) LookupRefsInRange(filePath string, startLine, endLine int) ([]Ou
 	var results []OutgoingRef
 	for rows.Next() {
 		var r OutgoingRef
-		if err := rows.Scan(&r.Module, &r.Function, &r.Line); err != nil {
+		if err := rows.Scan(&r.Module, &r.Function, &r.Line, &r.Arity); err != nil {
 			return nil, err
 		}
 		results = append(results, r)

@@ -2259,7 +2259,7 @@ func (s *Server) definition(ctx context.Context, params *protocol.DefinitionPara
 		}
 
 		currentModule := tf.FirstDefmodule()
-		fullModule := s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, functionName, aliases)
+		fullModule := s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, col, functionName, aliases)
 		s.debugf("Definition: resolved bare %q -> %q", functionName, fullModule)
 		if fullModule == "" {
 			currentModule := s.store.LookupEnclosingModule(uriToPath(protocol.DocumentURI(docURI)), lineNum+1)
@@ -5062,19 +5062,29 @@ func (s *Server) addCompletionsFromUsingFor(moduleName, which string, consumerOp
 	}
 }
 
+func (tf *TokenizedFile) bareArity(line, col int, name string) int {
+	if a, ok := tf.callArityAt(line, col, name); ok {
+		return a
+	}
+	return -1
+}
+
 // resolveBareFunctionModule finds the module that defines a bare function name.
 // Mirrors the go-to-definition priority: current file modules → imports → use chains → Kernel.
 // Callers should pass pre-computed aliases to avoid redundant ExtractAliases scans.
-func (s *Server) resolveBareFunctionModule(filePath, text string, tf *TokenizedFile, lineNum int, functionName string, aliases map[string]string) string {
-	module, _ := s.resolveBareFunctionModuleWithOrigin(filePath, text, tf, lineNum, functionName, aliases)
+func (s *Server) resolveBareFunctionModule(filePath, text string, tf *TokenizedFile, lineNum, col int, functionName string, aliases map[string]string) string {
+	if tf == nil {
+		tf = NewTokenizedFile(text)
+	}
+	arity := tf.bareArity(lineNum, col, functionName)
+	module, _ := s.resolveBareFunctionModuleWithOrigin(filePath, tf, lineNum, functionName, aliases, arity)
 	return module
 }
 
-// hasCallable reports whether results hold a function or macro, not only a
-// type of the name.
-func hasCallable(results []store.LookupResult) bool {
+// hasCallable ignores types and checks the arity when known.
+func hasCallable(results []store.LookupResult, arity int) bool {
 	for _, r := range results {
-		if isFunctionKind(r.Kind) {
+		if (arity < 0 || r.Arity == arity) && isFunctionKind(r.Kind) {
 			return true
 		}
 	}
@@ -5086,30 +5096,43 @@ func hasCallable(results []store.LookupResult) bool {
 // distinguish a consumer override from a function supplied by its use chain:
 // both resolve to the consumer module, but only the latter should expand across
 // other consumers of the injector.
-func (s *Server) resolveBareFunctionModuleWithOrigin(filePath, text string, tf *TokenizedFile, lineNum int, functionName string, aliases map[string]string) (module string, definedInFile bool) {
-	if tf == nil {
-		tf = NewTokenizedFile(text)
-	}
+func (s *Server) resolveBareFunctionModuleWithOrigin(filePath string, tf *TokenizedFile, lineNum int, functionName string, aliases map[string]string, arity int) (module string, definedInFile bool) {
 	// The module around the cursor, read from the tokens: the index has no
 	// module end lines, so after a nested module's end it would name the
 	// nested module. A bare call there is a call of the outer module's.
-	if enclosing := extractEnclosingModuleFromTokens(tf.source, tf.tokens, lineNum); enclosing != "" {
-		if defs, err := s.store.LookupFunction(enclosing, functionName); err == nil && hasCallable(defs) {
-			return enclosing, true
+	enclosing := extractEnclosingModuleFromTokens(tf.source, tf.tokens, lineNum)
+	local := false
+	if enclosing != "" {
+		if defs, err := s.store.LookupFunction(enclosing, functionName); err == nil {
+			if hasCallable(defs, arity) {
+				return enclosing, true
+			}
+			local = hasCallable(defs, -1)
 		}
 	}
-	// Check all modules in the current file with a single query, preferring
-	// the one closest to the cursor line (handles sibling nested modules).
+
+	// A sibling definition in this file is only a fallback. Two imports
+	// can supply the same name at different arities, even from this file.
+	imports := tf.importsFor(functionName, arity, lineNum, aliases)
+	var fallback string
+	for _, mod := range imports {
+		if results, err := s.store.LookupPublicFunction(mod, functionName); err == nil && len(results) > 0 {
+			if hasCallable(results, arity) {
+				return mod, false
+			}
+			if fallback == "" {
+				fallback = mod
+			}
+		}
+	}
+	if local {
+		return enclosing, true
+	}
 	if mod, ok := s.store.LookupFunctionInFile(filePath, functionName, lineNum+1); ok {
 		return mod, true
 	}
-
-	// Explicit imports (direct definitions only — fast store lookup)
-	imports := tf.ExtractImports()
-	for _, mod := range imports {
-		if results, err := s.store.LookupPublicFunction(mod, functionName); err == nil && len(results) > 0 {
-			return mod, false
-		}
+	if fallback != "" {
+		return fallback, false
 	}
 
 	// Use chains — use opts-aware resolution so `import unquote(mod)` patterns
@@ -6555,7 +6578,7 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 		}
 
 		currentModule := tf.FirstDefmodule()
-		fullModule := s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, functionName, aliases)
+		fullModule := s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, col, functionName, aliases)
 
 		if fullModule != "" {
 			// Current module — hover from the buffer directly. In a typespec the
@@ -6853,7 +6876,7 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 			if moduleRef != "" {
 				fullModule = resolveModule(moduleRef, aliases)
 			} else {
-				fullModule = s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, functionName, aliases)
+				fullModule = s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, col, functionName, aliases)
 			}
 			found = fullModule != ""
 		} else if moduleRef != "" {
@@ -7031,7 +7054,7 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 		}
 
 		// Bare function — resolve to its defining module
-		fullModule, definedInCursorFile = s.resolveBareFunctionModuleWithOrigin(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, functionName, aliases)
+		fullModule, definedInCursorFile = s.resolveBareFunctionModuleWithOrigin(uriToPath(protocol.DocumentURI(docURI)), tf, lineNum, functionName, aliases, tf.bareArity(lineNum, col, functionName))
 		s.debugf("References: resolved bare %q -> %q", functionName, fullModule)
 		if fullModule == "" {
 			currentModule := s.store.LookupEnclosingModule(uriToPath(protocol.DocumentURI(docURI)), lineNum+1)
@@ -7269,7 +7292,7 @@ func (s *Server) renameEdit(ctx context.Context, params *protocol.RenameParams) 
 			if moduleRef != "" {
 				fullModule = resolveModule(moduleRef, aliases)
 			} else {
-				fullModule = s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, functionName, aliases)
+				fullModule = s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, col, functionName, aliases)
 			}
 			if fullModule != "" {
 				if !isValidFunctionName(params.NewName) {
@@ -9120,9 +9143,8 @@ type renameSite struct {
 	// them, or whose arity cannot be read, is that module's own function.
 	localArities map[int]bool
 	// ownArities, when set, are the arities that the renamed module defines
-	// of the name, for a line in the module itself: an unqualified call of
-	// another arity is a function that the module imports, and stays. A
-	// call whose arity cannot be read changes.
+	// or that an import admits. Leave unqualified calls of another arity
+	// alone. A call whose arity cannot be read changes.
 	ownArities map[int]bool
 	// delegateAs, when set, is the name a defdelegate on this line forwards
 	// to without `as:`: the renamed facade itself. The rename adds
@@ -9834,14 +9856,17 @@ func (s *Server) notifyHeldFiles(h *heldFiles) {
 		"Dexter: %s are also open in another editor, so their rename is in this editor as unsaved changes; save them here.", notify.Summarize(paths)))
 }
 
+const maxFileLineBytes = 16 << 20
+
+// A hierarchy request reads one line for each target. Reuse the initial
+// buffer, never the larger allocations for unusually long generated lines.
+var fileLineBuffers = sync.Pool{New: func() any { return new([64 * 1024]byte) }}
+
 // getFileLine returns the text of line lineNum (1-based) from the file at
 // filePath, preferring the in-memory document store for editor-owned
 // buffers. Transient entries loaded via GetOrLoad fall through to the
 // disk path. For closed files, only reads up to the target line instead
 // of the whole file.
-// maxFileLineBytes is the longest line getFileLine reads from disk.
-const maxFileLineBytes = 16 << 20
-
 func (s *Server) getFileLine(filePath string, lineNum int) (string, bool) {
 	// Editor-owned buffer: extract the single line from memory
 	uri := string(uri.File(filePath))
@@ -9861,7 +9886,9 @@ func (s *Server) getFileLine(filePath string, lineNum int) (string, bool) {
 	scanner := bufio.NewScanner(f)
 	// The default 64 KiB limit stops at a long generated line and hides
 	// every line after it.
-	scanner.Buffer(make([]byte, 0, 64*1024), maxFileLineBytes)
+	buf := fileLineBuffers.Get().(*[64 * 1024]byte)
+	defer fileLineBuffers.Put(buf)
+	scanner.Buffer(buf[:0], maxFileLineBytes)
 	current := 0
 	for scanner.Scan() {
 		current++
@@ -9892,10 +9919,17 @@ func (s *Server) findBareCallRefs(module, functionName string, withArity bool) [
 		// A function that a `use` injects has its def in a quote of another
 		// module; the module's own files hold its bare calls. The index
 		// records them as calls of the module that the `use` names.
-		if injected := s.lookupThroughUseOfWithFollow(module, functionName, false); len(injected) > 0 {
-			for _, r := range injected {
-				own[r.Arity] = true
+		for _, r := range s.lookupThroughUseOfWithFollow(module, functionName, false) {
+			own[r.Arity] = true
+		}
+		if len(own) == 0 {
+			// A generated local can be present only in the compiled module.
+			generated, _ := s.generatedSymbol(module, "", functionName)
+			for _, fn := range generated {
+				own[fn.Arity] = true
 			}
+		}
+		if len(own) > 0 {
 			if mods, err := s.store.LookupModule(module); err == nil {
 				for _, m := range mods {
 					defFilePaths[m.FilePath] = true
@@ -9909,35 +9943,24 @@ func (s *Server) findBareCallRefs(module, functionName string, withArity bool) [
 		if !ok || !strings.Contains(fileText, functionName) {
 			continue
 		}
-		src := []byte(fileText)
-		res := parser.TokenizeFull(src)
-		p := &parsedSource{text: fileText, src: src, tokens: res.Tokens, interp: res.Interp, interpSpans: res.InterpSpans, lineStarts: res.LineStarts}
-		var arities map[int][]int
-		if withArity {
-			arities = p.bareCallArities(functionName)
-		}
-		// A bare name inside a typespec names the type, not the function, so
-		// it is recorded under its own kind — the same split the indexed refs
-		// use. A nested or a sibling module in the file does not see the
-		// module's functions unqualified (see siteCollector.collect).
-		// A call of an arity that the module does not define is a function
-		// that it imports.
-		for _, lineNum := range ownBareCallLines(p, functionName, own) {
-			if enclosing := p.moduleAt(lineNum); enclosing != "" && enclosing != module {
-				continue
+		p := newParsedSource(fileText)
+		// Filter each call at its token, before combining references on
+		// the same line. An import can share the name at another arity.
+		walkBareCalls(p.src, p.tokens, p.interp, p.interpSpans, functionName, true, func(tok parser.Token, a int) {
+			if len(own) > 0 && a >= 0 && !own[a] {
+				return
 			}
-			kind := kindAt(p, lineNum)
-			lineArities, scanned := arities[lineNum]
-			if scanned && len(lineArities) == 0 {
-				continue // only a definition head
+			if enclosing := p.moduleAt(tok.Line); enclosing != "" && enclosing != module {
+				return
 			}
-			if len(lineArities) == 0 {
-				lineArities = []int{-1}
+			if !withArity {
+				a = -1
 			}
-			for _, a := range lineArities {
-				refs = append(refs, store.ReferenceResult{FilePath: filePath, Line: lineNum, Kind: kind, Arity: a})
+			if n := len(refs); n > 0 && refs[n-1].FilePath == filePath && refs[n-1].Line == tok.Line && refs[n-1].Arity == a {
+				return
 			}
-		}
+			refs = append(refs, store.ReferenceResult{FilePath: filePath, Line: tok.Line, Kind: kindAt(p, tok.Line), Arity: a})
+		})
 	}
 	return refs
 }
@@ -10244,7 +10267,7 @@ func (s *Server) PrepareCallHierarchy(ctx context.Context, params *protocol.Call
 	if callCtx.ModuleRef != "" {
 		fullModule = resolveModule(callCtx.ModuleRef, aliases)
 	} else {
-		fullModule = s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, functionName, aliases)
+		fullModule = s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, col, functionName, aliases)
 	}
 	var generatedFunctions []beam.Function
 	if fullModule == "" {
@@ -10311,16 +10334,7 @@ func (s *Server) PrepareCallHierarchy(ctx context.Context, params *protocol.Call
 	return []protocol.CallHierarchyItem{item}, nil
 }
 
-// extractCallHierarchyData extracts module and function from a CallHierarchyItem's
-// Data field. Handles both map[string]string (direct Go calls) and
-// map[string]interface{} (after JSON round-trip).
-func extractCallHierarchyData(data interface{}) (module, function string) {
-	module, function, _, _ = extractCallHierarchyArity(data)
-	return
-}
-
-// extractCallHierarchyArity is extractCallHierarchyData with the arity of
-// the item's function, when PrepareCallHierarchy knew it.
+// extractCallHierarchyArity reads either Go or JSON-decoded hierarchy data.
 func extractCallHierarchyArity(data interface{}) (module, function string, arity int, hasArity bool) {
 	var arityText string
 	if m, ok := data.(map[string]interface{}); ok {
@@ -10370,18 +10384,19 @@ func (s *Server) IncomingCalls(ctx context.Context, params *protocol.CallHierarc
 			// not a call.
 			continue
 		}
-		caller := resolver.CallerAt(r.FilePath, r.Line)
-		k := callerKey{r.FilePath, caller.Line, caller.Name()}
-		callRange := lineRange(r.Line - 1)
-		if at, ok := index[k]; ok {
-			calls[at].FromRanges = append(calls[at].FromRanges, callRange)
-			continue
+		for _, caller := range resolver.CallersOf(r.FilePath, r.Line, module, functionName, arity, hasArity) {
+			k := callerKey{r.FilePath, caller.Line, caller.Name()}
+			callRange := lineRange(r.Line - 1)
+			if at, ok := index[k]; ok {
+				calls[at].FromRanges = append(calls[at].FromRanges, callRange)
+				continue
+			}
+			index[k] = len(calls)
+			calls = append(calls, protocol.CallHierarchyIncomingCall{
+				From:       s.callerItem(r.FilePath, caller),
+				FromRanges: []protocol.Range{callRange},
+			})
 		}
-		index[k] = len(calls)
-		calls = append(calls, protocol.CallHierarchyIncomingCall{
-			From:       s.callerItem(r.FilePath, caller),
-			FromRanges: []protocol.Range{callRange},
-		})
 	}
 	return calls, nil
 }
@@ -10392,7 +10407,7 @@ func (s *Server) callerItem(filePath string, caller Caller) protocol.CallHierarc
 	lineText, _ := s.getFileLine(filePath, caller.Line)
 	token := caller.Function
 	kind := protocol.SymbolKindFunction
-	data := map[string]string{"module": caller.Module, "function": caller.Function}
+	data := map[string]string{"module": caller.Module, "function": caller.Function, "arity": strconv.Itoa(caller.Arity)}
 	if caller.Function == "" {
 		kind = protocol.SymbolKindModule
 		token = moduleLastSegment(caller.Module)
@@ -10420,11 +10435,14 @@ func (s *Server) callerItem(filePath string, caller Caller) protocol.CallHierarc
 }
 
 func (s *Server) OutgoingCalls(ctx context.Context, params *protocol.CallHierarchyOutgoingCallsParams) ([]protocol.CallHierarchyOutgoingCall, error) {
-	module, functionName := extractCallHierarchyData(params.Item.Data)
+	module, functionName, arity, known := extractCallHierarchyArity(params.Item.Data)
 	if module == "" || functionName == "" {
 		return nil, nil
 	}
-	callees, err := s.CalleesOf(module, functionName)
+	if !known {
+		arity = -1
+	}
+	callees, err := s.calleesOf(module, functionName, arity)
 	if err != nil {
 		return nil, nil
 	}
@@ -10439,6 +10457,10 @@ func (s *Server) OutgoingCalls(ctx context.Context, params *protocol.CallHierarc
 		for _, l := range c.Calls {
 			ranges = append(ranges, lineRange(l-1))
 		}
+		data := map[string]string{"module": c.Module, "function": c.Function}
+		if c.Arity >= 0 {
+			data["arity"] = strconv.Itoa(c.Arity)
+		}
 		calls = append(calls, protocol.CallHierarchyOutgoingCall{
 			To: protocol.CallHierarchyItem{
 				Name:  fmt.Sprintf("%s.%s", c.Module, c.Function),
@@ -10449,7 +10471,7 @@ func (s *Server) OutgoingCalls(ctx context.Context, params *protocol.CallHierarc
 					Start: s.outPosLine(lineText, c.Line-1, nameCol),
 					End:   s.outPosLine(lineText, c.Line-1, nameCol+len(c.Function)),
 				},
-				Data: map[string]string{"module": c.Module, "function": c.Function},
+				Data: data,
 			},
 			FromRanges: ranges,
 		})
