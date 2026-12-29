@@ -68,9 +68,14 @@ The indexer and language service share the declaration scanners in
 `internal/parser/token_walk.go` for function heads, module heads, and quotes.
 The indexer scans the head and then walks the body in its main pass. Features
 that need an explicit body range use `ScanDeclarationBody` on the same tokens.
-Index version 19 rebuilds stale call references, including imported calls whose
-targets depend on scope and arity. Contract version 8 makes frontends replace
-daemons serving the previous index.
+For an unqualified call, a parser worker can check an import's name and
+arity list before the provider has been indexed. It stores the matching
+candidates as `bare`, `bare:functions` or `bare:macros`. `ReferenceNames` checks
+the provider's visibility and kind before exposing candidates as calls.
+`CalleesOf` resolves those calls in its source walk. Rename checks the same
+filters against current source and edits only the parsed import keys.
+Index version 19 refreshes these rows and contract version 8 makes frontends
+replace daemons serving the previous index.
 
 | LSP method | Handler | Notes |
 |---|---|---|
@@ -96,7 +101,7 @@ When adding a call form, exercise it in `TestCallHierarchyMatchesElixir` in `int
 All navigation features share the same bare-function resolution priority via `resolveBareFunctionModule`:
 
 1. **Enclosing module** — check its callable definitions at the call's arity
-2. **Explicit imports** — check imported definitions at that arity using the same `only:` and `except:` keys as indexing and rename. A same-file definition is a fallback for incomplete code.
+2. **Explicit imports** — resolve the module at the import, check public definitions at that arity and apply the same `only:` and `except:` filters as indexing and rename. Nested blocks and sibling clauses restore outer imports, including before a sibling guard. A same-file definition is a fallback for incomplete code.
 3. **Use chains** — `ExtractUsesWithOpts` extracts `use Mod, key: Val` with consumer opts, then `resolveModuleViaUseChainWithOpts` walks the `__using__` chain resolving dynamic `import unquote(var)` bindings with the actual opts
 4. **Kernel** — always in scope
 

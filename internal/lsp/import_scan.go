@@ -11,6 +11,7 @@ import (
 type scopedImport struct {
 	module    string
 	line, end int
+	pos       int
 	opts      parser.ImportOptions
 }
 
@@ -28,15 +29,21 @@ func scopedImports(src []byte, tokens []parser.Token, limit int) []scopedImport 
 	for w.More() && (limit == 0 || w.Current().Line <= limit) {
 		switch w.CurrentKind() {
 		case parser.TokImport:
-			line := w.Current().Line
+			line, pos := w.Current().Line, w.Pos()
 			w.Advance()
 			w.SkipToNextSig()
 			if mod := w.CollectModuleName(); mod != "" {
 				opts := parser.ScanImportOptions(src, tokens, w.N, w.Pos())
 				active = append(active, frame{len(imports), w.BlockDepth() + w.Depth()})
-				imports = append(imports, scopedImport{module: mod, line: line, opts: opts})
+				imports = append(imports, scopedImport{module: mod, line: line, pos: pos, opts: opts})
 			}
 			continue
+		}
+		if len(active) > 0 && active[len(active)-1].depth == w.BlockDepth()+w.Depth() && parser.StartsSiblingBranch(src, tokens, w.Pos()) {
+			for len(active) > 0 && active[len(active)-1].depth == w.BlockDepth()+w.Depth() {
+				imports[active[len(active)-1].index].end = w.Current().Line - 1
+				active = active[:len(active)-1]
+			}
 		}
 		w.Advance()
 		// Both an end and the closing parenthesis of an inline module
@@ -49,24 +56,38 @@ func scopedImports(src []byte, tokens []parser.Token, limit int) []scopedImport 
 	return imports
 }
 
-func (tf *TokenizedFile) importsFor(name string, arity, line int, aliases map[string]string) []string {
-	var modules []string
+func (s *Server) importsFor(tf *TokenizedFile, name string, arity, line int, aliases map[string]string) []scopedImport {
 	imports := scopedImports(tf.source, tf.tokens, line+1)
 	// The last import of each module in scope supplies the filter, even
 	// when only: [] clears all names. Keep lookup order across modules.
 	seen := make(map[string]bool)
+	start := len(imports)
 	for _, imp := range slices.Backward(imports) {
 		if !imp.inScope(line + 1) {
 			continue
 		}
 		mod := resolveModule(imp.module, aliases)
+		if mod != imp.module {
+			// An import binds its receiver at the import, even if a later
+			// alias changes the same short name before the call.
+			atImport := extractAliasesFromTokens(tf.source, tf.tokens[:imp.pos], imp.line-1)
+			mod = resolveModule(imp.module, atImport)
+			if mod == imp.module {
+				// A use can supply an alias without a written alias token.
+				uses := tf.usesVisibleAt(atImport, imp.line)
+				uses = slices.DeleteFunc(uses, func(use UseCall) bool { return use.token >= imp.pos })
+				s.mergeAliasesFromUseCalls(uses, atImport)
+				mod = resolveModule(imp.module, atImport)
+			}
+		}
 		if !seen[mod] && imp.opts.Allows(name, arity) {
-			modules = append(modules, mod)
+			imp.module = mod
+			start--
+			imports[start] = imp
 		}
 		seen[mod] = true
 	}
-	slices.Reverse(modules)
-	return modules
+	return imports[start:]
 }
 
 // bareCallHit is one line with an unqualified call or capture of a name.

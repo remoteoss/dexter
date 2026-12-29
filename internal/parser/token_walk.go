@@ -585,23 +585,59 @@ func ScanKeywordOptionValue(source []byte, tokens []Token, n, from int, key stri
 	return TokenText(source, tokens[afterColon]), afterColon + 1, true
 }
 
+// StartsSiblingBranch reports the boundaries that restore the enclosing
+// imports without changing block depth. A keyword key (else:) or a
+// qualified function (handler.after) is not a block boundary.
+func StartsSiblingBranch(source []byte, tokens []Token, i int) bool {
+	switch tokens[i].Kind {
+	case TokRightArrow:
+		return true
+	case TokWhen:
+		// A guard belongs to the new clause before its arrow. A when
+		// in a with generator or a declaration does not open a clause.
+		w := NewTokenWalker(source, tokens)
+		w.SetPos(i + 1)
+		for w.More() {
+			if w.AtBalancedPoint() {
+				switch w.CurrentKind() {
+				case TokRightArrow:
+					return true
+				case TokLeftArrow, TokDo, TokEnd, TokComma, TokCloseParen:
+					return false
+				}
+			}
+			w.Advance()
+		}
+	case TokIdent:
+		switch TokenText(source, tokens[i]) {
+		case "else", "after", "rescue", "catch":
+			return (i+1 >= len(tokens) || tokens[i+1].Kind != TokColon) && !FollowsDot(tokens, i)
+		}
+	}
+	return false
+}
+
 // ImportOptions describes one import. An empty only: list excludes all calls.
 type ImportOptions struct {
 	Kind string // "only", "except", or ""
-	All  string // :macros or :functions
+	All  string // :macros, :functions or :sigils
 	Keys []ImportKey
 }
 
 type ImportKey struct {
 	Name        string
 	Arity, Line int
+	Offset      int // byte offset of the name, excluding an atom's leading colon
 }
 
 // Allows checks an explicit name/arity filter. A caller without the arity
 // can still discard names absent from an only: list. A category such as
 // :macros needs the definition's kind, which is unavailable while indexing.
 func (o ImportOptions) Allows(name string, arity int) bool {
-	if o.Kind == "" || o.All != "" {
+	if o.All == ":sigils" && !strings.HasPrefix(name, "sigil_") {
+		return false
+	}
+	if o.Kind == "" || o.All != "" && o.Kind != "except" {
 		return true
 	}
 	for _, key := range o.Keys {
@@ -610,6 +646,52 @@ func (o ImportOptions) Allows(name string, arity int) bool {
 		}
 	}
 	return o.Kind != "only"
+}
+
+// A bare imported call is only a candidate while parsing a
+// consumer. Preserve the restriction until the provider is available.
+const (
+	RefCallImported  = "bare"
+	RefCallFunctions = "bare:functions"
+	RefCallMacros    = "bare:macros"
+)
+
+func (o ImportOptions) referenceKind() string {
+	switch o.All {
+	case ":functions":
+		return RefCallFunctions
+	case ":macros":
+		return RefCallMacros
+	}
+	return RefCallImported
+}
+
+// ImportFilterForRef recovers the part of a bare call's import filter
+// that could not be applied until the provider was indexed.
+func ImportFilterForRef(kind string) (ImportOptions, bool) {
+	switch kind {
+	case RefCallImported:
+		return ImportOptions{}, true
+	case RefCallFunctions:
+		return ImportOptions{All: ":functions"}, true
+	case RefCallMacros:
+		return ImportOptions{All: ":macros"}, true
+	}
+	return ImportOptions{}, false
+}
+
+// AllowsKind applies the part of the import filter that needs a
+// definition. The indexer may not have seen the provider yet.
+func (o ImportOptions) AllowsKind(kind string) bool {
+	if kind == "defp" || kind == "defmacrop" || kind == "defguardp" {
+		return false
+	}
+	switch o.All {
+	case ":functions", ":macros":
+		macro := kind == "defmacro" || kind == "defguard"
+		return macro == (o.All == ":macros")
+	}
+	return true
 }
 
 // ScanImportOptions reads only: and except: lists, including across lines.
@@ -642,17 +724,21 @@ func ScanImportOptions(source []byte, tokens []Token, n, from int) (opts ImportO
 		case TokAtom:
 			if depth == 0 && list == "only" {
 				opts.All = TokenText(source, t)
+			} else if depth == 2 && (list == "only" || list == "except") {
+				if a := TupleKeyArity(source, tokens[:n], i); a >= 0 {
+					opts.Keys = append(opts.Keys, ImportKey{Name: strings.TrimPrefix(TokenText(source, t), ":"), Arity: a, Line: t.Line, Offset: t.Start + 1})
+				}
 			}
 		case TokIdent:
 			if i+1 < n && tokens[i+1].Kind == TokColon {
 				switch name := TokenText(source, t); {
 				case depth == 0:
 					list = name
-					if list == "only" || list == "except" {
+					if list == "except" || list == "only" && opts.Kind != "except" {
 						opts.Kind = list
 					}
 				case depth == 1 && (list == "only" || list == "except"):
-					opts.Keys = append(opts.Keys, ImportKey{Name: name, Arity: keywordArity(source, tokens, n, i), Line: t.Line})
+					opts.Keys = append(opts.Keys, ImportKey{Name: name, Arity: keywordArity(source, tokens, n, i), Line: t.Line, Offset: t.Start})
 				}
 			}
 		}

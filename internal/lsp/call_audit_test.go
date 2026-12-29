@@ -168,6 +168,15 @@ defmodule MyApp.Worker do
   defp format(x), do: {:local, x}
   defp format(x, tag), do: {tag, x}
 
+  def branch(x) do
+    case x do
+      :skip ->
+        import SharedLib.Tools, only: []
+        :skipped
+      n when valid(n, :ok) ->
+        decorate(n)
+    end
+  end
   def guarded(x)
       when positive(x)
       when valid(x, :ok), do: format(x)
@@ -230,6 +239,7 @@ defmodule MyApp.Worker do
 		"__MODULE__.public(1)", "valid(1)", "valid(1, 2)", "format -1",
 		"1 |> (valid(:ok))", "1 |> ((Tools.format))", "&(Tools.format/1)", "valid 1, 2",
 		"1 |> decorate", "1 |> ((decorate))", "decorate -1", "&(decorate/1)", "&decorate/1",
+		"&decorate/\n    1",
 	} {
 		fmt.Fprintf(&fixture, "  def block%d() do\n    %s\n  end\n", i, expr)
 		fmt.Fprintf(&fixture, "  def default%d(x \\\\ (%s)), do: x\n", i, expr)

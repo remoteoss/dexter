@@ -26,8 +26,8 @@ func TestParseText_ImportedCalls(t *testing.T) {
     end
   end
 end`,
-			want:    []string{"SharedLib.Tools.combine:4:call"},
-			notWant: []string{"SharedLib.Tools.value:4:call"},
+			want:    []string{"SharedLib.Tools.combine:4:bare"},
+			notWant: []string{"SharedLib.Tools.value:4:bare"},
 		},
 		{
 			name: "imported calls share pipe and signed argument syntax with local calls",
@@ -44,8 +44,8 @@ end`,
   )
   def no_call(decorate), do: decorate - 1
 end`,
-			want:    []string{"SharedLib.Tools.decorate:3:call", "SharedLib.Tools.decorate:5:call", "SharedLib.Tools.decorate:7:call", "SharedLib.Tools.decorate:10:call"},
-			notWant: []string{"SharedLib.Tools.decorate:12:call"},
+			want:    []string{"SharedLib.Tools.decorate:3:bare", "SharedLib.Tools.decorate:5:bare", "SharedLib.Tools.decorate:7:bare", "SharedLib.Tools.decorate:10:bare"},
+			notWant: []string{"SharedLib.Tools.decorate:12:bare"},
 		},
 		{
 			name: "filters distinguish arities of the same name",
@@ -56,8 +56,8 @@ end`,
   def two(x), do: "#{valid(x, :ok)}"
   def three(x), do: x |> valid(1, 2)
 end`,
-			want:    []string{"SharedLib.One.valid:4:call", "SharedLib.Two.valid:5:call", "SharedLib.One.valid:6:call"},
-			notWant: []string{"SharedLib.Two.valid:4:call", "SharedLib.One.valid:5:call", "SharedLib.Two.valid:6:call"},
+			want:    []string{"SharedLib.One.valid:4:bare", "SharedLib.Two.valid:5:bare", "SharedLib.One.valid:6:bare"},
+			notWant: []string{"SharedLib.Two.valid:4:bare", "SharedLib.One.valid:5:bare", "SharedLib.Two.valid:6:bare"},
 		},
 		{
 			name: "imported and local calls in interpolations",
@@ -69,8 +69,8 @@ end`,
   def remote(x), do: "#{Other.format(x, :tag)}"
   def variable(format), do: "#{format}"
 end`,
-			want:    []string{"SharedLib.Tools.format:5:call"},
-			notWant: []string{"SharedLib.Tools.format:4:call", "SharedLib.Tools.format:6:call", "SharedLib.Tools.format:7:call"},
+			want:    []string{"SharedLib.Tools.format:5:bare"},
+			notWant: []string{"SharedLib.Tools.format:4:bare", "SharedLib.Tools.format:6:bare", "SharedLib.Tools.format:7:bare"},
 		},
 		{
 			name: "only list",
@@ -82,8 +82,8 @@ end`,
   end
 end
 `,
-			want:    []string{"Q.from:2:import_only", "Q.from:3:call"},
-			notWant: []string{"Q.where:5:call"},
+			want:    []string{"Q.from:2:import_only", "Q.from:3:bare"},
+			notWant: []string{"Q.where:5:bare"},
 		},
 		{
 			name: "call without parentheses",
@@ -100,8 +100,8 @@ end
   end
 end
 `,
-			want:    []string{"Q.from:2:import_only", "Q.from:10:call"},
-			notWant: []string{"Q.from:6:call"},
+			want:    []string{"Q.from:2:import_only", "Q.from:10:bare"},
+			notWant: []string{"Q.from:6:bare"},
 		},
 		{
 			name: "call without parentheses inside an expression",
@@ -117,8 +117,8 @@ end
   def b(x), do: x.fetch :z
 end
 `,
-			want:    []string{"S.fetch:6:call", "Q.fetch:6:call", "Q.where:7:call"},
-			notWant: []string{"S.fetch:10:call", "Q.fetch:10:call"},
+			want:    []string{"S.fetch:6:call", "Q.fetch:6:bare", "Q.where:7:bare"},
+			notWant: []string{"S.fetch:10:call", "Q.fetch:10:bare"},
 		},
 		{
 			name: "access on a variable and calls through a variable",
@@ -133,8 +133,8 @@ end
   end
 end
 `,
-			want:    []string{"Q.config:6:call"},
-			notWant: []string{"Q.config:5:call", "Q.insert:7:call", "Q.helper:8:call"},
+			want:    []string{"Q.config:6:bare"},
+			notWant: []string{"Q.config:5:bare", "Q.insert:7:bare", "Q.helper:8:bare"},
 		},
 		{
 			name: "arity of bitstring, piped, and def-line calls without parentheses",
@@ -148,8 +148,8 @@ end
   def d(x), do: pack(<<x, 1>>, 2)
 end
 `,
-			want:    []string{"Q.cast:7:call", "Q.pack:8:call"},
-			notWant: []string{"Q.pack:5:call", "Q.cast:6:call"},
+			want:    []string{"Q.cast:7:bare", "Q.pack:8:bare"},
+			notWant: []string{"Q.pack:5:bare", "Q.cast:6:bare"},
 		},
 		{
 			name: "only list over several lines",
@@ -163,7 +163,7 @@ end
   def a, do: from(1, 2)
 end
 `,
-			want: []string{"Q.other:4:import_only", "Q.from:5:import_only", "Q.from:8:call"},
+			want: []string{"Q.other:4:import_only", "Q.from:5:import_only", "Q.from:8:bare"},
 		},
 		{
 			name: "except list",
@@ -175,19 +175,20 @@ end
   end
 end
 `,
-			want:    []string{"Q.where:5:call"},
-			notWant: []string{"Q.from:2:import_only", "Q.from:4:call"},
+			want:    []string{"Q.where:5:bare"},
+			notWant: []string{"Q.from:2:import_only", "Q.from:4:bare"},
 		},
 		{
-			name: "only atom brings in every name",
+			name: "category imports keep their restriction until lookup",
 			src: `defmodule A do
   import Q, only: :functions
+  import M, only: :macros
   def a(x) do
     from(x, 1)
   end
 end
 `,
-			want: []string{"Q.from:4:call"},
+			want: []string{"Q.from:5:bare:functions", "M.from:5:bare:macros"},
 		},
 		{
 			name: "a local function of the same arity is the module's own",
@@ -203,8 +204,8 @@ end
 end
 `,
 			// Line 8 is cast/2: the keyword pairs are one argument.
-			want:    []string{"Q.cast:6:call", "Q.cast:7:call", "Q.cast:8:call"},
-			notWant: []string{"Q.cast:5:call"},
+			want:    []string{"Q.cast:6:bare", "Q.cast:7:bare", "Q.cast:8:bare"},
+			notWant: []string{"Q.cast:5:bare"},
 		},
 		{
 			name: "an import in a quote reaches the quote only",
@@ -219,8 +220,8 @@ end
   def helper(x), do: put_status(x, 1)
 end
 `,
-			want:    []string{"Plug.Conn.put_status:5:call"},
-			notWant: []string{"Plug.Conn.put_status:9:call"},
+			want:    []string{"Plug.Conn.put_status:5:bare"},
+			notWant: []string{"Plug.Conn.put_status:9:bare"},
 		},
 		{
 			name: "a callback or a type of the name is not a local function",
@@ -231,7 +232,7 @@ end
   def run(x), do: {foo(x), bar()}
 end
 `,
-			want: []string{"Q.foo:5:call", "Q.bar:5:call"},
+			want: []string{"Q.foo:5:bare", "Q.bar:5:bare"},
 		},
 		{
 			name: "a local function in another module of the file does not count",
@@ -244,7 +245,7 @@ defmodule B do
   def cast(x), do: x
 end
 `,
-			want: []string{"Q.cast:3:call"},
+			want: []string{"Q.cast:3:bare"},
 		},
 		{
 			name: "def line: one-line body, guard, and default argument",
@@ -254,8 +255,8 @@ end
   def b(x \\ fallback()), do: x
 end
 `,
-			want:    []string{"Q.cast:3:call", "Q.is_ok:3:call", "Q.fallback:4:call"},
-			notWant: []string{"Q.a:3:call", "Q.b:4:call"},
+			want:    []string{"Q.cast:3:bare", "Q.is_ok:3:bare", "Q.fallback:4:bare"},
+			notWant: []string{"Q.a:3:bare", "Q.b:4:bare"},
 		},
 		{
 			name: "a call after an attribute read on the same line",
@@ -267,7 +268,7 @@ end
   end
 end
 `,
-			want: []string{"Q.check:4:call", "Q.from:4:call", "Q.cast:5:call"},
+			want: []string{"Q.check:4:bare", "Q.from:4:bare", "Q.cast:5:bare"},
 		},
 		{
 			name: "captures",
@@ -278,7 +279,7 @@ end
 end
 `,
 			// cast/1 is the module's own; Q.other is a qualified call.
-			want:    []string{"Q.cast:4:call"},
+			want:    []string{"Q.cast:4:bare"},
 			notWant: []string{"Q.cast/1"},
 		},
 		{
@@ -297,7 +298,7 @@ end
 query = from(x in "t", select: x)
 query |> where(true)
 `,
-			want: []string{"Q.from:3:call", "Q.where:4:call"},
+			want: []string{"Q.from:3:bare", "Q.where:4:bare"},
 		},
 	}
 	for _, tt := range tests {
@@ -375,5 +376,32 @@ func TestCallArity(t *testing.T) {
 		if got := callArity(src, tokens, len(tokens), pos); got != tt.want {
 			t.Errorf("callArity(%q) = %d, want %d", tt.src, got, tt.want)
 		}
+	}
+}
+
+func TestTupleImportOptions(t *testing.T) {
+	const src = `defmodule MyApp.Worker do
+  import SharedLib.One, only: [{:decorate, 1}]
+  import SharedLib.Two, except: [
+    {:decorate,
+     1}
+  ]
+  def first(x), do: decorate(x)
+  def second(x), do: decorate(x, :tag)
+  def other(x), do: {:decorate, 1, x}
+end
+`
+	_, refs, err := ParseText("worker.ex", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range refs {
+		if r.Function == "decorate" {
+			got = append(got, fmt.Sprintf("%s/%d@%d:%s", r.Module, r.Arity, r.Line, r.Kind))
+		}
+	}
+	if fmt.Sprint(got) != "[SharedLib.One/1@2:import_only SharedLib.One/1@7:bare SharedLib.Two/2@8:bare]" {
+		t.Fatalf("tuple import sites: %v", got)
 	}
 }

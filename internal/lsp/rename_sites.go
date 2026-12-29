@@ -327,6 +327,9 @@ func (sf *siteFile) ensureTokens() {
 	interp := parser.InterpArities{Source: src, Spans: res.InterpSpans}
 	for k, toks := range [][]parser.Token{res.Tokens, res.Interp} {
 		for i, t := range toks {
+			if k == 0 && t.Kind == parser.TokAtom && t.End-t.Start == len(name)+1 && string(src[t.Start+1:t.End]) == name {
+				sf.tokenIndex[t.Start+1] = i
+			}
 			if t.Kind == parser.TokIdent && t.End-t.Start == len(name) && string(src[t.Start:t.End]) == name {
 				sf.code[t.Start] = true
 				if k == 0 {
@@ -381,6 +384,12 @@ func (sf *siteFile) codeColumns(line int, cols []int) []int {
 // lists, a single occurrence is the one the index resolved.
 func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token string) []int {
 	cols := s.siteColumnsAnyArity(sf, site, lineText, token)
+	if len(site.importCols) > 0 {
+		// Only the parsed keys, never text in a comment or another option.
+		cols = append(cols, site.importCols...)
+		slices.Sort(cols)
+		cols = slices.Compact(cols)
+	}
 	if len(cols) > 0 && (site.kind == siteSpec || site.kind == siteTypespec || site.kind == "typespec") {
 		// A type of the function's name is not the function: in a
 		// typespec, only the name of a @spec or @callback head is.
@@ -454,6 +463,10 @@ func (sf *siteFile) arityOK(offset int, arities map[int]bool) bool {
 // tokenArity reads the arity at the name token toks[i]; see arityOK. lo and
 // hi differ for a head with default arguments.
 func tokenArity(src []byte, toks []parser.Token, i int) (lo, hi int, known bool) {
+	if toks[i].Kind == parser.TokAtom {
+		a := parser.TupleKeyArity(src, toks, i)
+		return a, a, a >= 0
+	}
 	next := func(j int) int {
 		for j < len(toks) && (toks[j].Kind == parser.TokEOL || toks[j].Kind == parser.TokComment) {
 			j++
@@ -509,7 +522,7 @@ func (s *Server) siteColumnsAnyArity(sf *siteFile, site renameSite, lineText, to
 	if len(cols) == 0 {
 		return cols
 	}
-	if site.fromIndex && len(cols) == 1 {
+	if site.fromIndex && len(cols) == 1 && len(site.importCols) == 0 {
 		// The occurrence that the index resolved; it is checked without
 		// tokenizing the file, because the index can attribute a call to
 		// the wrong module (a call in a module that `use`s another, or a

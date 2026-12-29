@@ -78,10 +78,14 @@ func (r *CallerResolver) CallersOf(filePath string, line int, module, name strin
 		tf := fc.sharedFile
 		enclosing := extractEnclosingModuleFromTokens(tf.source, tf.tokens, line-1)
 		var aliases map[string]string
+		var family map[int]bool
+		if known {
+			family, _ = r.s.aritySet(module, name, arity)
+		}
 		var callers []Caller
 		for _, clause := range fc.shared[line] {
 			for target := range clause.calls {
-				if target.function != name || known && target.arity >= 0 && target.arity != arity {
+				if target.function != name || known && target.arity >= 0 && !family[target.arity] {
 					continue
 				}
 				// Both an imported and a qualified call can refer to the
@@ -215,8 +219,9 @@ type callTarget struct {
 }
 
 type sharedClause struct {
-	caller Caller
-	calls  map[callTarget]bool
+	caller   Caller
+	minArity int
+	calls    map[callTarget]bool
 }
 
 // When several declarations share a line, the index alone cannot tell
@@ -227,7 +232,7 @@ func clauseCalls(tf *TokenizedFile, start, end int) sharedClause {
 	if !ok {
 		return sharedClause{}
 	}
-	arity, _, _, _ := parser.CollectDeclarationParams(source, tokens, len(tokens), idx+1)
+	arity, defaults, _, _ := parser.CollectDeclarationParams(source, tokens, len(tokens), idx+1)
 	line := tokens[start].Line
 	caller := Caller{Function: name, Arity: arity, Line: line}
 	calls := make(map[callTarget]bool)
@@ -265,7 +270,7 @@ func clauseCalls(tf *TokenizedFile, start, end int) sharedClause {
 			w.Advance()
 		}
 	}
-	return sharedClause{caller, calls}
+	return sharedClause{caller: caller, minArity: arity - defaults, calls: calls}
 }
 
 // scanCallerSpans finds the def bodies, and the macro call blocks outside them
@@ -389,9 +394,14 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 		aliases map[string]string
 	}
 	files := make(map[string]*fileInfo)
+	var family map[int]bool
+	if arity >= 0 && len(defs) > 1 {
+		family, _ = declarationArities(defs, function, arity)
+	}
+	accepts := func(a int) bool { return arity < 0 || a == arity || family[a] }
 	seenClause := make(map[string]bool)
 	for _, d := range defs {
-		if arity >= 0 && d.Arity != arity {
+		if !accepts(d.Arity) {
 			continue
 		}
 		clauseKey := d.FilePath + "\x00" + strconv.Itoa(d.Line)
@@ -418,11 +428,17 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 		for clause := range clausesAt(tf, d.Line) {
 			if clause.shared != nil {
 				caller := clause.shared.caller
-				if caller.Function != function || arity >= 0 && caller.Arity != arity {
+				if caller.Function != function || !accepts(caller.Arity) {
 					continue
 				}
 			}
-			endLine := tf.tokens[clause.end-1].EndLine(tf.source)
+			last := tf.tokens[clause.end-1]
+			endLine := last.EndLine(tf.source)
+			// An end on its own line can be followed by another declaration
+			// after a semicolon. Its calls belong to the next clause.
+			if last.Kind == parser.TokEnd && clause.end >= 2 && tf.tokens[clause.end-2].EndLine(tf.source) < endLine {
+				endLine--
+			}
 			if refs, err := s.store.LookupRefsInRange(d.FilePath, d.Line, endLine); err == nil {
 				for _, r := range refs {
 					target := callTarget{r.Module, r.Function, r.Arity}

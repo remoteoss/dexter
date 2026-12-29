@@ -71,6 +71,7 @@ func (c *siteCollector) add(site renameSite) {
 	if i, ok := c.seen[k]; ok {
 		have := &c.sites[i]
 		have.includeKeyword = have.includeKeyword || site.includeKeyword
+		have.importCols = append(have.importCols, site.importCols...)
 		have.fromIndex = have.fromIndex || site.fromIndex
 		have.bareOK = have.bareOK || site.bareOK
 		have.dynamicOK = have.dynamicOK || site.dynamicOK
@@ -191,11 +192,8 @@ func (c *siteCollector) prefetch(paths []string, name string) {
 	}
 }
 
-// mayHoldImportSite reports whether text can hold a site of name in a file
-// that imports the module: a call or a capture (`name(`, `name arg`,
-// `&name/1`, `|> name`, with comment lines between `|>` and the name), or a keyword
-// key (`name:`, in an only: or except: list). It is a text check that
-// can say yes for a match in a string or a comment; the tokens decide then.
+// mayHoldImportSite only rejects impossible names. Deciding whether the
+// occurrence is a call, capture or import key belongs to the token walker.
 func mayHoldImportSite(text, name string) bool {
 	for from := 0; from < len(text); {
 		j := strings.Index(text[from:], name)
@@ -211,55 +209,9 @@ func mayHoldImportSite(text, name string) bool {
 		if end < len(text) && (isIdentByte(text[end]) || text[end] == '?' || text[end] == '!') {
 			continue
 		}
-		e := end
-		for e < len(text) && (text[e] == ' ' || text[e] == '\t') {
-			e++
-		}
-		if e < len(text) && (text[e] == '(' || text[e] == ':') {
-			return true
-		}
-		// A call without parentheses: `name arg`, with an argument on the
-		// same line after a space (see parser.NoParenArgCount).
-		if e > end && e < len(text) && mayStartNoParenArg(text[e]) {
-			return true
-		}
-		if b := prevCodeByte(text, start); b >= 0 && (text[b] == '&' || (text[b] == '>' && b > 0 && text[b-1] == '|')) {
-			return true
-		}
-	}
-	return false
-}
-
-// prevCodeByte returns the index of the last byte before pos that is not
-// white space and not on a comment line, or -1.
-func prevCodeByte(text string, pos int) int {
-	b := pos - 1
-	for {
-		for b >= 0 && (text[b] == ' ' || text[b] == '\t' || text[b] == '\n' || text[b] == '\r') {
-			b--
-		}
-		if b < 0 {
-			return -1
-		}
-		lineStart := strings.LastIndexByte(text[:b+1], '\n') + 1
-		if strings.HasPrefix(strings.TrimLeft(text[lineStart:b+1], " \t"), "#") {
-			b = lineStart - 1
-			continue
-		}
-		return b
-	}
-}
-
-// mayStartNoParenArg reports whether c can start the first argument of a
-// call without parentheses: a name, a module, a number, a string, a
-// charlist, a sigil, a character, an atom, a list, a tuple, a map or
-// struct, an attribute, a bitstring, or a capture.
-func mayStartNoParenArg(c byte) bool {
-	switch c {
-	case '"', '\'', '~', '?', ':', '[', '{', '%', '@', '<', '&':
 		return true
 	}
-	return isIdentByte(c)
+	return false
 }
 
 func isIdentByte(c byte) bool {
@@ -329,6 +281,13 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 	// imported function. A failed query leaves the set empty, which only
 	// keeps unqualified calls on lines with another call of the same name.
 	importRefs, _ := s.store.LookupReferences(module, "")
+	// An import can name the alias that a use injected into the consumer.
+	// Keep the original import line so it goes through the same scope scan.
+	for _, r := range s.injectedAliasReferences(module, "", importRefs) {
+		if r.Kind == "import" {
+			importRefs = append(importRefs, r)
+		}
+	}
 	importFiles := make(map[string]bool)
 	for _, r := range importRefs {
 		if r.Kind == "import" {
@@ -336,17 +295,19 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		}
 	}
 
-	// Direct reference sites (calls, imports — skip alias/use which are module-level)
+	// An unrestricted import can produce an index row for every possible
+	// provider. Only the scoped scan below can authorize a bare imported
+	// call for editing. A qualified call can still use the indexed line.
 	refResults, err := s.store.LookupReferences(module, functionName)
 	if err != nil {
 		return fmt.Errorf("cannot rename %s.%s: the index query failed (%v). Rename again", module, functionName, err)
 	}
 	for _, r := range refResults {
-		if r.Kind == "alias" || r.Kind == "use" {
+		if _, imported := parser.ImportFilterForRef(r.Kind); imported || r.Kind == "alias" || r.Kind == "use" {
 			continue
 		}
 		c.add(renameSite{module: module, filePath: r.FilePath, line: r.Line, fromIndex: true,
-			bareOK: importFiles[r.FilePath] || inModule(r.FilePath, r.Line), kind: r.Kind})
+			bareOK: inModule(r.FilePath, r.Line), kind: r.Kind})
 	}
 
 	// Transitive refs via __using__ chains: the __using__ block imports the
@@ -429,12 +390,6 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 	// file whose text does not spell the name holds neither, and is not
 	// tokenized. Files in the stdlib and in deps are not scanned: a rename
 	// cannot edit them, and references list only their indexed sites.
-	isMacro := false
-	for _, r := range defResults {
-		if r.Kind == "defmacro" || r.Kind == "defmacrop" || r.Kind == "defguard" || r.Kind == "defguardp" {
-			isMacro = true
-		}
-	}
 	for path := range importFiles {
 		if c.isLibraryFile(path) {
 			delete(importFiles, path)
@@ -484,12 +439,14 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		}
 		for _, key := range opts.Keys {
 			if key.Name == functionName {
-				c.add(renameSite{module: module, filePath: r.FilePath, line: key.Line, includeKeyword: true, kind: kind})
+				col := key.Offset - f.p.lineStarts[key.Line-1]
+				c.add(renameSite{module: module, filePath: r.FilePath, line: key.Line, importCols: []int{col}, kind: kind})
 			}
 		}
 		var arities map[int]bool
-		for a := range ownArities {
-			if opts.Allows(functionName, a) {
+		for _, def := range defResults {
+			a := def.Arity
+			if ownArities[a] && isFunctionKind(def.Kind) && opts.AllowsKind(def.Kind) && opts.Allows(functionName, a) {
 				if len(ownArities) == 1 {
 					arities = ownArities
 					break
@@ -501,9 +458,6 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 			}
 		}
 		enabled := arities != nil || len(ownArities) == 0 && opts.Allows(functionName, -1)
-		if opts.All == ":functions" && isMacro || opts.All == ":macros" && !isMacro {
-			enabled = false
-		}
 		if enabled {
 			importScan[r.FilePath] = f
 		}
@@ -563,7 +517,7 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 			kind = siteTypespec
 		}
 		site := renameSite{module: module, filePath: h.path, line: h.line, bareOK: true, kind: kind}
-		if h.module != "" && h.module != module {
+		if h.module != module {
 			site.localArities = local[h.module]
 			site.ownArities = h.arities
 		}

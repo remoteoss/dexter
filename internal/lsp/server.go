@@ -4205,6 +4205,7 @@ type injectedAlias struct {
 
 type injectedAliasReference struct {
 	store.ModuleReferenceResult
+	arity   int
 	written string
 	columns []int
 }
@@ -4680,6 +4681,7 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 		scope  []int
 	}
 	refCache := make(map[refKey][]refOccurrence)
+	var importsByPath map[string][]scopedImport
 	tokenizedAt := func(filePath string) (*TokenizedFile, bool) {
 		tf, ok := tokenizedFiles[filePath]
 		if !ok {
@@ -4802,7 +4804,9 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 		var prefixRefs []store.ModuleReferenceResult
 		candidateFiles := make(map[string]bool)
 		if functionName != "" {
-			refs, err := s.store.LookupReferences(ia.shortName, functionName)
+			// Keep arity on a bare candidate even when a short name is
+			// supplied by use. Unrestricted imports can share the name.
+			refs, err := s.store.LookupReferencesInModules([]string{ia.shortName}, functionName)
 			if err != nil {
 				continue
 			}
@@ -4901,7 +4905,38 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 
 		if functionName != "" {
 			for _, r := range functionRefs {
-				columns := consumerColumns(r.FilePath, r.Line, ia.shortName, functionName)
+				// For a call imported through an injected alias, the short
+				// module name is written on the import, not the call. Check
+				// the same lexical use scope there as for a qualified call.
+				line, fn := r.Line, functionName
+				if _, bare := parser.ImportFilterForRef(r.Kind); bare || r.Kind == "import_only" {
+					if len(consumers[r.FilePath]) == 0 {
+						continue
+					}
+					imports, ok := importsByPath[r.FilePath]
+					if !ok {
+						tf, found := tokenizedAt(r.FilePath)
+						if !found {
+							continue
+						}
+						if importsByPath == nil {
+							importsByPath = make(map[string][]scopedImport)
+						}
+						imports = scopedImports(tf.source, tf.tokens, 0)
+						importsByPath[r.FilePath] = imports
+					}
+					line, fn = 0, ""
+					for _, imp := range slices.Backward(imports) {
+						if imp.module == ia.shortName && imp.inScope(r.Line) {
+							line = imp.line
+							break
+						}
+					}
+					if line == 0 {
+						continue
+					}
+				}
+				columns := consumerColumns(r.FilePath, line, ia.shortName, fn)
 				if len(columns) == 0 {
 					continue
 				}
@@ -4913,6 +4948,7 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 						Kind:     r.Kind,
 					},
 					written: ia.shortName,
+					arity:   r.Arity,
 					columns: columns,
 				})
 			}
@@ -4926,7 +4962,7 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 			}
 			written := r.Module
 			r.Module = ia.module + r.Module[len(ia.shortName):]
-			out = append(out, injectedAliasReference{ModuleReferenceResult: r, written: written, columns: columns})
+			out = append(out, injectedAliasReference{ModuleReferenceResult: r, written: written, columns: columns, arity: -1})
 		}
 	}
 	return out
@@ -4958,10 +4994,13 @@ func (s *Server) injectedAliasReferences(fullModule, functionName string, module
 		// the module, not with every call made through it — the same
 		// convention the direct lookup follows, which asks for refs with no
 		// function. A function lookup wants exactly the call sites.
+		if r.Kind == "import" && r.Module != fullModule {
+			continue
+		}
 		if functionName == "" && r.Kind != "alias" && r.Kind != "import" && r.Kind != "use" && r.Kind != "quoted_use" && r.Kind != "require" {
 			continue
 		}
-		out = append(out, store.ReferenceResult{FilePath: r.FilePath, Line: r.Line, Kind: r.Kind, Arity: -1})
+		out = append(out, store.ReferenceResult{FilePath: r.FilePath, Line: r.Line, Kind: r.Kind, Arity: r.arity})
 	}
 	return out
 }
@@ -5082,9 +5121,9 @@ func (s *Server) resolveBareFunctionModule(filePath, text string, tf *TokenizedF
 }
 
 // hasCallable ignores types and checks the arity when known.
-func hasCallable(results []store.LookupResult, arity int) bool {
+func hasCallable(results []store.LookupResult, arity int, opts *parser.ImportOptions) bool {
 	for _, r := range results {
-		if (arity < 0 || r.Arity == arity) && isFunctionKind(r.Kind) {
+		if (arity < 0 || r.Arity == arity) && isFunctionKind(r.Kind) && (opts == nil || opts.AllowsKind(r.Kind)) {
 			return true
 		}
 	}
@@ -5104,24 +5143,24 @@ func (s *Server) resolveBareFunctionModuleWithOrigin(filePath string, tf *Tokeni
 	local := false
 	if enclosing != "" {
 		if defs, err := s.store.LookupFunction(enclosing, functionName); err == nil {
-			if hasCallable(defs, arity) {
+			if hasCallable(defs, arity, nil) {
 				return enclosing, true
 			}
-			local = hasCallable(defs, -1)
+			local = hasCallable(defs, -1, nil)
 		}
 	}
 
 	// A sibling definition in this file is only a fallback. Two imports
 	// can supply the same name at different arities, even from this file.
-	imports := tf.importsFor(functionName, arity, lineNum, aliases)
+	imports := s.importsFor(tf, functionName, arity, lineNum, aliases)
 	var fallback string
-	for _, mod := range imports {
-		if results, err := s.store.LookupPublicFunction(mod, functionName); err == nil && len(results) > 0 {
-			if hasCallable(results, arity) {
-				return mod, false
+	for _, imp := range imports {
+		if results, err := s.store.LookupPublicFunction(imp.module, functionName); err == nil && len(results) > 0 {
+			if hasCallable(results, arity, &imp.opts) {
+				return imp.module, false
 			}
-			if fallback == "" {
-				fallback = mod
+			if fallback == "" && hasCallable(results, -1, &imp.opts) {
+				fallback = imp.module
 			}
 		}
 	}
@@ -5152,17 +5191,20 @@ func (s *Server) resolveBareFunctionModuleWithOrigin(filePath string, tf *Tokeni
 
 	// An imported module can export a function that a macro generated, which
 	// only its BEAM knows about.
-	for _, mod := range imports {
-		if _, found := s.generatedSymbol(mod, "", functionName); found {
-			return mod, false
+	for _, imp := range imports {
+		if generated, found := s.generatedSymbol(imp.module, "", functionName); found {
+			for _, fn := range generated {
+				if (arity < 0 || fn.Arity == arity) && imp.opts.AllowsKind(fn.Kind) {
+					return imp.module, false
+				}
+			}
 		}
 	}
 
-	// Slow fallback: function may be injected into an imported module via its
-	// own use chain (e.g. MyApp.Factory uses ExMachina, which injects `insert`).
-	for _, mod := range imports {
-		if results := s.lookupThroughUseOf(mod, functionName); len(results) > 0 {
-			return mod, false
+	// Slow fallback: the imported module may itself use a provider.
+	for _, imp := range imports {
+		if results := s.lookupThroughUseOf(imp.module, functionName); hasCallable(results, arity, &imp.opts) {
+			return imp.module, false
 		}
 	}
 
@@ -9122,7 +9164,8 @@ func (mr *moduleRename) reindex(fileCache map[string]moduleFileInfo, movedFiles,
 type renameSite struct {
 	filePath       string
 	line           int
-	includeKeyword bool // true for import-only lines where keyword keys ARE function names
+	includeKeyword bool  // keyword keys name functions (callbacks and defoverridable)
+	importCols     []int // exact columns of import keys, including explicit {:name, arity} pairs
 	// fromIndex is true when the index lists a reference or definition of
 	// the function on this line, so the line must hold the token.
 	fromIndex bool
@@ -9902,11 +9945,7 @@ func (s *Server) getFileLine(filePath string, lineNum int) (string, bool) {
 // findBareCallRefs scans definition files for bare intra-module calls to
 // functionName (not indexed in the store) and returns them as ReferenceResults.
 // withArity reads the arity of each call, for a request that filters by it.
-func (s *Server) findBareCallRefs(module, functionName string, withArity bool) []store.ReferenceResult {
-	defResults, err := s.store.LookupFunction(module, functionName)
-	if err != nil {
-		return nil
-	}
+func (s *Server) findBareCallRefs(module, functionName string, withArity bool, defResults []store.LookupResult) []store.ReferenceResult {
 	defFilePaths := make(map[string]bool, len(defResults))
 	own := make(map[int]bool, len(defResults))
 	for _, r := range defResults {

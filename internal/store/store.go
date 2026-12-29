@@ -2634,8 +2634,9 @@ type OutgoingRef struct {
 	Arity    int
 }
 
-// LookupRefsInRange returns all call refs in filePath between startLine and
-// endLine (inclusive, 1-based). Used for outgoing call hierarchy.
+// LookupRefsInRange returns ordinary calls between startLine and endLine
+// (inclusive, 1-based). Outgoing hierarchy resolves explicit
+// imports in the bare-call walk, where the provider's kind is known.
 func (s *Store) LookupRefsInRange(filePath string, startLine, endLine int) ([]OutgoingRef, error) {
 	rows, err := s.db.Query(
 		"SELECT module, function, line, arity FROM refs WHERE file_id = "+fileIDSubquery+" AND line >= ? AND line <= ? AND kind = 'call' AND function != ''",

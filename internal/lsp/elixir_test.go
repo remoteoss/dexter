@@ -3625,6 +3625,27 @@ end
 // TestModuleScopeConsistency verifies that functions handling module scope
 // produce consistent results for tricky edge cases.
 func TestModuleScopeConsistency(t *testing.T) {
+	t.Run("imports reset before a sibling guard", func(t *testing.T) {
+		const src = `defmodule MyApp.Worker do
+  import SharedLib.Tools
+  def run(x) do
+    case x do
+      :skip ->
+        import SharedLib.Tools, only: []
+        :skipped
+      n when valid(n) ->
+        n
+    end
+  end
+end`
+		tf := NewTokenizedFile(src)
+		for _, line := range []int{6, 7, 10} {
+			got := (&Server{}).importsFor(tf, "valid", 1, line, nil)
+			if line == 6 && len(got) != 0 || line != 6 && (len(got) != 1 || got[0].module != "SharedLib.Tools") {
+				t.Errorf("line %d: %v", line+1, got)
+			}
+		}
+	})
 	t.Run("guard imports in an inline module", func(t *testing.T) {
 		const src = `defmodule MyApp.Outer do
   import SharedLib.Base, only: [valid: 1]
@@ -3642,7 +3663,10 @@ end`
 			{4, 1, []string{"SharedLib.Base"}}, {4, 2, []string{"SharedLib.Extra"}},
 			{6, 1, []string{"SharedLib.Base"}}, {6, 2, nil},
 		} {
-			got := tf.importsFor("valid", tc.arity, tc.line, nil)
+			var got []string
+			for _, imp := range (&Server{}).importsFor(tf, "valid", tc.arity, tc.line, nil) {
+				got = append(got, imp.module)
+			}
 			if !slices.Equal(got, tc.want) {
 				t.Errorf("line %d valid/%d imports %v, want %v", tc.line+1, tc.arity, got, tc.want)
 			}
@@ -3846,6 +3870,11 @@ func TestDepthTrackingConsistency(t *testing.T) {
 		line   int
 		wantOK bool // should not crash or return garbage
 	}{
+		{
+			name: "incomplete sibling guard with nested import",
+			text: "defmodule MyApp.Worker do\n  def run(x) do\n    case x do\n      :ok ->\n        import SharedLib.One\n        :ok\n      y when valid(y",
+			line: 6, wantOK: true,
+		},
 		{
 			name: "unclosed inline quote before sibling",
 			text: "defmodule MyApp.Provider do\n  defmacro build, do: quote(do: (\n    def generated, do: :ok\n  def ordinary, do: :ok\nend",

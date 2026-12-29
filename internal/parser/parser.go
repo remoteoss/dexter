@@ -57,7 +57,7 @@ type Reference struct {
 	Arity    int
 	Line     int
 	FilePath string
-	Kind     string // "call", "alias", "import", "use", "quoted_use" (a use in a macro's quote)
+	Kind     string // calls, import candidates (ImportFilterForRef), aliases, uses and other references
 }
 
 // FileParser reuses token storage across files parsed by one worker. Its zero
@@ -201,14 +201,6 @@ func ResolveModuleRef(modRef string, aliases map[string]string, currentModule st
 
 func copyMap(m map[string]string) map[string]string {
 	cp := make(map[string]string, len(m))
-	for k, v := range m {
-		cp[k] = v
-	}
-	return cp
-}
-
-func copyBoolMap(m map[string]bool) map[string]bool {
-	cp := make(map[string]bool, len(m))
 	for k, v := range m {
 		cp[k] = v
 	}

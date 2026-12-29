@@ -497,8 +497,11 @@ func (tf *TokenizedFile) arityRangeAt(line, col int, name string) (lo, hi int, o
 	}
 	at := func(toks []parser.Token) int {
 		idx := parser.TokenAtOffset(toks, offset)
-		if (idx < 0 || toks[idx].Kind != parser.TokIdent) && offset > 0 {
+		if (idx < 0 || toks[idx].Kind != parser.TokIdent && toks[idx].Kind != parser.TokAtom) && offset > 0 {
 			idx = parser.TokenAtOffset(toks, offset-1)
+		}
+		if idx >= 0 && toks[idx].Kind == parser.TokAtom && parser.TokenText(tf.source, toks[idx]) == ":"+name {
+			return idx
 		}
 		if idx < 0 || toks[idx].Kind != parser.TokIdent || parser.TokenText(tf.source, toks[idx]) != name {
 			return -1
@@ -581,6 +584,17 @@ func expressionAtCursorImpl(tokens []parser.Token, source []byte, lineStarts []i
 	// Reject non-expression tokens (strings, comments, atoms, etc.)
 	if !isExprToken(tok.Kind) {
 		return CursorContext{}
+	}
+
+	// Only an import key turns an atom in a pair into a function name.
+	if tok.Kind == parser.TokAtom && parser.TupleKeyArity(source, tokens, idx) >= 0 {
+		for _, imp := range scopedImports(source, tokens, line+1) {
+			for _, key := range imp.opts.Keys {
+				if key.Offset == tok.Start+1 {
+					return CursorContext{ModuleRef: imp.module, FunctionName: key.Name, ExprStart: key.Offset - lineStarts[line], ExprEnd: tok.End - lineStarts[line]}
+				}
+			}
+		}
 	}
 
 	// cursorIdx is the token the cursor is physically on — used for truncation
