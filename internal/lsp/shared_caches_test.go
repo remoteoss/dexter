@@ -332,3 +332,54 @@ func mustUsingOrNil(server *Server) *usingCacheEntry {
 	entry, _ := server.usingCache.get("MyApp.ExMachina")
 	return entry
 }
+
+func TestUsingCacheSharesProviderListUntilWrite(t *testing.T) {
+	s, cleanup := setupTestServer(t)
+	defer cleanup()
+	const rel = "lib/provider.ex"
+	path := filepath.Join(s.projectRoot, rel)
+	indexFile(t, s.store, s.projectRoot, rel, `defmodule SharedLib.Provider do
+  defmacro __using__(_opts), do: :ok
+end`)
+	before := s.usingModulesByFile()
+	if len(before[path]) != 1 || before[path][0] != "SharedLib.Provider" {
+		t.Fatalf("providers %v", before)
+	}
+	// A rename and a reference search both need the provider list.
+	// Reading it again on the same index must not allocate per provider.
+	if allocs := testing.AllocsPerRun(5, func() { s.usingModulesByFile() }); allocs > 1 {
+		t.Errorf("repeated provider lookup allocated %.0f objects", allocs)
+	}
+	indexFile(t, s.store, s.projectRoot, rel, `defmodule MyApp.Template do
+  use ExUnit.CaseTemplate
+end`)
+	after := s.usingModulesByFile()
+	if len(after[path]) != 1 || after[path][0] != "MyApp.Template" || before[path][0] != "SharedLib.Provider" {
+		t.Fatalf("providers before %v, after %v", before, after)
+	}
+	if entries := s.loadUsingEntries(); len(entries) != 0 {
+		t.Fatalf("stale __using__ definitions: %v", entries)
+	}
+}
+
+func TestUsingCacheWorkerAfterIndexWrite(t *testing.T) {
+	s, cleanup := setupTestServer(t)
+	defer cleanup()
+	// A worker can start after an index write has changed the preferred
+	// file. The old path still exists and has an unchanged mtime.
+	indexFile(t, s.store, s.projectRoot, "lib/z.ex", movedUsingSource)
+	providers := s.usingProviders()
+	if len(providers.unique) != 1 {
+		t.Fatalf("providers: %v", providers.unique)
+	}
+	old := providers.unique[0]
+	indexFile(t, s.store, s.projectRoot, "lib/a.ex", movedUsingSource)
+	want := filepath.Join(s.projectRoot, "lib/a.ex")
+	worker := s.cachedUsingWithPath(old.Module, old.FilePath, providers.gen)
+	if worker == nil || worker.filePath != want {
+		t.Errorf("worker should load %s, got %+v", want, worker)
+	}
+	if cached := s.cachedUsing(old.Module); cached == nil || cached.filePath != want {
+		t.Errorf("stale cache after worker ran: %+v", cached)
+	}
+}

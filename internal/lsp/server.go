@@ -330,6 +330,10 @@ type IndexCoordinator struct {
 	// injectedDelegates keeps the defdelegate facades of __using__ quotes;
 	// see injectedDelegatesTo.
 	injectedDelegates injectedDelegateCache
+	// The list of providers comes from the index. Their parsed bodies
+	// still check file mtimes on every lookup.
+	providersMu sync.Mutex
+	providers   usingProviders
 	// optionInjectors keeps the optionInjectors of the __using__ bodies,
 	// built again after each index write.
 	optionInjectors optionInjectorCache
@@ -860,12 +864,11 @@ func (s *Server) warmUsingCache() {
 // fillUsingCache is the work of warmUsingCache. The caller holds the warm-up
 // mark of the cache (beginWarm).
 func (s *Server) fillUsingCache() {
-	usingModules, err := s.store.LookupUsingModules()
-	if err != nil || len(usingModules) == 0 {
+	providers := s.usingProviders()
+	usingModules := providers.unique
+	if len(usingModules) == 0 {
 		return
 	}
-
-	usingModules = uniqueUsingModules(usingModules)
 
 	start := time.Now()
 	workers := runtime.NumCPU()
@@ -887,7 +890,7 @@ func (s *Server) fillUsingCache() {
 				if i >= len(usingModules) {
 					return
 				}
-				s.cachedUsingWithPath(usingModules[i].Module, usingModules[i].FilePath)
+				s.cachedUsingWithPath(usingModules[i].Module, usingModules[i].FilePath, providers.gen)
 			}
 		}()
 	}
@@ -3552,7 +3555,7 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 // LookupModule is only called on the first access. The cache is invalidated
 // when the source file's mtime changes.
 func (s *Server) cachedUsing(moduleName string) *usingCacheEntry {
-	return s.cachedUsingWithPath(moduleName, "")
+	return s.cachedUsingWithPath(moduleName, "", 0)
 }
 
 // cachedUsingWithPath is like cachedUsing but accepts a known file path to
@@ -3569,10 +3572,14 @@ func (s *Server) cachedUsing(moduleName string) *usingCacheEntry {
 // make every use chain through it resolve to nothing for the life of the
 // daemon. A file that does not define the module is never cached, so a
 // request between a change and its reindex cannot keep another module's body.
-func (s *Server) cachedUsingWithPath(moduleName, knownPath string) *usingCacheEntry {
+func (s *Server) cachedUsingWithPath(moduleName, knownPath string, pathGen uint64) *usingCacheEntry {
 	// Recorded before any read of the index; see Store.WriteGeneration.
 	gen := s.store.WriteGeneration()
-	if knownPath != "" {
+	// A write between enumerating providers and starting this worker
+	// invalidates the path, even when the old file still exists.
+	if gen != pathGen {
+		knownPath = ""
+	} else if knownPath != "" {
 		knownPath = filepath.Clean(knownPath)
 	}
 	if entry, ok := s.usingCache.get(moduleName); ok {
@@ -4084,12 +4091,8 @@ type usingEntryRef struct {
 // is dominated by I/O rather than parsing.
 func (s *Server) loadUsingEntries() []usingEntryRef {
 	s.usingCache.waitWarm()
-	usingModules, err := s.store.LookupUsingModules()
-	if err != nil {
-		return nil
-	}
-	usingModules = uniqueUsingModules(usingModules)
-
+	providers := s.usingProviders()
+	usingModules := providers.unique
 	entries := make([]usingEntryRef, len(usingModules))
 	var wg sync.WaitGroup
 	for i, um := range usingModules {
@@ -4099,7 +4102,7 @@ func (s *Server) loadUsingEntries() []usingEntryRef {
 			defer s.index.reporter.Recover("request", "the __using__ cache")
 			// The file path from the index skips the per-module LookupModule
 			// query on a cache miss.
-			entry := s.cachedUsingWithPath(mod, path)
+			entry := s.cachedUsingWithPath(mod, path, providers.gen)
 			if entry != nil {
 				entries[i] = usingEntryRef{mod, entry}
 			}
@@ -4435,13 +4438,32 @@ func scopeContains(scope, parent []int) bool {
 	return true
 }
 
-// usingModulesByFile groups the modules that inject a body into their users by
-// the file that holds them. The __using__ definitions come from one small
-// indexed query, served by the partial index on them.
+// Both views are immutable. A module defined in multiple files has one
+// preferred source for body lookup, but every file can contain an alias.
+type usingProviders struct {
+	gen    uint64
+	unique []store.UsingModule
+	byFile map[string][]string
+}
+
 func (s *Server) usingModulesByFile() map[string][]string {
+	return s.usingProviders().byFile
+}
+
+// Read the provider rows once per index generation. A references request
+// looks for imported names and injected aliases concurrently, so share the
+// result even on the first read after a write.
+func (s *Server) usingProviders() usingProviders {
+	c := s.index
+	c.providersMu.Lock()
+	defer c.providersMu.Unlock()
+	gen := s.store.WriteGeneration()
+	if c.providers.byFile != nil && c.providers.gen == gen {
+		return c.providers
+	}
 	usingModules, err := s.store.LookupUsingModules()
 	if err != nil {
-		return nil
+		return usingProviders{}
 	}
 	byFile := make(map[string][]string, len(usingModules))
 	for _, um := range usingModules {
@@ -4453,9 +4475,10 @@ func (s *Server) usingModulesByFile() map[string][]string {
 	// query above to find — and test files reach their aliases through one of
 	// these. Its `use ExUnit.CaseTemplate` line is indexed, which locates it
 	// just as cheaply.
+	providers := usingProviders{gen: gen, unique: uniqueUsingModules(usingModules), byFile: byFile}
 	caseTemplates, err := s.store.LookupCaseTemplateModules()
 	if err != nil {
-		return byFile
+		return providers // Retry the failed query on the next request.
 	}
 	for _, ct := range caseTemplates {
 		alreadyPresent := false
@@ -4469,7 +4492,8 @@ func (s *Server) usingModulesByFile() map[string][]string {
 			byFile[ct.FilePath] = append(byFile[ct.FilePath], ct.Module)
 		}
 	}
-	return byFile
+	c.providers = providers
+	return providers
 }
 
 // closeOverInjectors walks the use chain upward: a module whose own __using__
