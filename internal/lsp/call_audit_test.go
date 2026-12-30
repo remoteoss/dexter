@@ -150,10 +150,6 @@ end
 // Compare resolved call sites independently in each direction. Comparing
 // the two directions alone would miss an omission in the shared scanner.
 func TestCallHierarchyMatchesElixir(t *testing.T) {
-	elixir, err := exec.LookPath("elixir")
-	if err != nil || testing.Short() {
-		t.Skip("requires Elixir compiler tracing")
-	}
 	const prefix = `defmodule SharedLib.Tools do
   defguard valid(x, y) when x == y
   def format(x), do: {:external, x}
@@ -247,9 +243,22 @@ defmodule MyApp.Worker do
 		fmt.Fprintf(&fixture, "  def inline%d(), do: %s\n", i, expr)
 	}
 	fixture.WriteString("end\n")
-	src := fixture.String()
+	checkHierarchyAgainstElixir(t, fixture.String(), "", []string{"MyApp.Worker.no_call/1"},
+		"MyApp.Worker.valid/1", "SharedLib.Tools.valid/2", "MyApp.Worker.wrapped/0")
+}
+
+// Ask the compiler independently of Dexter. Include unused names to detect
+// spurious incoming calls even when the trace has no edge to that target.
+func checkHierarchyAgainstElixir(t *testing.T, src, checks string, unused []string, required ...string) {
+	t.Helper()
+	elixir, err := exec.LookPath("elixir")
+	if err != nil || testing.Short() {
+		t.Skip("requires Elixir compiler tracing")
+	}
 	cmd := exec.Command(elixir, "testdata/call_hierarchy_trace.exs")
-	cmd.Stdin = strings.NewReader(src)
+	// Top-level runtime checks have no enclosing function. Compile them
+	// with the fixture but only index the declarations being compared.
+	cmd.Stdin = strings.NewReader(src + checks)
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	trace, err := cmd.Output()
@@ -270,10 +279,14 @@ defmodule MyApp.Worker do
 		want[e] = true
 		names[e.from], names[e.to] = true, true
 	}
-	if !names["MyApp.Worker.valid/1"] || !names["SharedLib.Tools.valid/2"] || !names["MyApp.Worker.wrapped/0"] {
-		t.Fatal("compiler trace omitted a local guard, imported guard or capture")
+	for _, name := range required {
+		if !names[name] {
+			t.Fatalf("compiler trace omitted %s", name)
+		}
 	}
-	names["MyApp.Worker.no_call/1"] = true
+	for _, name := range unused {
+		names[name] = true
+	}
 	s, cleanup := setupTestServer(t)
 	defer cleanup()
 	indexFile(t, s.store, s.projectRoot, "lib/worker.ex", src)

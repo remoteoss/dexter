@@ -3625,6 +3625,32 @@ end
 // TestModuleScopeConsistency verifies that functions handling module scope
 // produce consistent results for tricky edge cases.
 func TestModuleScopeConsistency(t *testing.T) {
+	t.Run("an alias binds at its declaration and leaves with the branch", func(t *testing.T) {
+		const src = `defmodule MyApp.Worker do
+  alias SharedLib.One, as: Tools
+  def run(x) do
+    if x do
+      alias SharedLib.Two, as: Tools
+      Tools.decorate(x)
+    else
+      Tools.decorate(x)
+    end
+  end
+  import Tools
+  alias SharedLib.Three, as: Tools
+  def next(x), do: Tools.decorate(x)
+end`
+		tf := NewTokenizedFile(src)
+		for line, want := range map[int]string{5: "SharedLib.Two", 7: "SharedLib.One", 10: "SharedLib.One", 12: "SharedLib.Three"} {
+			if got := tf.ExtractAliasesInScope(line)["Tools"]; got != want {
+				t.Errorf("line %d got %q, want %q", line+1, got, want)
+			}
+		}
+		imports := (&Server{}).importsFor(tf, "decorate", 1, 12, tf.ExtractAliasesInScope(12))
+		if len(imports) != 1 || imports[0].module != "SharedLib.One" {
+			t.Errorf("imports %v", imports)
+		}
+	})
 	t.Run("imports reset before a sibling guard", func(t *testing.T) {
 		const src = `defmodule MyApp.Worker do
   import SharedLib.Tools

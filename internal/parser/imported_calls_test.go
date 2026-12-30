@@ -17,6 +17,38 @@ func TestParseText_ImportedCalls(t *testing.T) {
 		notWant []string
 	}{
 		{
+			name: "the first directive of a grouped inline body stays in the function",
+			src: `defmodule MyApp.Worker do
+  import SharedLib.One
+  def first(x), do: (import SharedLib.One, only: []; import SharedLib.Two; run(x))
+  def second(x), do: run(x)
+end`,
+			want:    []string{"SharedLib.Two.run:3:bare", "SharedLib.One.run:4:bare"},
+			notWant: []string{"SharedLib.One.run:3:bare", "SharedLib.Two.run:4:bare"},
+		},
+		{
+			name: "an except narrows the previous import and only resets it",
+			src: `defmodule MyApp.Worker do
+  import SharedLib.One, only: [run: 1, run: 2]
+  import SharedLib.One, except: [run: 1]
+  def a(x), do: {run(x), other(x)}
+  def b(x), do: run(x, x)
+  import SharedLib.One, only: [other: 1]
+  def c(x), do: other(x)
+end`,
+			want:    []string{"SharedLib.One.run:5:bare", "SharedLib.One.other:7:bare"},
+			notWant: []string{"SharedLib.One.run:4:bare", "SharedLib.One.other:4:bare"},
+		},
+		{
+			name: "same-line imports have disjoint options",
+			src: `defmodule MyApp.Worker do
+  import SharedLib.One, only: [run: 1]; import SharedLib.Two, only: [other: 1]
+  def test(x), do: {run(x), other(x)}
+end`,
+			want:    []string{"SharedLib.One.run:3:bare", "SharedLib.Two.other:3:bare"},
+			notWant: []string{"SharedLib.One.other:2:import_only", "SharedLib.One.other:3:bare"},
+		},
+		{
 			name: "block belongs to outer call after anonymous function argument",
 			src: `defmodule MyApp.Worker do
   import SharedLib.Tools

@@ -21,7 +21,7 @@ import (
 	"github.com/remoteoss/dexter/internal/version"
 )
 
-func setupTestServer(t *testing.T) (*Server, func()) {
+func setupTestServer(t testing.TB) (*Server, func()) {
 	t.Helper()
 	dir := t.TempDir()
 
@@ -49,7 +49,7 @@ func setupTestServer(t *testing.T) (*Server, func()) {
 	}
 }
 
-func indexFile(t *testing.T, s *store.Store, dir, relPath, content string) {
+func indexFile(t testing.TB, s *store.Store, dir, relPath, content string) {
 	t.Helper()
 	path := filepath.Join(dir, relPath)
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {

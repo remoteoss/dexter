@@ -327,7 +327,7 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 		if function == "" {
 			moduleRefs = refResults
 		}
-		refResults = append(refResults, s.injectedAliasReferences(module, function, moduleRefs)...)
+		refResults = s.withInjectedAliasReferences(module, function, moduleRefs, refResults)
 
 		if injectorCh != nil {
 			select {
@@ -588,7 +588,7 @@ func (s *Server) nameLocations(module, function string, refResults []store.Refer
 			return nil, lookupErr
 		}
 		for _, declaration := range declarations {
-			if arities != nil && isFunctionKind(declaration.Kind) && !arities[declaration.Arity] {
+			if arities != nil && parser.IsFunctionKind(declaration.Kind) && !arities[declaration.Arity] {
 				continue
 			}
 			declaration.IsDeclaration = true
@@ -630,7 +630,7 @@ func declarationArities(defs []store.LookupResult, function string, arity int) (
 	whole = len(lines) > 0
 	for _, d := range defs {
 		if !lines[key{d.FilePath, d.Line}] {
-			if isFunctionKind(d.Kind) {
+			if parser.IsFunctionKind(d.Kind) {
 				whole = false
 			}
 			continue
@@ -651,16 +651,6 @@ func declarationArities(defs []store.LookupResult, function string, arity int) (
 		}
 	}
 	return set, whole
-}
-
-// isFunctionKind reports whether a definition kind is a function or macro
-// (with an arity), not a module or a type.
-func isFunctionKind(kind string) bool {
-	switch kind {
-	case "def", "defp", "defmacro", "defmacrop", "defguard", "defguardp", "defdelegate":
-		return true
-	}
-	return false
 }
 
 type nameLocationKey struct {

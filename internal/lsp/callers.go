@@ -448,15 +448,18 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 					add(target, r.Line)
 				}
 			}
-			// Function-local imports can change what a name means between calls.
-			var resolved map[callTarget]string
-			if !clause.localImports {
-				resolved = make(map[callTarget]string)
-			}
+			// Calls, including interpolations, arrive in source order. Reuse
+			// lookups until a directive or the end of its scope changes them.
+			resolved := make(map[callTarget]string)
+			changes := clause.changes
 			walkBareCalls(tf.source, tf.tokens[clause.start:clause.end], tf.interp, tf.interpSpans, "", true, func(tok parser.Token, a int) {
 				name := parser.TokenText(tf.source, tok)
 				if parser.IsElixirKeyword(name) {
 					return
+				}
+				for len(changes) > 0 && changes[0] <= tok.Start {
+					clear(resolved)
+					changes = changes[1:]
 				}
 				call := callTarget{"", name, a}
 				mod, ok := resolved[call]
@@ -477,9 +480,7 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 							}
 						}
 					}
-					if resolved != nil {
-						resolved[call] = mod
-					}
+					resolved[call] = mod
 				}
 				if mod != "" {
 					add(callTarget{mod, name, a}, tok.Line)
@@ -509,7 +510,7 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 		}
 		// LookupName keeps a best guess for incomplete editor input. A
 		// conservative index row for another import is not a call edge.
-		if k.arity >= 0 && isFunctionKind(locs[0].Kind) && locs[0].Arity != k.arity {
+		if k.arity >= 0 && parser.IsFunctionKind(locs[0].Kind) && locs[0].Arity != k.arity {
 			continue
 		}
 		// Indexed and local calls arrive in separate passes. Merge them
@@ -527,9 +528,9 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 }
 
 type clauseSpan struct {
-	start, end   int
-	shared       *sharedClause
-	localImports bool
+	start, end int
+	shared     *sharedClause
+	changes    []int // byte positions of local binding changes
 }
 
 // clausesAt returns every declaration starting on the indexed line,
@@ -550,10 +551,9 @@ func clausesAt(tf *TokenizedFile, line int) iter.Seq[clauseSpan] {
 			_, end := parser.ScanDeclarationBody(tf.source, tokens, head)
 			span := clauseSpan{start: start, end: end}
 			for w.More() && w.Pos() < end {
-				if w.CurrentKind() == parser.TokImport || w.CurrentKind() == parser.TokUse {
-					span.localImports = true
-					w.AdvanceTo(end)
-					break
+				if w.CurrentKind() == parser.TokImport || w.CurrentKind() == parser.TokUse ||
+					len(span.changes) > 0 && (w.CurrentKind() == parser.TokEnd || parser.StartsSiblingBranch(tf.source, tokens, w.Pos())) {
+					span.changes = append(span.changes, w.Current().Start)
 				}
 				w.Advance()
 			}

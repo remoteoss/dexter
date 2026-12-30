@@ -283,15 +283,15 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 	importRefs, _ := s.store.LookupReferences(module, "")
 	// An import can name the alias that a use injected into the consumer.
 	// Keep the original import line so it goes through the same scope scan.
-	for _, r := range s.injectedAliasReferences(module, "", importRefs) {
+	for _, r := range s.withInjectedAliasReferences(module, "", importRefs, nil) {
 		if r.Kind == "import" {
 			importRefs = append(importRefs, r)
 		}
 	}
-	importFiles := make(map[string]bool)
+	importFiles := make(map[string]int) // any indexed import line, for unreadable files
 	for _, r := range importRefs {
 		if r.Kind == "import" {
-			importFiles[r.FilePath] = true
+			importFiles[r.FilePath] = r.Line
 		}
 	}
 
@@ -405,7 +405,9 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		scanPaths = append(scanPaths, filePath)
 	}
 	for filePath := range usingImporters {
-		scanPaths = append(scanPaths, filePath)
+		if _, ok := importFiles[filePath]; !ok {
+			scanPaths = append(scanPaths, filePath)
+		}
 	}
 	c.prefetch(scanPaths, functionName)
 	importScan := make(map[string]*importScanFile)
@@ -415,54 +417,55 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		enabled bool
 	}
 	allowed := make(map[string][]allowedImport)
-	for _, r := range importRefs {
-		if r.Kind != "import" || !importFiles[r.FilePath] {
-			continue
-		}
-		f, readable := c.importFile(r.FilePath, functionName)
+	// Index results identify the files to read. Walk their actual directives
+	// once in source order: an injected alias and the full name can refer to
+	// the same provider, and several imports can occupy the same line.
+	for path, line := range importFiles {
+		f, readable := c.importFile(path, functionName)
 		if !readable {
-			// The index lists the file and it cannot be read: planTextEdits
-			// reports the index as behind instead of skipping the file.
-			c.add(renameSite{module: module, filePath: r.FilePath, line: r.Line, includeKeyword: true, fromIndex: true, kind: "import"})
-			continue
+			c.add(renameSite{module: module, filePath: path, line: line, includeKeyword: true, fromIndex: true, kind: "import"})
 		}
 		if f == nil {
 			continue
 		}
-		imp := f.importAt(r.Line)
-		opts := imp.opts
-		// The function's key in an only: or except: list is renamed with
-		// it, on whatever line of the list it stands.
-		kind := siteImportOnly
-		if opts.Kind == "except" {
-			kind = siteImportExcept
-		}
-		for _, key := range opts.Keys {
-			if key.Name == functionName {
-				col := key.Offset - f.p.lineStarts[key.Line-1]
-				c.add(renameSite{module: module, filePath: r.FilePath, line: key.Line, importCols: []int{col}, kind: kind})
+		for _, imp := range f.imports {
+			if imp.module != module {
+				continue
 			}
-		}
-		var arities map[int]bool
-		for _, def := range defResults {
-			a := def.Arity
-			if ownArities[a] && isFunctionKind(def.Kind) && opts.AllowsKind(def.Kind) && opts.Allows(functionName, a) {
-				if len(ownArities) == 1 {
-					arities = ownArities
-					break
-				}
-				if arities == nil {
-					arities = make(map[int]bool)
-				}
-				arities[a] = true
+			opts := imp.filter
+			// The function's key in an only: or except: list is renamed with
+			// it, on whatever line of the list it stands.
+			kind := siteImportOnly
+			if imp.opts.Kind == "except" {
+				kind = siteImportExcept
 			}
+			for _, key := range imp.opts.Keys {
+				if key.Name == functionName {
+					col := key.Offset - f.p.lineStarts[key.Line-1]
+					c.add(renameSite{module: module, filePath: path, line: key.Line, importCols: []int{col}, kind: kind})
+				}
+			}
+			var arities map[int]bool
+			for _, def := range defResults {
+				a := def.Arity
+				if ownArities[a] && parser.IsFunctionKind(def.Kind) && opts.AllowsKind(def.Kind) && opts.Allows(functionName, a) {
+					if len(ownArities) == 1 {
+						arities = ownArities
+						break
+					}
+					if arities == nil {
+						arities = make(map[int]bool)
+					}
+					arities[a] = true
+				}
+			}
+			enabled := arities != nil || len(ownArities) == 0 && opts.Allows(functionName, -1)
+			if enabled {
+				importScan[path] = f
+			}
+			// Keep exclusions too. A later import can clear an earlier one.
+			allowed[path] = append(allowed[path], allowedImport{imp, arities, enabled})
 		}
-		enabled := arities != nil || len(ownArities) == 0 && opts.Allows(functionName, -1)
-		if enabled {
-			importScan[r.FilePath] = f
-		}
-		// Keep exclusions too. A later import can clear an earlier one.
-		allowed[r.FilePath] = append(allowed[r.FilePath], allowedImport{imp, arities, enabled})
 	}
 	for filePath := range usingImporters {
 		if _, ok := importScan[filePath]; ok {
@@ -483,7 +486,7 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		for _, h := range f.callsOf(functionName) {
 			visible := usingImporters[filePath]
 			var arities map[int]bool
-			// LookupReferences returns the target module's imports in source order.
+			// The innermost, most recent binding wins.
 			for _, imp := range slices.Backward(allowed[filePath]) {
 				if imp.scope.inScope(h.line) {
 					visible, arities = imp.enabled, imp.arities

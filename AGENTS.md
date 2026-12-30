@@ -36,6 +36,21 @@ go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.4
 - Every frontend finds the workspace of a path with `store.ResolveRoot` (`internal/store/project.go`). Do not add another root rule. A folder of repositories (a "container") has no index: the CLI refuses it, and `lsp` and `mcp` send each file or call to the daemon of its own project.
 - Parser tests should cover real-world Elixir patterns from large codebases
 
+## Reviewing navigation changes
+
+- Trace one example through indexing, cursor lookup, both call hierarchy directions, references and rename.
+  Compare exact modules, names, arities and sites. Equal counts can hide a wrong target.
+- Combine the changed syntax with a second binding of the same name. Reverse the order, check before,
+  inside and after a scope, and put the provider in a separate file so fallback lookup cannot mask a miss.
+  For imports, try a written name and a `use` alias for the same module, a later exclusion and two directives on one line.
+- Add the smallest useful combinations to `TestCallHierarchyImportBindings` or `TestCallHierarchyMatchesElixir`.
+  Use `checkHierarchyAgainstElixir` for a compiler comparison independent of Dexter's scanners.
+  Run `go test ./internal/lsp -run '^TestCallHierarchy' -count=1` with Elixir available.
+- On a hot path, vary how often the same work repeats. Compare a stable scope with a changed scope,
+  e.g. `go test ./internal/lsp -run '^$' -bench BenchmarkCalleesOfImports -benchmem -count=5`.
+  Check allocations and result identity alongside latency. Use the large fixture for end-to-end
+  comparisons and keep small reproductions here so CI exercises them.
+
 ## Version numbers
 
 - `Version` and `IndexVersion` are in `internal/version/version.go`. `ContractVersion` is in `internal/daemon/endpoint.go`.
@@ -61,7 +76,7 @@ index again, the next start tells the user that two Dexter versions use the proj
 |---|---|
 | `parseUsingBody` / use-chain logic | `lookupInUsingEntry`, `resolveModuleViaUseChainWithOpts`, `findModulesWhoseUsingImports` |
 | `resolveBareFunctionModule` | All callers pass `lineNum` — used by `LookupFunctionInFile` to prefer the enclosing module |
-| Rename and references sites (`siteCollector` in `function_sites.go`) | References list the same sites. Columns come from `siteColumns`/`siteColumnsAnyArity` in `rename_sites.go`: `findFunctionTokenColumns` skips keyword keys, and sites with `includeKeyword` (import `only:` keys, `defoverridable`, callbacks) use `findAllTokenColumns`. `tokenArity` must count arity as the parser does (`parser.CallArity`) |
+| Rename and references sites (`siteCollector` in `function_sites.go`) | References list the same sites. Columns come from `siteColumns`/`siteColumnsAnyArity` in `rename_sites.go`: `findFunctionTokenColumns` skips keyword keys, `importCols` records exact `only:` and `except:` key columns, and sites with `includeKeyword` (`defoverridable`, callbacks) use `findAllTokenColumns`. `tokenArity` must count arity as the parser does (`parser.CallArity`) |
 | Variable scoping (`variables.go`) | Pin operator handling, `with` multi-clause, stab body rebinds |
 | Tokenizer string/heredoc/sigil scanning | `TokenResult.Interp` (the `#{}` token stream), `flushInterpRefs`, `TokenizedFile.ExpressionAtCursor` |
 | `ExtractAliases` | Handlers that resolve a name at a position use the scope-aware `ExtractAliasesInScope(lineNum)`. The unscoped `ExtractAliases` is for whole-file work: parts of `Completion`, the `use` readers in `module_members.go`, `CalleesOf`, and rename in a file with one module and no alias in a function body |

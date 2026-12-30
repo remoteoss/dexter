@@ -192,6 +192,20 @@ func InlineDeclarationBodyStart(source []byte, tokens []Token, headEnd int) int 
 	return -1
 }
 
+// InlineBindingEnd returns the end of a grouped do: body, or zero for
+// ordinary parentheses. The body owns its imports and aliases even though
+// it has no do/end pair for the block walker to count.
+func InlineBindingEnd(source []byte, tokens []Token, start int) int {
+	if start < 0 || start >= len(tokens) || tokens[start].Kind != TokOpenParen {
+		return 0
+	}
+	colon := prevSigToken(tokens, start-1)
+	if colon < 1 || tokens[colon].Kind != TokColon || tokens[colon-1].Kind != TokIdent || TokenText(source, tokens[colon-1]) != "do" {
+		return 0
+	}
+	return scanDeclarationExpressionEnd(source, tokens, start)
+}
+
 // ScanDeclarationBody returns the half-open token range of a body given the
 // result of a declaration head scan. For a block, end is just after its `end`.
 // An inline declaration with options but no body has an empty range at the
@@ -630,6 +644,32 @@ type ImportKey struct {
 	Offset      int // byte offset of the name, excluding an atom's leading colon
 }
 
+// After returns the effective filter when importing the same module again.
+// An except: removes entries from the current selection. A fresh only: or
+// unrestricted import starts a new selection. Leave the written keys intact
+// for rename and the outer selection intact when leaving a nested block.
+func (o ImportOptions) After(previous ImportOptions) ImportOptions {
+	if o.Kind != "except" || previous.Kind == "" {
+		return o
+	}
+	if previous.Kind == "only" && previous.All == "" {
+		kept := ImportOptions{Kind: "only"}
+		for _, key := range previous.Keys {
+			if o.Allows(key.Name, key.Arity) {
+				kept.Keys = append(kept.Keys, key)
+			}
+		}
+		return kept
+	}
+	if o.All == "" {
+		o.All = previous.All
+	}
+	if previous.Kind == "except" {
+		o.Keys = append(previous.Keys[:len(previous.Keys):len(previous.Keys)], o.Keys...)
+	}
+	return o
+}
+
 // Allows checks an explicit name/arity filter. A caller without the arity
 // can still discard names absent from an only: list. A category such as
 // :macros needs the definition's kind, which is unavailable while indexing.
@@ -656,7 +696,8 @@ const (
 	RefCallMacros    = "bare:macros"
 )
 
-func (o ImportOptions) referenceKind() string {
+// ReferenceKind preserves a filter that needs the provider's definition.
+func (o ImportOptions) ReferenceKind() string {
 	switch o.All {
 	case ":functions":
 		return RefCallFunctions
@@ -683,7 +724,7 @@ func ImportFilterForRef(kind string) (ImportOptions, bool) {
 // AllowsKind applies the part of the import filter that needs a
 // definition. The indexer may not have seen the provider yet.
 func (o ImportOptions) AllowsKind(kind string) bool {
-	if kind == "defp" || kind == "defmacrop" || kind == "defguardp" {
+	if IsPrivateFunctionKind(kind) {
 		return false
 	}
 	switch o.All {
@@ -706,6 +747,10 @@ func ScanImportOptions(source []byte, tokens []Token, n, from int) (opts ImportO
 	for i := from + 1; i < n; i++ {
 		t := tokens[i]
 		switch t.Kind {
+		case TokOther:
+			if depth == 0 && isSemicolon(source, t) {
+				return opts
+			}
 		case TokEOF, TokDo, TokEnd:
 			return opts
 		case TokEOL, TokComment:

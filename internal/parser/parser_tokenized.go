@@ -28,8 +28,8 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	}
 
 	var moduleStack []moduleFrame
-	// An inline module is a lexical scope with an expression boundary instead
-	// of an end token. Bound every reader to its body until the walker returns.
+	// Inline modules and grouped inline function bodies have an expression
+	// boundary instead of an end token. Bound every reader to that expression.
 	type inlineScope struct{ outerLimit, moduleCount, outerDepth, outerStart int }
 	var inlineScopes []inlineScope
 	scopeStart := 0
@@ -48,6 +48,11 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	var injected []injectedRef
 
 	n := len(tokens)
+	enterInline := func(start, end int) {
+		inlineScopes = append(inlineScopes, inlineScope{n, len(moduleStack), depth, scopeStart})
+		scopeStart, n = start, end
+		tokens = tokens[:n]
+	}
 
 	// A definition inside a quote is code that a macro generates in its
 	// caller, not a function of the module that holds the quote, so it is not
@@ -284,10 +289,9 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			if start >= end {
 				return end
 			}
-			inlineScopes = append(inlineScopes, inlineScope{n, len(moduleStack), depth, scopeStart})
+			enterInline(start, end)
 			frameDepth = -1 // closed at the expression boundary
-			body, scopeStart, n = start, start, end
-			tokens = tokens[:n]
+			body = start
 		}
 		depth++
 		moduleStack = append(moduleStack, moduleFrame{
@@ -505,9 +509,11 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			}
 			depth = scope.outerDepth
 			leaveBlocks()
-			frame := moduleStack[scope.moduleCount]
-			aliases, injectors = frame.savedAliases, frame.savedInjectors
-			moduleStack = moduleStack[:scope.moduleCount]
+			if len(moduleStack) > scope.moduleCount {
+				frame := moduleStack[scope.moduleCount]
+				aliases, injectors = frame.savedAliases, frame.savedInjectors
+				moduleStack = moduleStack[:scope.moduleCount]
+			}
 			n, scopeStart = scope.outerLimit, scope.outerStart
 			continue
 		}
@@ -600,6 +606,11 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 						macroBodies = append(macroBodies, functionBody{depth: depth + 1, macro: macro})
 					} else {
 						inlineBodyStart, inlineMacro = InlineDeclarationBodyStart(source, tokens, headEnd), macro
+						if end := InlineBindingEnd(source, tokens, inlineBodyStart); end > 0 {
+							enterInline(declarationIdx, end)
+							depth++
+							macroBodies = append(macroBodies, functionBody{depth: depth, macro: macro})
+						}
 					}
 				}
 				if inQuote(defLine) {
@@ -707,7 +718,11 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 					// of the key, and brings in only the names of the list;
 					// except: brings in the others.
 					opts := ScanImportOptions(source, tokens, n, k)
-					injectors[resolved] = injector{ImportOptions: opts, kind: opts.referenceKind()}
+					effective := opts
+					if opts.Kind == "except" {
+						effective = opts.After(injectors[resolved].ImportOptions)
+					}
+					injectors[resolved] = injector{ImportOptions: effective, kind: effective.ReferenceKind()}
 					if opts.Kind == "only" {
 						for _, key := range opts.Keys {
 							refs = append(refs, Reference{Module: resolved, Function: key.Name, Arity: key.Arity, Line: key.Line, FilePath: path, Kind: "import_only"})
@@ -995,6 +1010,10 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			for lineEnd < n && tokens[lineEnd].Kind != TokEOL && tokens[lineEnd].Kind != TokEOF && !isSemicolon(source, tokens[lineEnd]) {
 				lineEnd++
 			}
+			// Let the main walk process directives in `def f, do: (import ...; ...)`.
+			if inlineBodyStart > i && inlineBodyStart < lineEnd && tokens[inlineBodyStart].Kind == TokOpenParen {
+				lineEnd = inlineBodyStart
+			}
 
 			if lineStart == lineEnd {
 				// A partially typed declaration can end exactly at its scope boundary.
@@ -1038,9 +1057,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		}
 		defined := map[string]map[nameArity]bool{}
 		for _, d := range defs {
-			switch d.Kind {
-			case "def", "defp", "defmacro", "defmacrop", "defguard", "defguardp", "defdelegate":
-			default:
+			if !IsFunctionKind(d.Kind) {
 				// A @callback or @type of the name is not a function that
 				// a call can reach.
 				continue

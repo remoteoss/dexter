@@ -11,7 +11,7 @@ defmodule HierarchyTrace do
   def trace(_, _), do: :ok
 
   defp record(%{function: {caller, count}, module: from}, meta, mod, name, arity)
-       when mod in [MyApp.Worker, SharedLib.Tools] do
+       when mod in [MyApp.Worker, MyApp.Worker.Tools, SharedLib.Tools, SharedLib.One, SharedLib.Two] do
     IO.puts("#{inspect(from)}.#{caller}/#{count} #{inspect(mod)}.#{name}/#{arity} #{meta[:line]}")
     :ok
   end

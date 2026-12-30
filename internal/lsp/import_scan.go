@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"bytes"
 	"slices"
 
 	"github.com/remoteoss/dexter/internal/parser"
@@ -9,83 +10,77 @@ import (
 // scopedImport is visible after its declaration up to the enclosing end.
 // A nested module inherits its parent's imports, a sibling does not.
 type scopedImport struct {
-	module    string
-	line, end int
-	pos       int
-	opts      parser.ImportOptions
+	module, written string
+	line, end       int
+	pos             int
+	opts            parser.ImportOptions // written options and positions, for edits
+	filter          parser.ImportOptions // effective selection, including earlier imports
 }
 
 func (imp scopedImport) inScope(line int) bool {
 	return imp.line <= line && (imp.end == 0 || line <= imp.end)
 }
 
-// Read the same import scopes for cursor resolution and rename. Stop at
-// the cursor for a single lookup. A zero limit reads the entire file.
+// A zero limit reads the whole file. A cursor query only needs its prefix.
 func scopedImports(src []byte, tokens []parser.Token, limit int) []scopedImport {
+	// Most files have no imports. Skip the binding walk in that case.
+	if !bytes.Contains(src, []byte("import")) {
+		return nil
+	}
 	var imports []scopedImport
-	type frame struct{ index, depth int }
-	var active []frame
-	w := parser.NewTokenWalker(src, tokens)
-	for w.More() && (limit == 0 || w.Current().Line <= limit) {
-		switch w.CurrentKind() {
-		case parser.TokImport:
-			line, pos := w.Current().Line, w.Pos()
-			w.Advance()
-			w.SkipToNextSig()
-			if mod := w.CollectModuleName(); mod != "" {
-				opts := parser.ScanImportOptions(src, tokens, w.N, w.Pos())
-				active = append(active, frame{len(imports), w.BlockDepth() + w.Depth()})
-				imports = append(imports, scopedImport{module: mod, line: line, pos: pos, opts: opts})
+	readBindings(src, tokens, limit-1, false, &imports)
+	return imports
+}
+
+func (s *Server) boundImports(tf *TokenizedFile, limit int, aliases map[string]string) []scopedImport {
+	imports := scopedImports(tf.source, tf.tokens, limit)
+	for i := range imports {
+		imp := &imports[i]
+		if imp.module == imp.written && (aliases == nil || resolveModule(imp.written, aliases) != imp.written) {
+			// Only a use before this token can supply a missing alias.
+			uses := tf.usesVisibleAt(nil, imp.line)
+			uses = slices.DeleteFunc(uses, func(use UseCall) bool { return use.token >= imp.pos })
+			if len(uses) > 0 {
+				atImport := extractAliasesFromTokens(tf.source, tf.tokens[:imp.pos], imp.line-1)
+				for j := range uses {
+					uses[j].Module = resolveModule(uses[j].Module, atImport)
+				}
+				s.mergeAliasesFromUseCalls(uses, atImport)
+				imp.module = resolveModule(imp.written, atImport)
 			}
-			continue
 		}
-		if len(active) > 0 && active[len(active)-1].depth == w.BlockDepth()+w.Depth() && parser.StartsSiblingBranch(src, tokens, w.Pos()) {
-			for len(active) > 0 && active[len(active)-1].depth == w.BlockDepth()+w.Depth() {
-				imports[active[len(active)-1].index].end = w.Current().Line - 1
-				active = active[:len(active)-1]
+		imp.filter = imp.opts
+		if imp.opts.Kind == "except" {
+			if previous := lastImport(imports[:i], imp.module, imp.line); previous != nil {
+				imp.filter = imp.opts.After(previous.filter)
 			}
-		}
-		w.Advance()
-		// Both an end and the closing parenthesis of an inline module
-		// (do: (...)) restore the enclosing imports.
-		for len(active) > 0 && active[len(active)-1].depth > w.BlockDepth()+w.Depth() {
-			imports[active[len(active)-1].index].end = tokens[w.Pos()-1].Line
-			active = active[:len(active)-1]
 		}
 	}
 	return imports
 }
 
+func lastImport(imports []scopedImport, module string, line int) *scopedImport {
+	for i := len(imports) - 1; i >= 0; i-- {
+		if imports[i].module == module && imports[i].inScope(line) {
+			return &imports[i]
+		}
+	}
+	return nil
+}
+
 func (s *Server) importsFor(tf *TokenizedFile, name string, arity, line int, aliases map[string]string) []scopedImport {
-	imports := scopedImports(tf.source, tf.tokens, line+1)
-	// The last import of each module in scope supplies the filter, even
-	// when only: [] clears all names. Keep lookup order across modules.
+	imports := s.boundImports(tf, line+1, aliases)
 	seen := make(map[string]bool)
 	start := len(imports)
 	for _, imp := range slices.Backward(imports) {
-		if !imp.inScope(line + 1) {
+		if !imp.inScope(line+1) || seen[imp.module] {
 			continue
 		}
-		mod := resolveModule(imp.module, aliases)
-		if mod != imp.module {
-			// An import binds its receiver at the import, even if a later
-			// alias changes the same short name before the call.
-			atImport := extractAliasesFromTokens(tf.source, tf.tokens[:imp.pos], imp.line-1)
-			mod = resolveModule(imp.module, atImport)
-			if mod == imp.module {
-				// A use can supply an alias without a written alias token.
-				uses := tf.usesVisibleAt(atImport, imp.line)
-				uses = slices.DeleteFunc(uses, func(use UseCall) bool { return use.token >= imp.pos })
-				s.mergeAliasesFromUseCalls(uses, atImport)
-				mod = resolveModule(imp.module, atImport)
-			}
-		}
-		if !seen[mod] && imp.opts.Allows(name, arity) {
-			imp.module = mod
+		seen[imp.module] = true
+		if imp.filter.Allows(name, arity) {
 			start--
 			imports[start] = imp
 		}
-		seen[mod] = true
 	}
 	return imports[start:]
 }
@@ -103,15 +98,6 @@ type importScanFile struct {
 	p       *parsedSource
 	imports []scopedImport
 	calls   map[string][]bareCallHit
-}
-
-func (f *importScanFile) importAt(line int) scopedImport {
-	for _, imp := range f.imports {
-		if imp.line == line {
-			return imp
-		}
-	}
-	return scopedImport{line: line}
 }
 
 func (f *importScanFile) callsOf(name string) []bareCallHit {
@@ -137,7 +123,8 @@ func (c *siteCollector) importFile(path, name string) (f *importScanFile, readab
 	if f, ok := c.files[path]; ok && f != nil {
 		return f, true
 	}
-	f = &importScanFile{p: p, imports: scopedImports(p.src, p.tokens, 0), calls: make(map[string][]bareCallHit)}
+	tf := NewTokenizedFileFromCache(p.tokens, p.src, p.lineStarts, p.interp)
+	f = &importScanFile{p: p, imports: c.s.boundImports(tf, 0, nil), calls: make(map[string][]bareCallHit)}
 	c.files[path] = f
 	return f, true
 }

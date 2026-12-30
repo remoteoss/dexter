@@ -207,6 +207,21 @@ func copyMap(m map[string]string) map[string]string {
 	return cp
 }
 
+// IsFunctionKind reports whether a definition kind is a function or macro
+// (with an arity), not a module or a type.
+func IsFunctionKind(kind string) bool {
+	switch kind {
+	case "def", "defmacro", "defguard", "defdelegate":
+		return true
+	}
+	return IsPrivateFunctionKind(kind)
+}
+
+// IsPrivateFunctionKind identifies callables visible only to their defining module.
+func IsPrivateFunctionKind(kind string) bool {
+	return kind == "defp" || kind == "defmacrop" || kind == "defguardp"
+}
+
 func IsElixirFile(path string) bool {
 	extension := filepath.Ext(path)
 	return extension == ".ex" || extension == ".exs"

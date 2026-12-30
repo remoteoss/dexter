@@ -8,6 +8,7 @@ import (
 
 	"go.lsp.dev/protocol"
 
+	"github.com/remoteoss/dexter/internal/parser"
 	"github.com/remoteoss/dexter/internal/store"
 )
 
@@ -164,20 +165,12 @@ func (s *Server) collectUsingDefs(moduleName, which string, consumerOpts map[str
 	}
 	for name, defs := range body.inlineDefs {
 		for _, d := range defs {
-			if isPrivateKind(d.kind) {
+			if parser.IsPrivateFunctionKind(d.kind) {
 				continue
 			}
 			add(entry.filePath, name, d)
 		}
 	}
-}
-
-func isPrivateKind(kind string) bool {
-	switch kind {
-	case "defp", "defmacrop", "defguardp":
-		return true
-	}
-	return false
 }
 
 // addInjectedFunctionCompletions adds the public functions that the `use`

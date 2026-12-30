@@ -586,12 +586,18 @@ func expressionAtCursorImpl(tokens []parser.Token, source []byte, lineStarts []i
 		return CursorContext{}
 	}
 
-	// Only an import key turns an atom in a pair into a function name.
-	if tok.Kind == parser.TokAtom && parser.TupleKeyArity(source, tokens, idx) >= 0 {
+	// An import key names its own receiver even when the key excludes
+	// the function, or two imports share the same line.
+	if tok.Kind == parser.TokAtom && parser.TupleKeyArity(source, tokens, idx) >= 0 ||
+		tok.Kind == parser.TokIdent && idx+1 < n && tokens[idx+1].Kind == parser.TokColon {
+		start := tok.Start
+		if tok.Kind == parser.TokAtom {
+			start++
+		}
 		for _, imp := range scopedImports(source, tokens, line+1) {
 			for _, key := range imp.opts.Keys {
-				if key.Offset == tok.Start+1 {
-					return CursorContext{ModuleRef: imp.module, FunctionName: key.Name, ExprStart: key.Offset - lineStarts[line], ExprEnd: tok.End - lineStarts[line]}
+				if key.Offset == start {
+					return CursorContext{ModuleRef: imp.written, FunctionName: key.Name, ExprStart: key.Offset - lineStarts[line], ExprEnd: tok.End - lineStarts[line]}
 				}
 			}
 		}
@@ -1190,8 +1196,8 @@ func ExtractAliases(text string) map[string]string {
 }
 
 // ExtractAliasesInScope parses alias declarations visible at the given 0-based
-// line. In Elixir, aliases are lexically scoped to the enclosing defmodule —
-// a nested module does NOT inherit its parent's aliases.
+// line. Nested modules and functions inherit their enclosing aliases.
+// A local binding ends at its block or the next sibling clause.
 func ExtractAliasesInScope(text string, targetLine int) map[string]string {
 	return extractAliasesFromText(text, targetLine)
 }
@@ -1213,14 +1219,21 @@ func extractAliasesFromTokens(source []byte, tokens []parser.Token, targetLine i
 // A provider resolves its helpers against module-level aliases. Aliases
 // introduced by each quote are read separately while parsing that body.
 func readAliases(source []byte, tokens []parser.Token, targetLine int, providerOnly bool) map[string]string {
+	return readBindings(source, tokens, targetLine, providerOnly, nil)
+}
+
+// Scan aliases and imports together. A receiver binds at the import token,
+// before any later rebindings. Only a block that actually introduces a
+// directive needs its own frame. Parentheses alone never open a scope.
+func readBindings(source []byte, tokens []parser.Token, targetLine int, providerOnly bool, imports *[]scopedImport) map[string]string {
 	n := len(tokens)
 
 	type moduleFrame struct {
-		name  string
-		depth int
-		end   int
-		// id identifies this scope; parentScopes[id] is the enclosing one.
-		id int
+		name        string
+		depth       int
+		end         int
+		local       bool
+		firstImport int
 		// aliases in scope here, seeded from the parent (Elixir aliases are
 		// lexically scoped, so a nested module sees the enclosing ones) and
 		// extended as this scope declares more. Drives chain resolution.
@@ -1229,44 +1242,23 @@ func readAliases(source []byte, tokens []parser.Token, targetLine int, providerO
 	}
 
 	var stack []moduleFrame
-	depth := 0
+	w := parser.NewTokenWalker(source, tokens)
 	var topAliases map[string]string
 
-	// parentScopes[id] is the id of the scope enclosing scope id. Scope 0 is
-	// the file itself; frames pop off the stack, so this keeps the chain
-	// available for the ancestor walk at the end.
-	parentScopes := []int{0}
-
-	type aliasEntry struct {
-		scope, line int
-		short, full string
+	// Whole-file readers also need the aliases of completed modules.
+	// A cursor lookup can return its frame directly at the target line.
+	unscoped := targetLine < 0 && imports == nil
+	var allAliases map[string]string
+	if unscoped {
+		allAliases = make(map[string]string)
 	}
-	var allAliases []aliasEntry
-	targetScope := -1 // -1: the target line's scope is not known yet
-	unscoped := targetLine < 0
-	// targetLine is 0-based; token.Line is 1-based
 	targetLine1 := targetLine + 1
-
-	currentScope := func() int {
-		if len(stack) > 0 {
-			return stack[len(stack)-1].id
-		}
-		return 0
-	}
 
 	currentModule := func() string {
 		if len(stack) > 0 {
 			return stack[len(stack)-1].name
 		}
 		return ""
-	}
-
-	resolve := func(s string) string {
-		cm := currentModule()
-		if cm != "" {
-			return strings.ReplaceAll(s, "__MODULE__", cm)
-		}
-		return s
 	}
 
 	curAliases := func() map[string]string {
@@ -1276,13 +1268,13 @@ func readAliases(source []byte, tokens []parser.Token, targetLine int, providerO
 		return topAliases
 	}
 
-	// record stores an alias both in the flat list (for the final scope filter)
-	// and in the current scope's map (for chain resolution of later lines).
-	record := func(line int, short, full string) {
+	record := func(short, full string) {
 		if providerOnly && len(stack) > 1 {
 			return
 		}
-		allAliases = append(allAliases, aliasEntry{currentScope(), line, short, full})
+		if unscoped {
+			allAliases[short] = full
+		}
 		if len(stack) > 0 {
 			if stack[len(stack)-1].aliases == nil {
 				stack[len(stack)-1].aliases = make(map[string]string, 8)
@@ -1296,174 +1288,139 @@ func readAliases(source []byte, tokens []parser.Token, targetLine int, providerO
 		topAliases[short] = full
 	}
 
-	// resolveRef turns a module reference on an alias/require line into a
-	// canonical name: it rewrites the leading segment through the aliases
-	// already declared in this scope (`alias A.B` then `require B, as: X`),
-	// then substitutes __MODULE__.
-	resolveRef := func(modRef string) string {
-		return resolve(parser.ExpandAliasPrefix(modRef, curAliases()))
+	push := func(name string, end int, local bool) {
+		frame := moduleFrame{name: name, depth: w.BlockDepth(), end: end, local: local, aliases: maps.Clone(curAliases())}
+		if imports != nil {
+			frame.firstImport = len(*imports)
+		}
+		stack = append(stack, frame)
+	}
+	pop := func(lastLine int) {
+		top := stack[len(stack)-1]
+		if imports != nil {
+			for i := top.firstImport; i < len(*imports); i++ {
+				if (*imports)[i].end == 0 {
+					(*imports)[i].end = lastLine
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
 	}
 
-	processModuleDef := func(i int) int {
+	processModuleDef := func(i int) {
 		name, short, full, nextPos, inlineEnd, hasDo := tokParseModuleDefAlias(source, tokens, i, currentModule())
 		if name == "" {
-			return i
+			return
 		}
 		if i > 0 && tokens[i-1].Kind == parser.TokDefimpl {
 			// The protocol name is a module reference.
-			if resolved := resolveRef(name); !strings.Contains(resolved, "__MODULE__") {
+			if resolved := parser.ResolveModuleRef(name, curAliases(), currentModule()); resolved != "" {
 				name = resolved
 			}
 		} else if short != "" {
 			// A nested module is an alias in the module around it, from
 			// its defmodule line on; the frame below inherits it.
-			record(tokens[i-1].Line, short, full)
+			record(short, full)
+		}
+		if hasDo {
+			w.AdvanceTo(nextPos - 1)
+			w.Advance() // count the opening do
+		} else {
+			w.AdvanceTo(nextPos)
 		}
 		if hasDo || nextPos < inlineEnd {
-			frameDepth := -1
-			if hasDo {
-				depth++
-				frameDepth = depth
-			}
-			parentScopes = append(parentScopes, currentScope())
-			frame := moduleFrame{name: name, depth: frameDepth, end: inlineEnd, id: len(parentScopes) - 1}
-			// Copy in what the enclosing scope has declared so far, so a chain
-			// crosses the defmodule: `alias My.App.Repo` in the parent then
-			// `alias Repo.Helper` here expands to My.App.Repo.Helper.
-			if inherited := curAliases(); len(inherited) > 0 {
-				frame.aliases = make(map[string]string, len(inherited)+8)
-				for short, full := range inherited {
-					frame.aliases[short] = full
-				}
-			}
-			stack = append(stack, frame)
+			push(name, inlineEnd, false)
 		}
-		return nextPos
 	}
 
-	for i := 0; i < n; i++ {
-		tok := tokens[i]
+	for w.More() {
+		i, tok, depth := w.Pos(), w.Current(), w.BlockDepth()
+		w.Advance()
 
+		if targetLine >= 0 && (tok.Line > targetLine1 || tok.Line == targetLine1 && tok.Kind == parser.TokEOL) {
+			break
+		}
 		for len(stack) > 0 && stack[len(stack)-1].end > 0 && i >= stack[len(stack)-1].end {
-			stack = stack[:len(stack)-1]
+			pop(tokens[i-1].Line)
 		}
-		// Track target line's module scope (check before any depth changes)
-		if !unscoped && targetScope < 0 && tok.Line >= targetLine1 {
-			targetScope = currentScope()
+		if !unscoped {
+			if len(stack) > 0 {
+				top := stack[len(stack)-1]
+				if top.local && top.depth == depth && parser.StartsSiblingBranch(source, tokens, i) {
+					pop(tok.Line - 1)
+				}
+			}
+			if tok.Kind == parser.TokAlias || tok.Kind == parser.TokRequire || imports != nil && tok.Kind == parser.TokImport {
+				if depth > 0 && (len(stack) == 0 || stack[len(stack)-1].depth < depth) {
+					push(currentModule(), 0, true)
+				}
+			}
 		}
-
 		if providerOnly {
 			if end := bodyEndAt(source, tokens, i); end > i {
-				i = end - 1
+				w.AdvanceTo(end)
 				continue
 			}
 		}
 		switch tok.Kind {
-		case parser.TokDo, parser.TokFn:
-			parser.TrackBlockDepth(tok.Kind, &depth)
+		case parser.TokOpenParen:
+			if !unscoped {
+				if end := parser.InlineBindingEnd(source, tokens, i); end > 0 && (len(stack) == 0 || stack[len(stack)-1].end != end) {
+					push(currentModule(), end, false)
+				}
+			}
 		case parser.TokEnd:
-			prevDepth := depth
-			parser.TrackBlockDepth(tok.Kind, &depth)
-			if len(stack) > 0 && stack[len(stack)-1].depth == prevDepth {
-				stack = stack[:len(stack)-1]
+			if len(stack) > 0 && stack[len(stack)-1].depth == depth && stack[len(stack)-1].end == 0 {
+				pop(tok.Line)
 			}
 
 		case parser.TokDefmodule, parser.TokDefprotocol, parser.TokDefimpl:
-			i = processModuleDef(i+1) - 1 // -1: loop post-increment will advance to the returned position
-			continue
-
-		case parser.TokAlias:
-			line := tok.Line
-			j := tokNextSig(tokens, n, i+1)
-			modName, k := tokCollectModuleName(source, tokens, n, j)
-			if modName == "" {
+			processModuleDef(i + 1)
+		case parser.TokImport, parser.TokAlias, parser.TokRequire:
+			if tok.Kind == parser.TokImport && imports == nil {
 				continue
 			}
-
-			// Multi-alias: alias Parent.{A, B, C}
-			if children, nextPos, ok := parser.ScanMultiAliasChildren(source, tokens, n, k, true); ok {
-				base := resolveRef(modName)
-				if strings.Contains(base, "__MODULE__") {
+			w.SkipToNextSig()
+			mod := w.CollectModuleName()
+			if mod == "" {
+				continue
+			}
+			resolved := parser.ResolveModuleRef(mod, curAliases(), currentModule())
+			if resolved == "" {
+				continue
+			}
+			if tok.Kind == parser.TokImport {
+				opts := parser.ScanImportOptions(source, tokens, n, w.Pos())
+				*imports = append(*imports, scopedImport{module: resolved, written: mod, line: tok.Line, pos: i, opts: opts})
+				continue
+			}
+			if tok.Kind == parser.TokAlias {
+				if children, next, ok := parser.ScanMultiAliasChildren(source, tokens, n, w.Pos(), true); ok {
+					for _, child := range children {
+						record(parser.AliasShortName(child), resolved+"."+child)
+					}
+					w.AdvanceTo(next)
 					continue
 				}
-				for _, child := range children {
-					record(line, parser.AliasShortName(child), base+"."+child)
-				}
-				i = nextPos - 1
-				continue
 			}
-
-			// Check for alias Module, as: Name
-			if asName, nextPos, ok := parser.ScanKeywordOptionValue(source, tokens, n, k, "as"); ok {
-				resolved := resolveRef(modName)
-				if !strings.Contains(resolved, "__MODULE__") {
-					record(line, asName, resolved)
-				}
-				i = nextPos - 1
-				continue
-			}
-
-			// Simple alias
-			resolved := resolveRef(modName)
-			if !strings.Contains(resolved, "__MODULE__") {
-				record(line, parser.AliasShortName(resolved), resolved)
-			}
-			i = k - 1
-
-		case parser.TokRequire:
-			line := tok.Line
-			j := tokNextSig(tokens, n, i+1)
-			modName, k := tokCollectModuleName(source, tokens, n, j)
-			if modName == "" {
-				continue
-			}
-
-			// Check for require Module, as: Name
-			if asName, nextPos, ok := parser.ScanKeywordOptionValue(source, tokens, n, k, "as"); ok {
-				resolved := resolveRef(modName)
-				if !strings.Contains(resolved, "__MODULE__") {
-					record(line, asName, resolved)
-				}
-				i = nextPos - 1
-				continue
-			}
-			i = k - 1
-		}
-	}
-
-	// If targetLine was past all tokens, resolve now
-	if !unscoped && targetScope < 0 {
-		targetScope = currentScope()
-	}
-
-	// An alias is in scope at the target line if it was declared in the
-	// target's own scope, or in an enclosing one before the target line.
-	// Enclosing scopes need the line test: a parent alias written after the
-	// nested module closed was never in scope inside it.
-	inScope := func(a aliasEntry) bool {
-		if unscoped || a.scope == targetScope {
-			return true
-		}
-		if a.line >= targetLine1 {
-			return false
-		}
-		for s := parentScopes[targetScope]; ; s = parentScopes[s] {
-			if a.scope == s {
-				return true
-			}
-			if s == 0 {
-				return false
+			if asName, ok := w.ScanKeywordOption("as"); ok {
+				record(asName, resolved)
+			} else if tok.Kind == parser.TokAlias {
+				record(parser.AliasShortName(resolved), resolved)
 			}
 		}
 	}
 
-	aliases := make(map[string]string)
-	for _, a := range allAliases {
-		if inScope(a) {
-			aliases[a.short] = a.full
-		}
+	if imports != nil {
+		return nil
 	}
-	return aliases
+	if unscoped {
+		return allAliases
+	}
+	if aliases := curAliases(); aliases != nil {
+		return aliases
+	}
+	return make(map[string]string)
 }
 
 // Token-walking aliases for the shared parser helpers.

@@ -17,6 +17,18 @@ import (
 // from the fixture, never from Dexter's references or rename collector.
 func checkNavigation(t *testing.T, src, name string, lines []int) string {
 	t.Helper()
+	return checkNavigationSites(t, src, name, navigationSites{lines: lines})
+}
+
+type navigationSites struct {
+	lines      []int // declaration followed by references
+	except     []int // except: keys are edited but are not references
+	lastOnLine int   // the second of two import keys on this line
+}
+
+func checkNavigationSites(t *testing.T, src, name string, sites navigationSites) string {
+	t.Helper()
+	lines := append(slices.Clone(sites.lines), sites.except...)
 	s, cleanup := setupTestServer(t)
 	defer cleanup()
 	const rel = "lib/worker.ex"
@@ -32,11 +44,14 @@ func checkNavigation(t *testing.T, src, name string, lines []int) string {
 			t.Fatalf("line %d out of range", line)
 		}
 		col := strings.Index(text[line-1], name)
+		if line == sites.lastOnLine {
+			col = strings.LastIndex(text[line-1], name)
+		}
 		if col < 0 {
 			t.Fatalf("missing %s at line %d", name, line)
 		}
 		cols[line] = col
-		want[line-1] = strings.Replace(text[line-1], name, "execute", 1)
+		want[line-1] = text[line-1][:col] + "execute" + text[line-1][col+len(name):]
 	}
 
 	expected := strings.Join(want, "\n")
@@ -55,8 +70,8 @@ func checkNavigation(t *testing.T, src, name string, lines []int) string {
 			got = append(got, int(ref.Range.Start.Line)+1)
 		}
 		slices.Sort(got)
-		if !slices.Equal(got, lines[1:]) {
-			t.Fatalf("cursor line %d: references %v, want %v", line, got, lines[1:])
+		if !slices.Equal(got, sites.lines[1:]) {
+			t.Fatalf("cursor line %d: references %v, want %v", line, got, sites.lines[1:])
 		}
 		r := prepareRenameAt(t, s, string(doc), l, c)
 		if r == nil || r.Start != (protocol.Position{Line: l, Character: c}) || r.End != (protocol.Position{Line: l, Character: c + uint32(len(name))}) {

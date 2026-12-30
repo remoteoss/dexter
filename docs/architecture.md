@@ -74,6 +74,13 @@ candidates as `bare`, `bare:functions` or `bare:macros`. `ReferenceNames` checks
 the provider's visibility and kind before exposing candidates as calls.
 `CalleesOf` resolves those calls in its source walk. Rename checks the same
 filters against current source and edits only the parsed import keys.
+`readBindings` resolves written aliases and `__MODULE__` at each import.
+`boundImports` adds aliases supplied by `use` and applies `ImportOptions.After`,
+also used by the indexer. A repeated `except:` narrows the previous selection.
+Read the directives in source order, since a short alias and the full name can
+refer to the same module. Ordinary grouping parentheses preserve the bindings.
+`CalleesOf` caches a bare name and arity until a local import, use or scope exit
+can change the answer.
 Index version 19 refreshes these rows and contract version 8 makes frontends
 replace daemons serving the previous index.
 
@@ -240,7 +247,7 @@ A function rename and find-references use one collector, `siteCollector.collect`
 3. the calls through a module whose `__using__` imports the module (`findModulesWhoseUsingImports`)
 4. `__MODULE__` calls, and the `@spec`, `@callback`, and `defoverridable` lines
 5. the bare calls in the module itself
-6. the `only:`/`except:` keys and the bare calls in the files that import the module (flagged `includeKeyword: true` where the name is a keyword key)
+6. the `only:`/`except:` keys and the bare calls in the files that import the module (`importCols` records the exact offsets of keyword and tuple keys)
 
 `renameFunctionEdits` collects the sites of each member of the rename family (see "Behaviour callback families"), then `planTextEdits` places the edits. `siteColumns` (in `rename_sites.go`) finds the columns on each line and checks each call's arity (`tokenArity`). It uses `findFunctionTokenColumns`, which skips keyword-syntax occurrences (`resource_type: value`); only `::` type separators pass through. Sites with `includeKeyword` use `findAllTokenColumns`, because their keyword keys are function names.
 
