@@ -10305,9 +10305,15 @@ func (s *Server) IncomingCalls(ctx context.Context, params *protocol.CallHierarc
 	}
 
 	// The same sites as find-references, the CLI, and MCP.
+	quoted := s.hierarchyQuote(params.Item, module, functionName, arity)
+	var quotedCallers map[int][]Caller
+	if len(quoted) > 0 {
+		quotedCallers = make(map[int][]Caller)
+	}
 	refs, err := s.ReferenceNames(module, functionName, NameReferenceOptions{
 		Context:         ctx,
-		quoted:          s.hierarchyQuote(params.Item, module, functionName, arity),
+		quoted:          quoted,
+		quotedCallers:   quotedCallers,
 		Kind:            NameKindCallable,
 		FollowDelegates: s.followDelegates,
 		ExcludeStdlib:   true,
@@ -10332,7 +10338,15 @@ func (s *Server) IncomingCalls(ctx context.Context, params *protocol.CallHierarc
 			// not a call.
 			continue
 		}
-		for _, caller := range resolver.CallersOf(r.FilePath, r.Line, module, functionName, arity, hasArity) {
+		var callers []Caller
+		if len(quoted) > 0 && r.FilePath == quoted[0].FilePath {
+			callers = quotedCallers[r.Line]
+		}
+		inQuote := len(callers) > 0
+		if !inQuote {
+			callers = resolver.CallersOf(r.FilePath, r.Line, module, functionName, arity, hasArity)
+		}
+		for _, caller := range callers {
 			k := callerKey{r.FilePath, caller.Line, caller.Name()}
 			callRange := lineRange(r.Line - 1)
 			if at, ok := index[k]; ok {
@@ -10341,7 +10355,7 @@ func (s *Server) IncomingCalls(ctx context.Context, params *protocol.CallHierarc
 			}
 			index[k] = len(calls)
 			calls = append(calls, protocol.CallHierarchyIncomingCall{
-				From:       s.callerItem(r.FilePath, caller),
+				From:       s.callerItem(r.FilePath, caller, inQuote),
 				FromRanges: []protocol.Range{callRange},
 			})
 		}
@@ -10351,11 +10365,14 @@ func (s *Server) IncomingCalls(ctx context.Context, params *protocol.CallHierarc
 
 // callerItem is the call hierarchy item of a caller: a function, which can be
 // expanded further, or a block or module body, which cannot.
-func (s *Server) callerItem(filePath string, caller Caller) protocol.CallHierarchyItem {
+func (s *Server) callerItem(filePath string, caller Caller, quoted bool) protocol.CallHierarchyItem {
 	lineText, _ := s.getFileLine(filePath, caller.Line)
 	token := caller.Function
 	kind := protocol.SymbolKindFunction
 	data := map[string]string{"module": caller.Module, "function": caller.Function, "arity": strconv.Itoa(caller.Arity)}
+	if quoted {
+		data["quoted"] = "true"
+	}
 	if caller.Function == "" {
 		kind = protocol.SymbolKindModule
 		token = moduleLastSegment(caller.Module)
@@ -10412,6 +10429,9 @@ func (s *Server) OutgoingCalls(ctx context.Context, params *protocol.CallHierarc
 			ranges = append(ranges, lineRange(l-1))
 		}
 		data := map[string]string{"module": c.Module, "function": c.Function}
+		if c.quotedBy != "" {
+			data["module"], data["quoted"] = c.quotedBy, "true"
+		}
 		if c.Arity >= 0 {
 			data["arity"] = strconv.Itoa(c.Arity)
 		}

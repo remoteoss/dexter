@@ -569,6 +569,22 @@ end
 	s, cleanup := bbServer(t, f)
 	defer cleanup()
 	uri := bbOpen(t, s, f)
+	ctx := context.Background()
+	outgoing, err := s.OutgoingCalls(ctx, &protocol.CallHierarchyOutgoingCallsParams{
+		Item: protocol.CallHierarchyItem{Data: map[string]string{"module": "MyApp.Worker", "function": "run", "arity": "0"}},
+	})
+	if err != nil || len(outgoing) != 1 || outgoing[0].To.Range.Start.Line != 5 {
+		t.Fatalf("outgoing run = %v, %v", outgoing, err)
+	}
+	incoming, err := s.IncomingCalls(ctx, &protocol.CallHierarchyIncomingCallsParams{Item: outgoing[0].To})
+	if err != nil || len(incoming) != 2 {
+		t.Errorf("incoming decorate = %v, %v", incoming, err)
+	}
+	for _, call := range incoming {
+		if call.From.Name != "MyApp.Worker.run/0" && call.From.Name != "SharedLib.Base.extra/0" {
+			t.Errorf("wrong caller for injected function: %s", call.From.Name)
+		}
+	}
 	for _, marker := range []string{"decorate(expected)", "decorate(2)", "decorate(1)"} {
 		l, c := position(t, src, marker, "decorate")
 		defs := bbLines(definitionAt(t, s, uri, l, c), s.projectRoot)

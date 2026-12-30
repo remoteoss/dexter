@@ -406,6 +406,7 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 				continue
 			}
 			tf := NewTokenizedFile(text)
+			var quotes quoteSpans
 			walkBareCalls(tf.source, tf.tokens, tf.interp, tf.interpSpans, name, true, func(tok parser.Token, arity int) {
 				if opts.HasArity && arity >= 0 && arity != opts.Arity {
 					return
@@ -413,6 +414,11 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 				_, rows := s.resolveBareFunctionModuleWithOrigin(path, tf, tok.Line-1, tok.Start, name, nil, arity)
 				if len(rows) > 0 && rows[0].FilePath == opts.quoted[0].FilePath && rows[0].Line == opts.quoted[0].Line {
 					appendNameLocation(&out, seen, NameLocation{FilePath: path, Line: tok.Line, Kind: "call"})
+					if opts.quotedCallers != nil && path == opts.quoted[0].FilePath {
+						if caller, ok := quotes.caller(tf, module, tok); ok && !slices.Contains(opts.quotedCallers[tok.Line], caller) {
+							opts.quotedCallers[tok.Line] = append(opts.quotedCallers[tok.Line], caller)
+						}
+					}
 				}
 			})
 		}

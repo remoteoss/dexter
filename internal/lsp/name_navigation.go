@@ -72,8 +72,9 @@ type NameReferenceOptions struct {
 	Arity    int
 	HasArity bool
 	// arities is the arity set of the function, once ReferenceNames read it.
-	arities map[int]bool
-	quoted  []store.LookupResult // The selected quote, distinct from the injector's own exports.
+	arities       map[int]bool
+	quoted        []store.LookupResult // The selected quote, distinct from the injector's own exports.
+	quotedCallers map[int][]Caller     // optional, by line in the quote's file
 }
 
 // LookupName resolves a canonical module/function name through the same

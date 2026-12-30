@@ -236,16 +236,24 @@ func (c *sharedClause) contains(target callTarget) bool {
 	return slices.ContainsFunc(c.calls, func(call clauseCall) bool { return call.callTarget == target })
 }
 
+func clauseCaller(tf *TokenizedFile, start int) (caller Caller, minArity int) {
+	source, tokens := tf.source, tf.tokens
+	name, idx, ok := parser.StaticDeclarationName(source, tokens, len(tokens), start)
+	if !ok {
+		return Caller{}, 0
+	}
+	arity, defaults, _, _ := parser.CollectDeclarationParams(source, tokens, len(tokens), idx+1)
+	return Caller{Function: name, Arity: arity, Line: tokens[start].Line}, arity - defaults
+}
+
 // Read only the calls on the shared line within this declaration. The
 // declaration may have started earlier. Keep that line for navigation.
 func clauseCalls(tf *TokenizedFile, start, end, line int) sharedClause {
 	source, tokens := tf.source, tf.tokens
-	name, idx, ok := parser.StaticDeclarationName(source, tokens, len(tokens), start)
-	if !ok {
+	caller, minArity := clauseCaller(tf, start)
+	if caller.Function == "" {
 		return sharedClause{}
 	}
-	arity, defaults, _, _ := parser.CollectDeclarationParams(source, tokens, len(tokens), idx+1)
-	caller := Caller{Function: name, Arity: arity, Line: tokens[start].Line}
 	var calls []clauseCall
 	walkBareCalls(source, tokens[start:end], tf.interp, tf.interpSpans, "", true, func(tok parser.Token, a int) {
 		if tok.Line == line {
@@ -277,7 +285,7 @@ func clauseCalls(tf *TokenizedFile, start, end, line int) sharedClause {
 			w.Advance()
 		}
 	}
-	return sharedClause{caller: caller, minArity: arity - defaults, calls: calls}
+	return sharedClause{caller: caller, minArity: minArity, calls: calls}
 }
 
 // scanCallerSpans finds the def bodies, and the macro call blocks outside them
@@ -358,7 +366,8 @@ type Callee struct {
 	Line     int
 	Arity    int // -1 when unknown
 	Kind     string
-	Calls    []int // lines of the calls, in order
+	Calls    []int  // lines of the calls, in order
+	quotedBy string // injector owning the quoted declaration, if any
 }
 
 // CalleesOf lists what module.function calls, in the order of the first call.
@@ -389,7 +398,7 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 	}
 	var order []callTarget
 	var exports map[callTarget][]beam.Function
-	var quoted map[callTarget][]store.LookupResult
+	var quoted map[callTarget]bindingMatch
 	lines := make(map[callTarget][]int)
 	add := func(k callTarget, line int) {
 		prev := lines[k]
@@ -493,11 +502,11 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 					if len(inline) > 0 {
 						// The consumer owns the injected function. A qualified
 						// call to the injector's own export is a separate edge.
-						mod = module
 						if quoted == nil {
-							quoted = make(map[callTarget][]store.LookupResult)
+							quoted = make(map[callTarget]bindingMatch)
 						}
-						quoted[callTarget{mod, name, a}] = inline
+						quoted[callTarget{module, name, a}] = bindingMatch{module: mod, rows: inline, quoted: true}
+						mod = module
 					}
 					// A macro can generate local helpers with computed names.
 					// Use the consumer BEAM only after source resolution fails.
@@ -528,8 +537,9 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 	for _, k := range order {
 		opts := NameLookupOptions{ExcludeStdlib: true, Kind: NameKindCallable, CallArity: k.arity, HasArity: k.arity >= 0}
 		var locs []NameLocation
-		if rows := quoted[k]; len(rows) > 0 {
-			locs = s.lookupLocations(rows, opts.ExcludeStdlib)
+		origin := quoted[k]
+		if origin.quoted {
+			locs = s.lookupLocations(origin.rows, opts.ExcludeStdlib)
 		} else if fns := exports[k]; len(fns) > 0 {
 			results, err := s.generatedNameResults(k.module, fns, opts)
 			if err != nil {
@@ -558,7 +568,7 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 		out = append(out, Callee{
 			Module: k.module, Function: k.function, Arity: k.arity,
 			FilePath: locs[0].FilePath, Line: locs[0].Line, Kind: locs[0].Kind,
-			Calls: slices.Compact(calls),
+			Calls: slices.Compact(calls), quotedBy: origin.module,
 		})
 	}
 	slices.SortStableFunc(out, func(a, b Callee) int { return cmp.Compare(a.Calls[0], b.Calls[0]) })
@@ -634,4 +644,32 @@ func clausesAt(tf *TokenizedFile, line int) iter.Seq[clauseSpan] {
 			}
 		}
 	}
+}
+
+// The store sees the enclosing macro. A call inside a quoted def belongs
+// to that def, which isn't indexed. We have its exact token while checking
+// the quote, including when an unquote shares the line.
+func (q *quoteSpans) caller(tf *TokenizedFile, module string, tok parser.Token) (Caller, bool) {
+	span, ok := q.at(tf.source, tf.tokens, tok.Start)
+	if !ok {
+		return Caller{}, false
+	}
+	w := parser.NewTokenWalker(tf.source, tf.tokens)
+	w.SetPos(parser.TokenAtOffset(tf.tokens, span.Start))
+	for w.Pos() >= 0 && w.More() && w.Current().Start < tok.Start {
+		if !w.IsFunctionDefiningToken() {
+			w.Advance()
+			continue
+		}
+		i := w.Pos()
+		head := parser.ScanFunctionHeadEnd(tf.source, tf.tokens, i+1)
+		_, end := parser.ScanDeclarationBody(tf.source, tf.tokens, head)
+		if end > i && tf.tokens[end-1].End > tok.Start {
+			c, _ := clauseCaller(tf, i)
+			c.Module = module
+			return c, c.Function != ""
+		}
+		w.AdvanceTo(max(end, i+1))
+	}
+	return Caller{}, false
 }
