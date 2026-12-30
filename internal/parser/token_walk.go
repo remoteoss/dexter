@@ -207,7 +207,7 @@ func inlineBindingStart(source []byte, tokens []Token, start int) bool {
 	return false
 }
 
-// PipeTargets are the names resolved before expanding a grouped left
+// PipeTargets are the names and receivers resolved before a grouped left
 // operand. In (import M; x) |> f(g()), g sees the import but f does not.
 type PipeTargets []Span
 
@@ -224,16 +224,39 @@ func (targets PipeTargets) Contains(offset int) bool {
 }
 
 func (targets *PipeTargets) add(source []byte, tokens []Token, from int) {
-	name := NextSigToken(tokens, len(tokens), from)
-	if name >= len(tokens) {
+	w := NewTokenWalker(source, tokens)
+	w.SetPos(from)
+	w.SkipToNextSig()
+	open := -1
+	for w.CurrentKind() == TokOpenParen {
+		open = w.Pos()
+		w.Advance()
+		w.SkipToNextSig()
+	}
+	if !w.More() {
 		return
 	}
+	name := w.Pos()
 	last := name
-	if tokens[name].Kind == TokModule {
+	switch w.CurrentKind() {
+	case TokModule:
 		_, dot := CollectModuleName(source, tokens, len(tokens), name)
 		if fn := remoteFunctionToken(tokens, len(tokens), dot); fn >= 0 {
 			last = fn
 		}
+	case TokFn:
+		last = ScanBlockEnd(tokens, name) - 1
+	case TokOther:
+		// The entire capture in (&f(&1, g())).(h()) is the receiver.
+		// Only the explicit argument h() sees the left operand's imports.
+		if open >= 0 && w.CurrentText() == "&" {
+			if close := matchingClose(tokens, open); close >= 0 {
+				last = close
+			}
+		}
+	}
+	if end := pipeReceiverEnd(tokens, len(tokens), last, w.Depth()); end >= 0 {
+		last = end
 	}
 	*targets = append(*targets, Span{tokens[name].Start, tokens[last].End})
 }
@@ -760,6 +783,7 @@ func (o ImportOptions) Allows(name string, arity int) bool {
 // A bare imported call is only a candidate while parsing a
 // consumer. Preserve the restriction until the provider is available.
 const (
+	RefCallUsing     = "via_use" // distinct from a qualified call to the injector
 	RefCallImported  = "bare"
 	RefCallFunctions = "bare:functions"
 	RefCallMacros    = "bare:macros"
@@ -802,6 +826,16 @@ func (o ImportOptions) AllowsKind(kind string) bool {
 		return macro == (o.All == ":macros")
 	}
 	return true
+}
+
+// DirectiveArgStart skips a directive and the opening parenthesis of
+// its call form. A space before a parenthesis starts a grouped argument.
+func DirectiveArgStart(tokens []Token, n, pos int) int {
+	j := NextSigToken(tokens, n, pos+1)
+	if j < n && tokens[j].Kind == TokOpenParen && tokens[j].Start == tokens[pos].End {
+		return NextSigToken(tokens, n, j+1)
+	}
+	return j
 }
 
 // ScanImportOptions reads only: and except: lists, including across lines.

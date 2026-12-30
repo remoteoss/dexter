@@ -47,9 +47,10 @@ import (
 // For example: `mod = Keyword.get(opts, :mod, Mox)` followed by `import unquote(mod)`
 // produces: {optKey: "mod", defaultMod: "Mox", kind: "import"}.
 type optBinding struct {
-	optKey     string // keyword key in opts (e.g. "mod")
-	defaultMod string // default module if opt not provided (e.g. "Mox"); empty if none; unknownOpt if it cannot be read
-	kind       string // "import" or "use"
+	callsBefore int    // literal uses preceding this dynamic use in the quote
+	optKey      string // keyword key in opts (e.g. "mod")
+	defaultMod  string // default module if opt not provided (e.g. "Mox"); empty if none; unknownOpt if it cannot be read
+	kind        string // "import" or "use"
 	// readEdits are the edits that the options had where the key was read:
 	// `opts = Keyword.put_new(opts, :mod, X)` before `Keyword.get(opts, :mod)`.
 	// An edit after the read does not change what it read.
@@ -3423,10 +3424,11 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 		}
 	} else if funcPrefix != "" {
 		seen := make(map[string]bool)
-		aliases := tf.ExtractAliases()
+		aliases := tf.aliasesAt(lineNum, col)
 		s.mergeAliasesFromUseTokenized(tf, aliases)
 
-		for _, bf := range tf.FindBufferFunctions() {
+		enclosing := extractEnclosingModuleFromTokens(tf.source, tf.tokens, lineNum)
+		for _, bf := range findBufferFunctionsFromTokens(tf.source, tf.tokens, enclosing) {
 			key := funcKey(bf.Name, bf.Arity)
 			if strings.HasPrefix(bf.Name, funcPrefix) && !seen[key] {
 				seen[key] = true
@@ -3440,35 +3442,12 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 			}
 		}
 
-		imports := tf.ExtractImports()
-		imports = append(imports, "Kernel")
-		for _, mod := range imports {
-			mod = resolveModule(mod, aliases)
-			results, err := s.store.ListModuleFunctions(mod, true)
-			if err != nil {
-				continue
-			}
-			for _, r := range results {
-				if s.snippetSupport && elixirFormSnippets[r.Function] != "" {
-					continue
-				}
-				key := funcKey(r.Function, r.Arity)
-				if strings.HasPrefix(r.Function, funcPrefix) && !seen[key] {
-					seen[key] = true
-					item := protocol.CompletionItem{
-						Label:  r.Function,
-						Kind:   kindToCompletionItemKind(r.Kind),
-						Detail: r.Module + " (" + r.Kind + ")",
-						Data: map[string]interface{}{
-							"filePath": r.FilePath,
-							"line":     r.Line,
-						},
-					}
-					applySnippet(&item, r.Function, r.Arity, r.Params, r.Kind, inPipe, s.snippetSupport)
-					items = append(items, item)
-				}
-			}
-			s.addGeneratedFunctionCompletions(mod, "", funcPrefix, seen, &items, inPipe, s.snippetSupport)
+		imports, inline := s.visibleImports(tf, lineNum, parser.LineColToOffset(tf.lineStarts, lineNum, col), aliases)
+		for _, imp := range imports {
+			s.addImportCompletions(imp.module, imp.filter, funcPrefix, seen, &items, inPipe, s.snippetSupport)
+		}
+		if !hasKernelImport(imports) {
+			s.addImportCompletions("Kernel", parser.ImportOptions{}, funcPrefix, seen, &items, inPipe, s.snippetSupport)
 		}
 		if currentModule := s.store.LookupEnclosingModule(filePath, lineNum+1); currentModule != "" {
 			s.addGeneratedFunctionCompletions(currentModule, "", funcPrefix, seen, &items, inPipe, s.snippetSupport)
@@ -3483,12 +3462,8 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 			}
 		}
 
-		// Check use-injected imports and inline defs (including transitive use chains)
-		visitedCompletion := make(map[string]bool)
-		useCalls := tf.ExtractUsesWithOpts(aliases)
-		for i := len(useCalls) - 1; i >= 0; i-- {
-			useCall := useCalls[i]
-			s.addCompletionsFromUsingFor(useCall.Module, useCall.dispatchAtom(), useCall.Opts, funcPrefix, seen, &items, visitedCompletion, inPipe, s.snippetSupport)
+		for _, defs := range slices.Backward(inline) {
+			defs.addCompletions(funcPrefix, seen, &items, inPipe, s.snippetSupport)
 		}
 
 		// Variables in scope via tree-sitter
@@ -3915,167 +3890,43 @@ func beginUsingVisit(visited map[string]bool, key string) bool {
 	return true
 }
 
-// lookupInUsingEntryFor is lookupInUsingEntry with the dispatch atom from the
-// `use` site (empty for an ordinary `use Module`).
-func (s *Server) lookupInUsingEntryFor(moduleName, functionName, which string, consumerOpts map[string]string, visited map[string]bool) []store.LookupResult {
-	return s.lookupInUsingEntryForWithFollow(moduleName, functionName, which, consumerOpts, visited, s.followDelegates)
-}
-
 func (s *Server) lookupInUsingEntryForWithFollow(moduleName, functionName, which string, consumerOpts map[string]string, visited map[string]bool, followDelegates bool) []store.LookupResult {
-	if !beginUsingVisit(visited, usingVisitKey(moduleName, which, consumerOpts)) {
-		return nil
-	}
-
-	entry := s.cachedUsing(moduleName)
-	if entry == nil {
-		return nil
-	}
-	body := entry.bodyFor(which)
-	if body == nil {
-		return nil
-	}
-
-	// Inline defs take priority: directly injected by the quote do block
-	if defs, ok := body.inlineDefs[functionName]; ok {
-		var results []store.LookupResult
-		for _, d := range defs {
-			results = append(results, store.LookupResult{FilePath: entry.filePath, Line: d.line, Arity: d.arity, Kind: d.kind})
-		}
-		return results
-	}
-
-	// Static imports
-	for j := len(body.imports) - 1; j >= 0; j-- {
-		var results []store.LookupResult
-		var err error
-		if followDelegates {
-			results, err = s.store.LookupFollowDelegate(body.imports[j], functionName)
-			results = publicOnly(results)
-		} else {
-			results, err = s.store.LookupPublicFunction(body.imports[j], functionName)
-		}
-		if err != nil || len(results) == 0 {
-			continue
-		}
-		return results
-	}
-
-	// Dynamic imports/uses driven by opts (e.g. `import unquote(mod)`)
-	for _, b := range body.optBindings {
-		mod, _ := bindingModule(b, consumerOpts)
-		if bindingUnknown(b, consumerOpts) {
-			visited[unknownChainKey] = true
-		}
-		if mod == "" {
-			continue
-		}
-		switch b.kind {
-		case "import":
-			var results []store.LookupResult
-			var err error
-			if followDelegates {
-				results, err = s.store.LookupFollowDelegate(mod, functionName)
-				results = publicOnly(results)
-			} else {
-				results, err = s.store.LookupPublicFunction(mod, functionName)
-			}
-			if err == nil && len(results) > 0 {
-				return results
-			}
-		case "use":
-			if result := s.lookupInUsingEntryForWithFollow(mod, functionName, "", bindingOpts(b, consumerOpts), visited, followDelegates); result != nil {
-				return result
-			}
-		}
-	}
-
-	// Transitive uses: use Module inside the __using__ body (double-use chains)
-	for k := len(body.transCalls) - 1; k >= 0; k-- {
-		call := body.transCalls[k]
-		if result := s.lookupInUsingEntryForWithFollow(call.Module, functionName, call.dispatchAtom(), callOpts(call, consumerOpts), visited, followDelegates); result != nil {
-			return result
-		}
-	}
-	for k := len(body.transUses) - 1; k >= 0; k-- {
-		if body.hasTransCall(body.transUses[k]) {
-			continue
-		}
-		if result := s.lookupInUsingEntryForWithFollow(body.transUses[k], functionName, "", nil, visited, followDelegates); result != nil {
-			return result
-		}
-	}
-
-	return nil
+	_, rows := s.lookupUsing(moduleName, functionName, which, consumerOpts, visited, -1, followDelegates)
+	return rows
 }
 
-// resolveModuleViaUseChain returns the module name that provides functionName
-// resolveModuleViaUseChainWithOpts is like resolveModuleViaUseChain but uses
-// consumer-provided opts to resolve dynamic imports (e.g. `import unquote(mod)`).
 func (s *Server) resolveModuleViaUseChainWithOpts(moduleName, functionName string, consumerOpts map[string]string, visited map[string]bool) string {
-	return s.resolveModuleViaUseChainFor(moduleName, functionName, "", consumerOpts, visited)
+	module, _ := s.lookupUsing(moduleName, functionName, "", consumerOpts, visited, -1, false)
+	return module
 }
 
-// resolveModuleViaUseChainFor is resolveModuleViaUseChainWithOpts with the
-// dispatch atom from the `use` site (empty for an ordinary `use Module`).
-func (s *Server) resolveModuleViaUseChainFor(moduleName, functionName, which string, consumerOpts map[string]string, visited map[string]bool) string {
-	if !beginUsingVisit(visited, usingVisitKey(moduleName, which, consumerOpts)) {
-		return ""
-	}
-
-	entry := s.cachedUsing(moduleName)
-	if entry == nil {
-		return ""
-	}
-	body := entry.bodyFor(which)
-	if body == nil {
-		return ""
-	}
-
-	// Functions defined directly in the quote do block belong to the module
-	// that injected them, not to any imported module.
-	if _, ok := body.inlineDefs[functionName]; ok {
-		return moduleName
-	}
-
-	for j := len(body.imports) - 1; j >= 0; j-- {
-		if results, err := s.store.LookupPublicFunction(body.imports[j], functionName); err == nil && len(results) > 0 {
-			return body.imports[j]
+// lookupUsing returns the provider and its matching definitions together.
+// A name can be imported from two different modules at different arities.
+func (s *Server) lookupUsing(moduleName, functionName, which string, consumerOpts map[string]string, visited map[string]bool, arity int, follow bool) (string, []store.LookupResult) {
+	var expansion useExpansion
+	expansion.expand(s, scopedImport{}, moduleName, which, consumerOpts, visited)
+	for _, q := range slices.Backward(expansion.inline) {
+		if rows := q.lookup(functionName, arity); len(rows) > 0 {
+			return q.module, rows
 		}
 	}
-
-	for _, b := range body.optBindings {
-		mod, _ := bindingModule(b, consumerOpts)
-		if mod == "" {
-			continue
-		}
-		switch b.kind {
-		case "import":
-			if results, err := s.store.LookupPublicFunction(mod, functionName); err == nil && len(results) > 0 {
-				return mod
-			}
-		case "use":
-			if m := s.resolveModuleViaUseChainWithOpts(mod, functionName, bindingOpts(b, consumerOpts), visited); m != "" {
-				return m
-			}
+	applyImportFilters(expansion.imports)
+	for _, imp := range slices.Backward(activeImports(expansion.imports, 0)) {
+		if rows := s.lookupImport(imp.module, functionName, imp.filter, arity, follow); len(rows) > 0 {
+			return imp.module, rows
 		}
 	}
+	return "", nil
+}
 
-	for k := len(body.transCalls) - 1; k >= 0; k-- {
-		call := body.transCalls[k]
-		if mod := s.resolveModuleViaUseChainFor(call.Module, functionName, call.dispatchAtom(), callOpts(call, consumerOpts), visited); mod != "" {
-			return mod
+func (q quotedDefs) lookup(name string, arity int) []store.LookupResult {
+	var rows []store.LookupResult
+	for _, d := range q.defs[name] {
+		if arity < 0 || d.arity == arity {
+			rows = append(rows, store.LookupResult{FilePath: q.path, Line: d.line, Arity: d.arity, Kind: d.kind})
 		}
 	}
-	for k := len(body.transUses) - 1; k >= 0; k-- {
-		if body.hasTransCall(body.transUses[k]) {
-			continue
-		}
-		if mod := s.resolveModuleViaUseChainWithOpts(body.transUses[k], functionName, nil, visited); mod != "" {
-			return mod
-		}
-	}
-
-	return ""
+	return rows
 }
 
 // usingEntryRef pairs a module with its parsed __using__ entry.
@@ -4153,11 +4004,13 @@ func (s *Server) findModulesWhoseUsingImports(targetModule string) []string {
 	// Step 1: Find modules whose __using__ directly imports targetModule.
 	seen := make(map[string]bool)
 	var directInjectors []string
+	dynamic := false
 	for _, c := range entries {
 		for _, body := range c.entry.bodies() {
 			found := false
 			for _, imp := range body.imports {
-				if imp == targetModule {
+				dynamic = dynamic || imp.binding != nil
+				if imp.module == targetModule || imp.binding != nil && imp.binding.defaultMod == targetModule {
 					directInjectors = append(directInjectors, c.module)
 					seen[c.module] = true
 					found = true
@@ -4170,6 +4023,22 @@ func (s *Server) findModulesWhoseUsingImports(targetModule string) []string {
 		}
 	}
 
+	// An import unquote(mod) can take its module from the consumer.
+	// Restrict those candidates to users whose file names the target.
+	if dynamic {
+		graph := s.optionInjectorGraph()
+		if len(graph.openUsers) > 0 {
+			refs, _ := s.store.LookupReferences(targetModule, "")
+			for _, r := range refs {
+				for _, mod := range graph.openUsers[r.FilePath] {
+					if !seen[mod] {
+						directInjectors = append(directInjectors, mod)
+						seen[mod] = true
+					}
+				}
+			}
+		}
+	}
 	if len(directInjectors) == 0 {
 		return nil
 	}
@@ -4607,6 +4476,11 @@ func (s *Server) buildOptionInjectorGraph() optionInjectors {
 		for _, body := range e.entry.bodies() {
 			for _, m := range body.optUses {
 				g.users[m] = append(g.users[m], e.module)
+			}
+			for _, imp := range body.imports {
+				if imp.binding != nil {
+					open[e.module] = true
+				}
 			}
 			for _, b := range body.optBindings {
 				if b.kind != "use" {
@@ -5056,23 +4930,8 @@ func (s *Server) withInjectedAliasReferences(fullModule, functionName string, mo
 	return out
 }
 
-// addCompletionsFromUsing adds completion items injected by a module's __using__
-// body — inline defs, imported functions, and transitive uses — into items.
-func (s *Server) addCompletionsFromUsingFor(moduleName, which string, consumerOpts map[string]string, funcPrefix string, seen map[string]bool, items *[]protocol.CompletionItem, visited map[string]bool, inPipe bool, useSnippets bool) {
-	if !beginUsingVisit(visited, usingVisitKey(moduleName, which, consumerOpts)) {
-		return
-	}
-
-	entry := s.cachedUsing(moduleName)
-	if entry == nil {
-		return
-	}
-	body := entry.bodyFor(which)
-	if body == nil {
-		return
-	}
-
-	for funcName, defs := range body.inlineDefs {
+func (q quotedDefs) addCompletions(funcPrefix string, seen map[string]bool, items *[]protocol.CompletionItem, inPipe, useSnippets bool) {
+	for funcName, defs := range q.defs {
 		if !strings.HasPrefix(funcName, funcPrefix) {
 			continue
 		}
@@ -5088,7 +4947,7 @@ func (s *Server) addCompletionsFromUsingFor(moduleName, which string, consumerOp
 					Kind:   kindToCompletionItemKind(d.kind),
 					Detail: d.kind,
 					Data: map[string]interface{}{
-						"filePath": entry.filePath,
+						"filePath": q.path,
 						"line":     d.line,
 					},
 				}
@@ -5098,58 +4957,37 @@ func (s *Server) addCompletionsFromUsingFor(moduleName, which string, consumerOp
 		}
 	}
 
-	addModule := func(mod string) {
-		results, err := s.store.ListModuleFunctions(mod, true)
-		if err != nil {
-			return
-		}
-		for _, r := range results {
-			key := funcKey(r.Function, r.Arity)
-			if strings.HasPrefix(r.Function, funcPrefix) && !seen[key] {
-				if useSnippets && elixirFormSnippets[r.Function] != "" {
-					continue
-				}
-				seen[key] = true
-				item := protocol.CompletionItem{
-					Label:  r.Function,
-					Kind:   kindToCompletionItemKind(r.Kind),
-					Detail: r.Module + " (" + r.Kind + ")",
-					Data: map[string]interface{}{
-						"filePath": r.FilePath,
-						"line":     r.Line,
-					},
-				}
-				applySnippet(&item, r.Function, r.Arity, r.Params, r.Kind, inPipe, useSnippets)
-				*items = append(*items, item)
-			}
-		}
-		s.addGeneratedFunctionCompletions(mod, "", funcPrefix, seen, items, inPipe, useSnippets)
-	}
-	for _, mod := range body.imports {
-		addModule(mod)
-	}
+}
 
-	for _, binding := range body.optBindings {
-		mod, _ := bindingModule(binding, consumerOpts)
-		if mod == "" {
+func (s *Server) addImportCompletions(mod string, filter parser.ImportOptions, funcPrefix string, seen map[string]bool, items *[]protocol.CompletionItem, inPipe, useSnippets bool) {
+	results, err := s.store.ListModuleFunctions(mod, true)
+	if err != nil {
+		return
+	}
+	for _, r := range results {
+		if !filter.AllowsKind(r.Kind) || !filter.Allows(r.Function, r.Arity) {
 			continue
 		}
-		switch binding.kind {
-		case "import":
-			addModule(mod)
-		case "use":
-			s.addCompletionsFromUsingFor(mod, "", bindingOpts(binding, consumerOpts), funcPrefix, seen, items, visited, inPipe, useSnippets)
+		key := funcKey(r.Function, r.Arity)
+		if strings.HasPrefix(r.Function, funcPrefix) && !seen[key] {
+			if useSnippets && elixirFormSnippets[r.Function] != "" {
+				continue
+			}
+			seen[key] = true
+			item := protocol.CompletionItem{
+				Label:  r.Function,
+				Kind:   kindToCompletionItemKind(r.Kind),
+				Detail: r.Module + " (" + r.Kind + ")",
+				Data: map[string]interface{}{
+					"filePath": r.FilePath,
+					"line":     r.Line,
+				},
+			}
+			applySnippet(&item, r.Function, r.Arity, r.Params, r.Kind, inPipe, useSnippets)
+			*items = append(*items, item)
 		}
 	}
-
-	for _, call := range body.transCalls {
-		s.addCompletionsFromUsingFor(call.Module, call.dispatchAtom(), callOpts(call, consumerOpts), funcPrefix, seen, items, visited, inPipe, useSnippets)
-	}
-	for _, transModule := range body.transUses {
-		if !body.hasTransCall(transModule) {
-			s.addCompletionsFromUsingFor(transModule, "", nil, funcPrefix, seen, items, visited, inPipe, useSnippets)
-		}
-	}
+	s.addFilteredGeneratedCompletions(mod, "", filter, funcPrefix, seen, items, inPipe, useSnippets)
 }
 
 func (tf *TokenizedFile) bareArity(line, col int, name string) int {
@@ -5203,7 +5041,9 @@ func (s *Server) resolveBareFunctionModuleWithOrigin(filePath string, tf *Tokeni
 
 	// A sibling definition in this file is only a fallback. Two imports
 	// can supply the same name at different arities, even from this file.
-	imports := s.importsFor(tf, functionName, arity, lineNum, offset, aliases)
+	imports, inline := s.visibleImports(tf, lineNum, offset, aliases)
+	explicitKernel := hasKernelImport(imports)
+	imports = slices.DeleteFunc(imports, func(imp scopedImport) bool { return !imp.filter.Allows(functionName, arity) })
 	var fallback string
 	for _, imp := range imports {
 		if results, err := s.store.LookupPublicFunction(imp.module, functionName); err == nil && len(results) > 0 {
@@ -5213,6 +5053,11 @@ func (s *Server) resolveBareFunctionModuleWithOrigin(filePath string, tf *Tokeni
 			if fallback == "" && hasCallable(results, -1, &imp.filter) {
 				fallback = imp.module
 			}
+		}
+	}
+	for _, defs := range slices.Backward(inline) {
+		if len(defs.lookup(functionName, arity)) > 0 {
+			return defs.module, false
 		}
 	}
 	if local {
@@ -5225,18 +5070,8 @@ func (s *Server) resolveBareFunctionModuleWithOrigin(filePath string, tf *Tokeni
 		return fallback, false
 	}
 
-	// Use chains — use opts-aware resolution so `import unquote(mod)` patterns
-	// resolve to the consumer-provided module rather than always using the default.
-	useCalls := tf.usesVisibleAt(aliases, lineNum+1)
-	for i := len(useCalls) - 1; i >= 0; i-- {
-		uc := useCalls[i]
-		if mod := s.resolveModuleViaUseChainFor(uc.Module, functionName, uc.dispatchAtom(), uc.Opts, map[string]bool{}); mod != "" {
-			return mod, false
-		}
-	}
-
-	// Kernel is always in scope
-	if results, err := s.store.LookupPublicFunction("Kernel", functionName); err == nil && len(results) > 0 {
+	// An explicit Kernel import replaces the implicit selection.
+	if !explicitKernel && len(s.lookupImport("Kernel", functionName, parser.ImportOptions{}, arity, false)) > 0 {
 		return "Kernel", false
 	}
 
@@ -7181,19 +7016,17 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 
 	s.debugf("References: looking up refs for %s.%s", fullModule, functionName)
 
-	// Check the cursor file's own use chains with consumer opts first — this is
-	// fast (cache reads only) and catches dynamic opt-binding injectors like
-	// `import unquote(mod)`. If we find injectors here we can skip the expensive
-	// findModulesWhoseUsingImports scan entirely.
+	// A single local injector cannot stand in for every other use
+	// that imports the same provider. Inline definitions, however, belong
+	// to their own injector and are not indexed as module definitions.
 	injectors := generatedInjectors
 	if functionName != "" && moduleRef == "" && !definedInCursorFile && len(injectors) == 0 {
-		useCalls := tf.ExtractUsesWithOpts(aliases)
-		for i := len(useCalls) - 1; i >= 0; i-- {
-			uc := useCalls[i]
-			if s.lookupInUsingEntryFor(uc.Module, functionName, uc.dispatchAtom(), uc.Opts, map[string]bool{}) != nil {
-				injectors = append(injectors, uc.Module)
-				s.debugf("References: opt-binding injector for %s: %s", functionName, uc.Module)
-				break
+		if entry := s.cachedUsing(fullModule); entry != nil {
+			for _, body := range entry.bodies() {
+				if len(body.inlineDefs[functionName]) > 0 {
+					injectors = []string{fullModule}
+					break
+				}
 			}
 		}
 	}
@@ -10066,7 +9899,7 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 		tf = NewTokenizedFile(text)
 	}
 
-	funcExpr, argIndex, found := tf.CallContextAtCursor(lineNum, col)
+	funcExpr, argIndex, callee, found := callContextAtCursor(tf.tokens, tf.source, tf.lineStarts, lineNum, col)
 	if !found {
 		return nil, nil
 	}
@@ -10076,6 +9909,9 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 		return nil, nil
 	}
 
+	tok := tf.tokens[callee]
+	lineNum = tok.Line - 1
+	col = tok.Start - tf.lineStarts[lineNum]
 	aliases := tf.aliasesAt(lineNum, col)
 	s.mergeAliasesFromUseTokenized(tf, aliases)
 
@@ -10092,7 +9928,9 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 		}
 	} else {
 		// Bare function — check buffer, imports, use chains, Kernel
-		if defLine, found := tf.FindFunctionDefinition(functionName); found {
+		arity := parser.CallArity(tf.source, tf.tokens, callee)
+		enclosing := extractEnclosingModuleFromTokens(tf.source, tf.tokens, lineNum)
+		if defLine, found := tf.localDefinition(functionName, enclosing, arity); found {
 			// Build signature from buffer
 			paramNames := extractParamNames(lines, defLine-1)
 			if paramNames == nil {
@@ -10106,25 +9944,37 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 			}, nil
 		}
 
-		for _, mod := range tf.ExtractImports() {
-			mod = resolveModule(mod, aliases)
-			if results, err := s.store.LookupPublicFunction(mod, functionName); err == nil && len(results) > 0 {
-				result = &results[0]
+		imports, inline := s.visibleImports(tf, lineNum, tok.Start, aliases)
+
+		// While typing an unfinished call, prefer a matching arity, then
+		// offer another visible head. Never drop the import's selection.
+		for {
+			for _, imp := range imports {
+				if rows := s.lookupImport(imp.module, functionName, imp.filter, arity, false); len(rows) > 0 {
+					result = &rows[0]
+					break
+				}
+			}
+			if result == nil {
+				for _, defs := range slices.Backward(inline) {
+					if rows := defs.lookup(functionName, arity); len(rows) > 0 {
+						result = &rows[0]
+						break
+					}
+				}
+			}
+			if result == nil && !hasKernelImport(imports) {
+				if rows := s.lookupImport("Kernel", functionName, parser.ImportOptions{}, arity, true); len(rows) > 0 {
+					result = &rows[0]
+				}
+			}
+			if result != nil || arity < 0 {
 				break
 			}
-		}
-
-		if result == nil {
-			if results := s.lookupThroughUse(text, functionName, aliases); len(results) > 0 {
-				result = &results[0]
-			}
-		}
-
-		if result == nil {
-			if results, err := s.store.LookupFollowDelegate("Kernel", functionName); err == nil && len(results) > 0 {
-				if results = publicOnly(results); len(results) > 0 {
-					result = &results[0]
-				}
+			arity = -1
+			if line, ok := tf.localDefinition(functionName, enclosing, arity); ok {
+				result = &store.LookupResult{FilePath: uriToPath(params.TextDocument.URI), Line: line}
+				break
 			}
 		}
 

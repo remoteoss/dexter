@@ -43,8 +43,12 @@ go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.4
 - Combine the changed syntax with a second binding of the same name. Reverse the order, check before,
   inside and after a scope, and put the provider in a separate file so fallback lookup cannot mask a miss.
   For imports, try a written name and a `use` alias for the same module, a later exclusion and two directives on one line.
+  Run `only:` and `except:` cases directly and through `__using__`, including nested uses. Check completion
+  and signature help with the excluded module first and last. Try two injectors of one provider and two
+  consumers of one injector with different options.
 - Put a call before and after each binding change, including on the same line. Try a grouped
   keyword body followed by a comparison or pipeline. Check the pipe target and its arguments separately.
+  Include wrapped targets and anonymous receivers. Try the cursor inside the token as well as at its start.
 - Add the smallest useful combinations to `TestCallHierarchyImportBindings` or `TestCallHierarchyMatchesElixir`.
   Use `checkHierarchyAgainstElixir` for a compiler comparison independent of Dexter's scanners.
   Run `go test ./internal/lsp -run '^TestCallHierarchy' -count=1` with Elixir available.
@@ -76,7 +80,7 @@ index again, the next start tells the user that two Dexter versions use the proj
 
 | Area changed | Also check |
 |---|---|
-| `parseUsingBody` / use-chain logic | `lookupInUsingEntry`, `resolveModuleViaUseChainWithOpts`, `findModulesWhoseUsingImports` |
+| `parseUsingBody` / use-chain logic | `useExpansion.expand`, `visibleImports`, `lookupUsing`, `findModulesWhoseUsingImports` |
 | `resolveBareFunctionModule` | Pass the line for `LookupFunctionInFile` to prefer the enclosing module and the call's byte position to select the visible imports |
 | Rename and references sites (`siteCollector` in `function_sites.go`) | References list the same sites. In `rename_sites.go`, `findFunctionTokenColumns` skips keyword keys, `importCols` records exact columns of imported calls and `only:` and `except:` keys, and sites with `includeKeyword` (`defoverridable`, callbacks) use `findAllTokenColumns`. `tokenArity` must count arity as the parser does (`parser.CallArity`) |
 | Variable scoping (`variables.go`) | Pin operator handling, `with` multi-clause, stab body rebinds |
@@ -107,9 +111,9 @@ The consistency tests in `elixir_test.go` (`TestModuleScopeConsistency`, `TestDe
 - **Nested modules**: `defmodule Inner do` inside `Outer` creates `Outer.Inner` in the store, but the line only says `Inner`. A dotted name nests too: `defmodule Deep.Inner` inside `Outer` is `Outer.Deep.Inner`, and `Deep` is an alias in `Outer` after it, as in Elixir. Use `LookupModulesInFile` / `LookupEnclosingModule` rather than regex-scanning lines for module names.
 - **`as:` aliases**: `alias Foo.Bar, as: Baz` — `Baz` ≠ last segment of `Foo.Bar`. Detected in `PrepareRename` by comparing the alias short name to `moduleLastSegment(resolved)`.
 - **Import-only sites in rename**: Lines like `import Module, only: [fn: 1]` have the function name as a keyword key. They are flagged `includeKeyword: true`, so `siteColumnsAnyArity` uses `findAllTokenColumns` instead of `findFunctionTokenColumns`.
-- **Dynamic use-chain imports**: `import unquote(mod)` goes into `optBindings`, not `imports`. Static `findModulesWhoseUsingImports` won't find these — the fast opt-binding path in the References handler handles them instead.
+- **Dynamic use-chain imports**: `usingImport` keeps `import unquote(mod)` with its options until expansion. Check default and overridden modules. A shared literal filter key can make a rename unsafe.
 - **ExUnit.CaseTemplate**: Uses `using opts do` instead of `defmacro __using__`. Only recognised when the module has `use ExUnit.CaseTemplate`. The body may delegate to a helper function (`using_block(opts)`) — `parseHelperQuoteBlock` follows this.
-- **Performance**: `findModulesWhoseUsingImports` is expensive (~30-65ms). The References handler skips it when the fast opt-binding check already found injectors.
+- **Performance**: `findModulesWhoseUsingImports` can be expensive. Keep the static check per arity for a single injector. Restrict consumer reads to actual candidates, and check every relevant injector before reporting references.
 - **A session is not a process**: one daemon serves every editor and CLI client on a workspace, so nothing on a path shared with daemon-backed sessions may call `os.Exit`. `Server.Exit` closes the stream instead when `manageWorkspace` is false (every daemon session); `Shutdown` and disconnects go through `CloseSession`, which is `sync.Once`-guarded. The embedded `manageWorkspace` path exists for tests and library use only — the CLI never selects it, because one workspace has one owner
 - **Index work in a goroutine is background work**: a goroutine that reads or writes the store calls `s.index.backgroundWork.start()` before `go` (if it returns false, the workspace is closing: skip the work) and `done()` when its index part ends. The workspace close and the test cleanups wait for that group and then close the store; a goroutine outside it can query a closed store, and in tests its connection then changes `.dexter` while the test removes it ("TempDir RemoveAll cleanup: directory not empty"). `Store.Close` also waits until SQLite has closed every connection, as a safety net, not as a reason to skip `backgroundWork`.
 - **Session state stays per-session, index state stays shared**: open documents, client capabilities, and position encoding belong to one `Server`; the store, `IndexCoordinator`, watchers, and caches belong to the `workspace.Runtime`. A new field on `Server` is a new per-editor copy unless it deliberately goes on the coordinator.

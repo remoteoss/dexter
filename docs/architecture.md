@@ -70,7 +70,8 @@ The indexer scans the head and then walks the body in its main pass. Features
 that need an explicit body range use `ScanDeclarationBody` on the same tokens.
 For an unqualified call, a parser worker can check an import's name and
 arity list before the provider has been indexed. It stores the matching
-candidates as `bare`, `bare:functions` or `bare:macros`. `ReferenceNames` checks
+candidates as `bare`, `bare:functions` or `bare:macros`. A bare call through
+`use` has kind `via_use`, distinct from a qualified call to the injector. `ReferenceNames` checks
 the provider's visibility and kind before exposing candidates as calls.
 `CalleesOf` resolves those calls in its source walk. Rename checks the same
 filters at each call's byte offset. Two calls on a single line can refer to
@@ -83,7 +84,9 @@ refer to the same module. Ordinary grouping parentheses preserve the bindings.
 `ScanInlineBindings` identifies the extent of a grouped keyword body, including
 any continuation into a comparison. Elixir resolves a pipe target before
 expanding its left operand. In `(import M; x) |> f(g())`, the call to `g`
-sees the import while `f` uses the outer bindings. The indexer, cursor lookups,
+sees the import while `f` uses the outer bindings. The target can be wrapped
+in parentheses or be an anonymous receiver. Its body uses the outer scope
+with any bindings introduced inside that body. The indexer, cursor lookups,
 and rename use the same pipe target spans.
 `CalleesOf` caches a bare name and arity until a local import, use or scope exit
 can change the answer.
@@ -114,9 +117,9 @@ When adding a call form, exercise it in `TestCallHierarchyMatchesElixir` in `int
 All navigation features share the same bare-function resolution priority via `resolveBareFunctionModule`:
 
 1. **Enclosing module** — check its callable definitions at the call's arity
-2. **Explicit imports** — resolve the module at the import, check public definitions at that arity and apply the same `only:` and `except:` filters as indexing and rename. Nested blocks and sibling clauses restore outer imports, including before a sibling guard. A same-file definition is a fallback for incomplete code.
-3. **Use chains** — `ExtractUsesWithOpts` extracts `use Mod, key: Val` with consumer opts, then `resolveModuleViaUseChainWithOpts` walks the `__using__` chain resolving dynamic `import unquote(var)` bindings with the actual opts
-4. **Kernel** — always in scope
+2. **Visible imports** — `readBindings` records each `import` and `use` in its lexical scope. `useExpansion.expand` expands quoted imports at the use site. `visibleImports` applies exclusions and selects the latest import of each module. Completion and signature help use these same bindings.
+3. **Inline definitions** — the selected quotes supply the functions they define. A same-file definition is a fallback for incomplete code.
+4. **Kernel** — implicitly imported unless an explicit directive changes the selection.
 
 For **module references** (e.g. `Foo.bar`), `resolveModuleWithNesting` handles implicit aliases from nested `defmodule` by walking up enclosing parent modules.
 
@@ -126,11 +129,11 @@ The `__using__` cache (`usingCacheEntry`) stores the parsed result of each modul
 
 A parsed body (`usingBody`) holds:
 
-- **`imports`** — static `import Mod` statements
+- **`imports`** — literal and option-bound imports, their `only:` or `except:` selection, and the number of nested uses preceding each import
 - **`inlineDefs`** — functions/macros defined directly in `quote do`
 - **`transUses`** and **`transCalls`** — `use Mod` inside the body (double-use chains). `transCalls` keep the dispatch atom and the options, and `forwardOpts` marks a `use Mod, unquote(opts)` that passes the body's options on
 - **`optUses`** — the modules that option edits put (`Keyword.put_new(opts, :base, Mod)`). They are edges of the use-chain graph (`graphUses`); a lookup for one caller follows the options instead, so the caller's own option wins
-- **`optBindings`** — dynamic `import unquote(var)` where `var` comes from an option (`Keyword.get(opts, :key, Default)`); stores `{optKey, defaultMod, kind}` so consumer opts override the default
+- **`optBindings`** — dynamic uses. The option read by `import unquote(mod)` stays with its `usingImport` so it participates in the same source order as a literal import.
 - **`aliases`** and **`derives`** — the aliases and the `@derive` protocols that the body gives the caller
 
 The statements before the quote, in the `__using__` body and in a helper that builds the quote, are read by one `optBinder` (`internal/lsp/use_options.go`): the edits of each options variable (`Keyword.put/put_new/update/delete/drop/take/merge/validate!`, `++`, pipes), the reads of one option (`Keyword.get/pop/fetch!`, `opts[:key] || Default`, `{:ok, mod} = Keyword.fetch(...)`), and the variables that hold a module or a keyword literal. A value that Dexter cannot read (a call, an `if`) is `unknownOpt`; a whole options variable that it cannot read gets the `unknown` edit, and then each of its keys is unknown. A match in a block (an `if`, a `fn`) does not change the variables after the block. The parsed `__using__` is the module's own clause that takes a keyword list, not one of a nested module, and not a clause for an atom. Go-to-definition gives the `use` line for an unknown value only when some `__using__` body of the workspace can inject the name (`unknownChainCanInject`).
@@ -161,7 +164,7 @@ The token walker cannot evaluate conditionals, so a `use` nested in a compile-ti
 
 `entry.bodies()` returns the ordinary body plus every dispatch target. `findModulesWhoseUsingImports` uses it, because the references slow path asks which modules *could* inject a name rather than which one a given `use` site selects.
 
-`lookupInUsingEntry(moduleName, fn, consumerOpts, visited)` is the recursive lookup. `lookupThroughUse` calls it with full consumer opts from `ExtractUsesWithOpts`. `useCallOpts` reads the `key: Module` pairs of a `use` call (`UseCall.Opts`), with the aliases resolved.
+`lookupUsing` returns both the provider and the matching heads from the same expansion. `useCallOpts` reads the `key: Module` pairs of a `use` call (`UseCall.Opts`), with the aliases resolved.
 
 ## Generated functions from BEAM files
 
@@ -225,14 +228,16 @@ For references, the parser records bare injected calls under the direct `use` mo
 
 ## References — injector scan
 
-References for use-injected functions use two paths, preferring the fast one:
+`findModulesWhoseUsingImports` discovers candidate injectors from the cached
+quotes, including nested uses and options. Two macros can import the same
+provider, so the use at the cursor alone cannot identify all references.
+A qualified call to an injector still belongs to the injector.
 
-1. **Fast path** — `ExtractUsesWithOpts` on the cursor file → `lookupInUsingEntry` with consumer opts → finds the injecting module in milliseconds. If found, the slow path is skipped entirely.
-2. **Slow path** — `findModulesWhoseUsingImports` scans all `__using__` cache entries codebase-wide for modules that statically import `targetModule`. Expensive (~30-65ms). Used for functions from statically-imported modules (e.g. `Ecto.Query` functions).
-
-Call sites are attributed to the **injecting module** in the store (not the defining module), so `LookupReferences(injectorMod, fn)` finds the actual call locations.
-
-An explicit definition in the consumer shadows a same-named injected function. `resolveBareFunctionModuleWithOrigin` preserves whether the winning definition came from the cursor file, preventing the fast path from widening an override to unrelated consumers. When multiple `use` declarations can inject the name, they are checked in reverse source order—the later declaration wins, matching `lookupThroughUse` and completion precedence.
+`usingMatcher` checks a single static injector once per arity. When options,
+dispatch, another injector or a direct import can change the answer, it
+checks the consumer’s scoped imports. Rename uses the same scoped directives
+to authorize individual columns. A literal key in `import unquote(mod)`
+shared by different providers cannot safely be renamed for just one of them.
 
 ## Variable scoping (tree-sitter)
 

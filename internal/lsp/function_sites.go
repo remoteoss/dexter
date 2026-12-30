@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/remoteoss/dexter/internal/parser"
+	"github.com/remoteoss/dexter/internal/store"
 )
 
 // The kinds of a function site. A rename edits every site; references list
@@ -303,35 +304,43 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		return fmt.Errorf("cannot rename %s.%s: the index query failed (%v). Rename again", module, functionName, err)
 	}
 	for _, r := range refResults {
-		if _, imported := parser.ImportFilterForRef(r.Kind); imported || r.Kind == "alias" || r.Kind == "use" {
+		if _, imported := parser.ImportFilterForRef(r.Kind); imported || r.Kind == parser.RefCallUsing || r.Kind == "alias" || r.Kind == "use" {
 			continue
 		}
 		c.add(renameSite{module: module, filePath: r.FilePath, line: r.Line, fromIndex: true,
 			bareOK: inModule(r.FilePath, r.Line), kind: r.Kind})
 	}
 
-	// Transitive refs via __using__ chains: the __using__ block imports the
-	// module, so unqualified calls there are its function.
-	// The files that `use` such a module have the import too; the index
-	// does not list their unqualified calls, so they are scanned below.
+	// A use row identifies candidate consumers. Validate individual
+	// calls before editing, including when two providers share one line.
 	if injectors == nil {
 		injectors = s.findModulesWhoseUsingImports(module)
 	}
-	usingImporters := make(map[string]bool)
+
 	for _, mod := range injectors {
-		transitive, err := s.store.LookupReferences(mod, functionName)
-		if err == nil {
-			for _, r := range transitive {
-				if r.Kind == "alias" || r.Kind == "use" {
-					continue
-				}
-				c.add(renameSite{module: module, filePath: r.FilePath, line: r.Line, fromIndex: true, bareOK: true, kind: r.Kind})
+		users, err := s.store.LookupReferences(mod, "")
+		if err != nil {
+			return fmt.Errorf("cannot check imports through %s: %w", mod, err)
+		}
+		for _, r := range users {
+			if r.Kind == "use" {
+				importFiles[r.FilePath] = r.Line
 			}
 		}
-		if users, err := s.store.LookupReferences(mod, ""); err == nil {
-			for _, r := range users {
-				if r.Kind == "use" {
-					usingImporters[r.FilePath] = true
+		entry := s.cachedUsing(mod)
+		if entry == nil {
+			continue
+		}
+		for _, body := range entry.bodies() {
+			for _, imp := range body.imports {
+				if !imp.unquoted || !slices.ContainsFunc(imp.filter.Keys, func(k parser.ImportKey) bool { return k.Name == functionName }) {
+					continue
+				}
+				if imp.binding != nil && c.sharedImportKey(mod, module, imp, users) {
+					return s.renameRefusal(fmt.Sprintf("Dexter: cannot rename %s.%s because a shared import in %s names the same function on multiple modules.", module, functionName, mod))
+				}
+				if imp.keyModule() == module {
+					importFiles[entry.filePath] = imp.filter.Keys[0].Line
 				}
 			}
 		}
@@ -395,19 +404,9 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 			delete(importFiles, path)
 		}
 	}
-	for path := range usingImporters {
-		if c.isLibraryFile(path) {
-			delete(usingImporters, path)
-		}
-	}
-	scanPaths := make([]string, 0, len(importFiles)+len(usingImporters))
-	for filePath := range importFiles {
-		scanPaths = append(scanPaths, filePath)
-	}
-	for filePath := range usingImporters {
-		if _, ok := importFiles[filePath]; !ok {
-			scanPaths = append(scanPaths, filePath)
-		}
+	scanPaths := make([]string, 0, len(importFiles))
+	for path := range importFiles {
+		scanPaths = append(scanPaths, path)
 	}
 	c.prefetch(scanPaths, functionName)
 	importScan := make(map[string]*importScanFile)
@@ -467,14 +466,6 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 			allowed[path] = append(allowed[path], allowedImport{imp, arities, enabled})
 		}
 	}
-	for filePath := range usingImporters {
-		if _, ok := importScan[filePath]; ok {
-			continue
-		}
-		if f, _ := c.importFile(filePath, functionName); f != nil {
-			importScan[filePath] = f
-		}
-	}
 	type bareHit struct {
 		path string
 		col  int
@@ -484,7 +475,7 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 	enclosingSet := map[string]bool{}
 	for filePath, f := range importScan {
 		for _, h := range f.callsOf(functionName) {
-			visible := usingImporters[filePath]
+			visible := false
 			var arities map[int]bool
 			// The innermost, most recent binding wins.
 			for _, imp := range slices.Backward(allowed[filePath]) {
@@ -527,4 +518,39 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		c.add(site)
 	}
 	return nil
+}
+
+// A literal only: or except: key in import unquote(mod) changes for
+// every consumer. Editing it for just one module would break the others.
+func (c *siteCollector) sharedImportKey(injector, module string, imp usingImport, users []store.ReferenceResult) bool {
+	target, other := false, false
+	record := func(mod string) {
+		if mod == module {
+			target = true
+		} else if mod != "" {
+			other = true
+		}
+	}
+	record(imp.keyModule())
+	var last string
+	for _, user := range users {
+		if user.Kind != "use" || last == user.FilePath {
+			continue
+		}
+		last = user.FilePath
+		p := c.source(last)
+		if p == nil {
+			continue
+		}
+		for _, d := range scopedImports(p.src, p.tokens, 0) {
+			if d.use != nil && d.use.Module == injector {
+				mod, _ := bindingModule(*imp.binding, d.use.Opts)
+				record(mod)
+				if target && other {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }

@@ -165,8 +165,8 @@ end
   def b(x), do: x.fetch :z
 end
 `,
-			want:    []string{"S.fetch:6:call", "Q.fetch:6:bare", "Q.where:7:bare"},
-			notWant: []string{"S.fetch:10:call", "Q.fetch:10:bare"},
+			want:    []string{"S.fetch:6:via_use", "Q.fetch:6:bare", "Q.where:7:bare"},
+			notWant: []string{"S.fetch:10:via_use", "Q.fetch:10:bare"},
 		},
 		{
 			name: "access on a variable and calls through a variable",
@@ -404,6 +404,8 @@ func TestCallArity(t *testing.T) {
 		{"x |> ((f))", 1},
 		{"x |> ((Mod.f(a)))", 2},
 		{"x |> ((f(a).value))", 1},
+		{"x |> ((f(a))).()", 1},
+		{"g(x |> f(a)).value", 2},
 		{"&((f/3) + 1)", -1},
 		{"f(a, <<b, c>>)", 2},
 		{"f(<<b::size(8), c>>)", 1},

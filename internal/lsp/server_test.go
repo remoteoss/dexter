@@ -3030,7 +3030,7 @@ end
 		t.Fatal("expected references for expect with mod: Hammox override")
 	}
 
-	// Both files should be in the results (both use Remote.Mox to get expect)
+	// The consumers share an injector, but their expect/3 providers differ.
 	foundDefault, foundOverride := false, false
 	for _, loc := range locs {
 		locStr := string(loc.URI)
@@ -3041,8 +3041,8 @@ end
 			foundOverride = true
 		}
 	}
-	if !foundDefault {
-		t.Error("expected reference in default_test.ex")
+	if foundDefault {
+		t.Error("Hammox.expect must not include a call to Mox.expect in default_test.ex")
 	}
 	if !foundOverride {
 		t.Error("expected reference in override_test.ex")

@@ -33,6 +33,8 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	type inlineScope struct {
 		outerLimit, moduleCount, outerDepth, outerStart int
 		targets                                         PipeTargets
+		leftAliases                                     map[string]string
+		leftInjectors                                   map[string]injector
 	}
 	var inlineScopes []inlineScope
 	scopeStart := 0
@@ -52,7 +54,9 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 
 	n := len(tokens)
 	enterInline := func(start, end int, targets PipeTargets) {
-		inlineScopes = append(inlineScopes, inlineScope{n, len(moduleStack), depth, scopeStart, targets})
+		inlineScopes = append(inlineScopes, inlineScope{
+			outerLimit: n, moduleCount: len(moduleStack), outerDepth: depth, outerStart: scopeStart, targets: targets,
+		})
 		scopeStart, n = start, end
 		tokens = tokens[:n]
 	}
@@ -85,14 +89,24 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		injectors map[string]injector
 	}
 	var scopes []blockScope
-	pipeScope := func(offset int) *blockScope {
-		if len(inlineScopes) > 0 && len(scopes) > 0 {
+	// Walk the entire pipe receiver with the outer bindings, including
+	// any nested fn or interpolation. Restore the left operand's bindings
+	// before processing explicit arguments.
+	pipeBindings := func(inline *inlineScope, offset int) {
+		for len(inline.targets) > 0 && offset >= inline.targets[0].End {
+			if inline.leftAliases != nil {
+				aliases, injectors = inline.leftAliases, inline.leftInjectors
+				inline.leftAliases, inline.leftInjectors = nil, nil
+			}
+			inline.targets = inline.targets[1:]
+		}
+		if len(inline.targets) > 0 && offset == inline.targets[0].Start && len(scopes) > 0 {
 			outer := &scopes[len(scopes)-1]
-			if outer.depth == depth && inlineScopes[len(inlineScopes)-1].targets.Contains(offset) {
-				return outer
+			if outer.depth == inline.outerDepth+1 {
+				inline.leftAliases, inline.leftInjectors = aliases, injectors
+				aliases, injectors = outer.aliases, outer.injectors
 			}
 		}
-		return nil
 	}
 	restoreScope := func() {
 		b := scopes[len(scopes)-1]
@@ -175,7 +189,8 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			return
 		}
 		if len(scopes) == 0 || scopes[len(scopes)-1].depth != depth {
-			scopes = append(scopes, blockScope{depth: depth, aliases: copyMap(aliases), injectors: maps.Clone(injectors)})
+			scopes = append(scopes, blockScope{depth: depth, aliases: aliases, injectors: injectors})
+			aliases, injectors = copyMap(aliases), maps.Clone(injectors)
 		}
 	}
 
@@ -331,7 +346,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	// lines, in blocks and in the editor. An interpolation's reduced token
 	// stream omits punctuation, so read its arity from the original span.
 	interpCalls := InterpArities{Source: source, Spans: interpSpans}
-	emitCall := func(name string, pos int, inInterp bool, bindings map[string]injector) {
+	emitCall := func(name string, pos int, inInterp bool) {
 		if elixirKeyword[name] {
 			return
 		}
@@ -339,7 +354,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		cm := currentModule()
 		arity, line := argsUnread, 0
 		var kind string
-		for mod, filter := range bindings {
+		for mod, filter := range injectors {
 			if arity == argsUnread && filter.Kind == "only" && !filter.Allows(name, -1) {
 				continue
 			}
@@ -466,7 +481,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				w.SetPos(start)
 				for w.NextIdentifier("") {
 					if !FollowsDot(interp, w.Pos()) {
-						emitCall(w.CurrentText(), w.Pos(), true, injectors)
+						emitCall(w.CurrentText(), w.Pos(), true)
 					}
 					w.Advance()
 				}
@@ -533,6 +548,9 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 
 		if interpPos < len(interp) {
 			flushInterpRefs(tok.Start)
+		}
+		if len(inlineScopes) > 0 {
+			pipeBindings(&inlineScopes[len(inlineScopes)-1], tok.Start)
 		}
 
 		if len(scopes) > 0 && scopes[len(scopes)-1].depth == depth && StartsSiblingBranch(source, tokens, i) {
@@ -684,7 +702,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			saveBodyScope(tok.Kind)
 			aliasLine := tok.Line
 			i++
-			j := nextSig(i)
+			j := DirectiveArgStart(tokens, n, i-1)
 			modName, k := collectModuleName(j)
 			if modName == "" {
 				i = k
@@ -732,7 +750,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			saveBodyScope(tok.Kind)
 			importLine := tok.Line
 			i++
-			j := nextSig(i)
+			j := DirectiveArgStart(tokens, n, i-1)
 			modName, k := collectModuleName(j)
 			if modName != "" {
 				resolved := ResolveModuleRef(modName, aliases, currentModule())
@@ -761,7 +779,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		case TokUse:
 			useLine := tok.Line
 			i++
-			j := nextSig(i)
+			j := DirectiveArgStart(tokens, n, i-1)
 			modName, k := collectModuleName(j)
 			if modName != "" {
 				resolved := ResolveModuleRef(modName, aliases, currentModule())
@@ -774,7 +792,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 					} else {
 						saveBodyScope(tok.Kind)
 						refs = append(refs, Reference{Module: resolved, Line: useLine, FilePath: path, Kind: "use"})
-						injectors[resolved] = injector{kind: "call"}
+						injectors[resolved] = injector{kind: RefCallUsing}
 					}
 				}
 			}
@@ -784,7 +802,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		case TokRequire:
 			requireLine := tok.Line
 			i++
-			j := nextSig(i)
+			j := DirectiveArgStart(tokens, n, i-1)
 			modName, k := collectModuleName(j)
 			if modName == "" {
 				i = k
@@ -991,11 +1009,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			if fn := remoteFunctionToken(tokens, n, k); fn >= 0 {
 				funcName := tokenText(tokens[fn])
 				if !elixirKeyword[funcName] {
-					bindings := aliases
-					if outer := pipeScope(tok.Start); outer != nil {
-						bindings = outer.aliases
-					}
-					resolved := ResolveModuleRef(modName, bindings, cm)
+					resolved := ResolveModuleRef(modName, aliases, cm)
 					if resolved != "" {
 						refs = appendCallRefs(refs, tok.Line, Reference{Module: resolved, Function: funcName, Arity: callArity(source, tokens, n, fn), Line: tokens[fn].Line, FilePath: path, Kind: callKind(i)})
 					}
@@ -1018,12 +1032,8 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			if tok.End-tok.Start == 5 && !FollowsDot(tokens, i) {
 				markQuote(i)
 			}
-			bindings := injectors
-			if outer := pipeScope(tok.Start); outer != nil {
-				bindings = outer.injectors
-			}
-			if len(bindings) > 0 {
-				emitCall(tokenText(tok), i, false, bindings)
+			if len(injectors) > 0 {
+				emitCall(tokenText(tok), i, false)
 			}
 			i++
 			continue
@@ -1069,7 +1079,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				w.SetPos(lineStart + 1)
 				for w.NextIdentifier("") {
 					if decl || tokens[w.Pos()-1].Kind == TokPipe {
-						emitCall(w.CurrentText(), w.Pos(), false, injectors)
+						emitCall(w.CurrentText(), w.Pos(), false)
 					}
 					w.Advance()
 				}
@@ -1544,11 +1554,12 @@ func callArity(source []byte, tokens []Token, n, pos int) int {
 		return a
 	}
 	// Parentheses around the pipe target do not change its arity.
-	prev := prevSigToken(tokens, start-1)
+	prev, groups := prevSigToken(tokens, start-1), 0
 	for prev >= 0 && tokens[prev].Kind == TokOpenParen {
+		groups++
 		prev = prevSigToken(tokens, prev-1)
 	}
-	piped := prev >= 0 && tokens[prev].Kind == TokPipe && !isReceiver(tokens, n, pos)
+	piped := prev >= 0 && tokens[prev].Kind == TokPipe && pipeReceiverEnd(tokens, n, pos, groups) < 0
 	open := pos + 1
 	// `f (x)`, with a space, is a call without parentheses of `(x)`.
 	if open >= n || tokens[open].Kind != TokOpenParen || tokens[open].Start != tokens[pos].End {
@@ -1578,18 +1589,27 @@ func callArity(source []byte, tokens []Token, n, pos int) int {
 	return args
 }
 
-// isReceiver reports whether the call or name at tokens[pos] is the receiver
-// of another call (`shell` in `x |> Mix.shell().info()`, `attr` in
-// `x |> Mod.attr.f()`): a pipe before it gives its argument to the last call
-// of the chain.
-func isReceiver(tokens []Token, n, pos int) bool {
+// pipeReceiverEnd returns the last token of a receiver before a dot, or -1.
+// In x |> ((make(y))).() the receiver, including y, is expanded before x
+// and only the final call takes x. Only close groups opened after the pipe.
+func pipeReceiverEnd(tokens []Token, n, pos, groups int) int {
 	end := pos
 	if pos+1 < n && tokens[pos+1].Kind == TokOpenParen && tokens[pos+1].Start == tokens[pos].End {
-		if end = matchingClose(tokens, pos+1); end < 0 {
-			return false
+		if end = matchingClose(tokens[:n], pos+1); end < 0 {
+			return -1
 		}
 	}
-	return end+1 < n && tokens[end+1].Kind == TokDot
+	for next := NextSigToken(tokens, n, end+1); next < n; next = NextSigToken(tokens, n, end+1) {
+		if tokens[next].Kind == TokDot {
+			return end
+		}
+		if groups == 0 || tokens[next].Kind != TokCloseParen {
+			break
+		}
+		groups--
+		end = next
+	}
+	return -1
 }
 
 // IsHeadName reports whether an identifier names a declaration, including

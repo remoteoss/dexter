@@ -312,6 +312,11 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 	if err != nil {
 		return nil, err
 	}
+	// A bare use candidate is not a qualified reference to the
+	// injector. Check it once below, including a self-import.
+	if len(defs) > 0 && opts.GeneratedProvider == "" {
+		refResults = slices.DeleteFunc(refResults, func(r store.ReferenceResult) bool { return r.Kind == parser.RefCallUsing })
+	}
 	if function == "__using__" {
 		moduleRefs, lookupErr := s.store.LookupReferences(module, "")
 		if lookupErr != nil {
@@ -336,6 +341,26 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 				return nil, ctx.Err()
 			}
 		}
+		matcher := usingMatcher{s: s, module: module, name: function, defs: defs, multiple: len(injectors) > 1}
+		if len(injectors) > 0 && imported {
+			matcher.direct = make(map[string]bool)
+			for _, ref := range moduleRefs {
+				if ref.Kind == "import" {
+					matcher.direct[ref.FilePath] = true
+				}
+			}
+		}
+		if len(injectors) > 0 && len(defs) > 0 && !opts.HasArity {
+			var arities []int
+			for _, d := range defs {
+				if parser.IsFunctionKind(d.Kind) && !slices.Contains(arities, d.Arity) {
+					arities = append(arities, d.Arity)
+				}
+			}
+			lookupRefs = func(mod, name string) ([]store.ReferenceResult, error) {
+				return s.store.LookupReferencesWithArity(mod, name, arities)
+			}
+		}
 		for _, injector := range injectors {
 			if err := ctx.Err(); err != nil {
 				return nil, err
@@ -346,8 +371,16 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 			}
 			if opts.GeneratedProvider != "" {
 				transitive = s.filterGeneratedProviderReferences(opts.GeneratedProvider, function, transitive)
+			} else {
+				transitive = matcher.filter(injector, transitive)
 			}
 			refResults = append(refResults, transitive...)
+		}
+		if len(matcher.mixed) > 0 {
+			refResults = slices.DeleteFunc(refResults, func(r store.ReferenceResult) bool {
+				_, bare := parser.ImportFilterForRef(r.Kind)
+				return bare && matcher.mixed[r.FilePath] && !matcher.matches(r)
+			})
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -577,6 +610,9 @@ func (s *Server) nameLocations(module, function string, refResults []store.Refer
 			if len(defs) > 0 && !hasCallable(defs, result.Arity, &filter) {
 				continue
 			}
+			result.Kind = "call"
+		}
+		if result.Kind == parser.RefCallUsing {
 			result.Kind = "call"
 		}
 		appendNameLocation(&locations, seen, NameLocation{FilePath: result.FilePath, Line: result.Line, Kind: result.Kind})

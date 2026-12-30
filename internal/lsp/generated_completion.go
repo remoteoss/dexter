@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/remoteoss/dexter/internal/beam"
+	"github.com/remoteoss/dexter/internal/parser"
 	"github.com/remoteoss/dexter/internal/store"
 	"github.com/remoteoss/dexter/internal/treesitter"
 	"go.lsp.dev/protocol"
@@ -622,6 +623,10 @@ func (s *Server) cacheGeneratedMiss(module string) {
 // being sorted by name, so the matches form one contiguous range found by binary
 // search rather than a full scan.
 func (s *Server) addGeneratedFunctionCompletions(module, beamPath, prefix string, seen map[string]bool, items *[]protocol.CompletionItem, inPipe, useSnippets bool) {
+	s.addFilteredGeneratedCompletions(module, beamPath, parser.ImportOptions{}, prefix, seen, items, inPipe, useSnippets)
+}
+
+func (s *Server) addFilteredGeneratedCompletions(module, beamPath string, filter parser.ImportOptions, prefix string, seen map[string]bool, items *[]protocol.CompletionItem, inPipe, useSnippets bool) {
 	functions := s.generatedFunctionsFor(module, beamPath)
 	if len(functions) == 0 {
 		return
@@ -631,6 +636,9 @@ func (s *Server) addGeneratedFunctionCompletions(module, beamPath, prefix string
 	for _, function := range functions[start:] {
 		if !strings.HasPrefix(function.Name, prefix) {
 			break
+		}
+		if !filter.AllowsKind(function.Kind) || !filter.Allows(function.Name, function.Arity) {
+			continue
 		}
 		key := funcKey(function.Name, function.Arity)
 		if seen[key] {

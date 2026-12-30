@@ -285,6 +285,35 @@ defmodule MyApp.Worker do
     import SharedLib.Two
     "hello"
   ) <> "!" |> decorate()
+  def wrapped(), do: (
+    import SharedLib.One, only: []
+    import SharedLib.Two
+    alias SharedLib.Two, as: Tools
+    decorate(1)
+  ) |> (decorate())
+    |> ((decorate))
+    |> ((Tools.pair(Tools.decorate(2))))
+    |> (&decorate/1).()
+    |> (&Tools.pair/2).(Tools.decorate(3))
+    |> (&pair(&1, decorate(4))).()
+  def receiver(), do: (
+    import SharedLib.One, only: []
+    import SharedLib.Two
+    decorate(1)
+  ) |> ((wrap(decorate(2)))).()
+    |> (fn x -> decorate(x) end).()
+  defp wrap(y), do: fn x -> {x, y} end
+  def interpolated(), do: (
+    import SharedLib.One, only: []
+    import SharedLib.Two
+    alias SharedLib.Two, as: Tools
+    decorate(1)
+  ) |> (fn x ->
+    alias SharedLib.Two, as: Local
+    {"#{inspect(decorate(x))}",
+     "#{inspect(Tools.decorate(x))}",
+     Local.decorate(x)}
+  end).()
 end
 `
 	const checks = `
@@ -293,15 +322,22 @@ true = MyApp.Worker.compare()
 {:one, {:two, 1}, {:two, 2}} = MyApp.Worker.qualified()
 {:two, 1, 2} = MyApp.Worker.direct()
 {:one, "hello!"} = MyApp.Worker.join()
+first = {:one, {:one, {:two, 1}}}
+second = {:one, {:one, first, {:two, 2}}}
+{:one, {:one, ^second, {:two, 3}}, {:one, 4}} = MyApp.Worker.wrapped()
+{:one, {{:two, 1}, {:one, 2}}} = MyApp.Worker.receiver()
+text = inspect({:one, {:two, 1}})
+{^text, ^text, {:two, {:two, 1}}} = MyApp.Worker.interpolated()
 `
 	for _, tc := range []struct {
 		name  string
 		lines []int
 	}{
-		{"decorate", []int{2, 32}},
-		{"decorate", []int{6, 15, 16, 17, 21, 22, 25, 26}},
-		{"pair", []int{3, 16, 17, 26}},
+		{"decorate", []int{2, 32, 38, 39, 41, 43, 48, 49, 58, 59}},
+		{"decorate", []int{6, 15, 16, 17, 21, 22, 25, 26, 37, 40, 42, 47, 55, 60}},
+		{"pair", []int{3, 16, 17, 26, 40, 42, 43}},
 		{"pair", []int{7, 27}},
+		{"wrap", []int{50, 48}},
 	} {
 		t.Run(fmt.Sprintf("%s_%d", tc.name, tc.lines[0]), func(t *testing.T) {
 			renamed := checkNavigation(t, src, tc.name, tc.lines)

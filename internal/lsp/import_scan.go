@@ -16,6 +16,7 @@ type scopedImport struct {
 	start, limit    int                // byte interval [start, limit), zero limit means still open
 	targets         parser.PipeTargets // pipe targets resolved in the outer scope
 	pos             int
+	use             *UseCall             // recorded in the same lexical frame as an import
 	opts            parser.ImportOptions // written options and positions, for edits
 	filter          parser.ImportOptions // effective selection, including earlier imports
 }
@@ -27,7 +28,7 @@ func (imp *scopedImport) inScope(offset int) bool {
 // A zero limit reads the whole file. A cursor query only needs its prefix.
 func scopedImports(src []byte, tokens []parser.Token, limit int) []scopedImport {
 	// Most files have no imports. Skip the binding walk in that case.
-	if !bytes.Contains(src, []byte("import")) {
+	if !bytes.Contains(src, []byte("import")) && !bytes.Contains(src, []byte("use")) {
 		return nil
 	}
 	var imports []scopedImport
@@ -35,31 +36,72 @@ func scopedImports(src []byte, tokens []parser.Token, limit int) []scopedImport 
 	return imports
 }
 
+type quotedDefs struct {
+	module, path string
+	defs         map[string][]inlineDef
+}
+
 func (s *Server) boundImports(tf *TokenizedFile, limit int, aliases map[string]string) []scopedImport {
-	imports := scopedImports(tf.source, tf.tokens, limit)
-	for i := range imports {
-		imp := &imports[i]
-		if imp.module == imp.written && (aliases == nil || resolveModule(imp.written, aliases) != imp.written) {
-			// Only a use before this token can supply a missing alias.
-			uses := tf.usesVisibleAt(nil, imp.line)
-			uses = slices.DeleteFunc(uses, func(use UseCall) bool { return use.token >= imp.pos })
+	imports, _ := s.bindings(tf, limit, -1, aliases)
+	return imports
+}
+
+// bindings expands each use at its directive. The expansion inherits the
+// same lifetime as a written import, including pipe targets and siblings.
+// A negative offset asks for all the intervals, for references and rename.
+func (s *Server) bindings(tf *TokenizedFile, limit, offset int, aliases map[string]string) ([]scopedImport, []quotedDefs) {
+	directives := scopedImports(tf.source, tf.tokens, limit)
+	var expansion useExpansion
+	for i, imp := range directives {
+		if imp.use != nil {
+			if expansion.imports == nil {
+				expansion.imports = make([]scopedImport, i, len(directives))
+				copy(expansion.imports, directives[:i])
+			}
+			if offset >= 0 && !imp.inScope(offset) {
+				continue
+			}
+			uc := imp.use
+			expansion.expand(s, imp, uc.Module, uc.dispatchAtom(), uc.Opts, map[string]bool{})
+			continue
+		}
+		if imp.module == imp.written && (aliases == nil || resolveModule(imp.written, aliases) != imp.written) && expansion.imports != nil {
+			// Only an earlier, visible use can supply an alias for this name.
+			var uses []UseCall
+			for _, d := range directives[:i] {
+				if d.use != nil && d.inScope(imp.start) {
+					uses = append(uses, *d.use)
+				}
+			}
 			if len(uses) > 0 {
 				atImport := extractAliasesFromTokens(tf.source, tf.tokens[:imp.pos], imp.line-1)
-				for j := range uses {
-					uses[j].Module = resolveModule(uses[j].Module, atImport)
-				}
 				s.mergeAliasesFromUseCalls(uses, atImport)
 				imp.module = resolveModule(imp.written, atImport)
 			}
 		}
 		imp.filter = imp.opts
-		if imp.opts.Kind == "except" {
+		if expansion.imports == nil {
+			directives[i] = imp
+		} else {
+			expansion.imports = append(expansion.imports, imp)
+		}
+	}
+	if expansion.imports == nil {
+		expansion.imports = directives
+	}
+	applyImportFilters(expansion.imports)
+	return expansion.imports, expansion.inline
+}
+
+func applyImportFilters(imports []scopedImport) {
+	for i := range imports {
+		imp := &imports[i]
+		if imp.filter.Kind == "except" {
 			if previous := lastImport(imports[:i], imp.module, imp.start); previous != nil {
-				imp.filter = imp.opts.After(previous.filter)
+				imp.filter = imp.filter.After(previous.filter)
 			}
 		}
 	}
-	return imports
 }
 
 func lastImport(imports []scopedImport, module string, offset int) *scopedImport {
@@ -71,8 +113,12 @@ func lastImport(imports []scopedImport, module string, offset int) *scopedImport
 	return nil
 }
 
-func (s *Server) importsFor(tf *TokenizedFile, name string, arity, line, offset int, aliases map[string]string) []scopedImport {
-	imports := s.boundImports(tf, line+1, aliases)
+func (s *Server) visibleImports(tf *TokenizedFile, line, offset int, aliases map[string]string) ([]scopedImport, []quotedDefs) {
+	imports, inline := s.bindings(tf, line+1, offset, aliases)
+	return activeImports(imports, offset), inline
+}
+
+func activeImports(imports []scopedImport, offset int) []scopedImport {
 	seen := make(map[string]bool)
 	start := len(imports)
 	for _, imp := range slices.Backward(imports) {
@@ -80,12 +126,19 @@ func (s *Server) importsFor(tf *TokenizedFile, name string, arity, line, offset 
 			continue
 		}
 		seen[imp.module] = true
-		if imp.filter.Allows(name, arity) {
-			start--
-			imports[start] = imp
-		}
+		start--
+		imports[start] = imp
 	}
 	return imports[start:]
+}
+
+func (s *Server) importsFor(tf *TokenizedFile, name string, arity, line, offset int, aliases map[string]string) []scopedImport {
+	imports, _ := s.visibleImports(tf, line, offset, aliases)
+	return slices.DeleteFunc(imports, func(imp scopedImport) bool { return !imp.filter.Allows(name, arity) })
+}
+
+func hasKernelImport(imports []scopedImport) bool {
+	return slices.ContainsFunc(imports, func(imp scopedImport) bool { return imp.module == "Kernel" })
 }
 
 // Keep each occurrence. Two calls of the same arity can straddle an import.

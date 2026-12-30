@@ -86,7 +86,7 @@ jobs:
         run: go test ./internal/parser/ -run 'TestCallArity_MatchesElixir' -v -timeout 600s
 
       - name: Check navigation, rename, call hierarchy and provider scope in Elixir
-        run: go test ./internal/lsp/ -run '^Test(NavigationVariations|Using_DeclarationBoundaries|CallHierarchy.*)$' -v -timeout 600s
+        run: go test ./internal/lsp/ -run '^Test(NavigationVariations|Using_DeclarationBoundaries|ImportBinding.*|CallHierarchy.*)$' -v -timeout 600s
 
   lint:
     runs-on: ubuntu-latest

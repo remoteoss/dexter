@@ -281,6 +281,14 @@ func isFunctionNameIn(node, parent, grandparent *tree_sitter.Node, src []byte) b
 		return false
 	}
 
+	// A bare pipe target calls a function even when a variable has
+	// the same name. Parenthesized targets add single-expression blocks.
+	if parent.Kind() == "block" {
+		for parent != nil && parent.Kind() == "block" && parent.NamedChildCount() == 1 {
+			node, parent = parent, parent.Parent()
+		}
+		return isPipeTarget(node, parent, src)
+	}
 	switch parent.Kind() {
 	case "call":
 		// Direct function call: identifier is the first child of a `call`
@@ -301,6 +309,9 @@ func isFunctionNameIn(node, parent, grandparent *tree_sitter.Node, src []byte) b
 			}
 		}
 	case "binary_operator":
+		if isPipeTarget(node, parent, src) {
+			return true
+		}
 		// Local capture: `&foo/1` is unary_operator(&, binary_operator(foo / 1)).
 		if grandparent != nil && isUnaryOp(grandparent, src, '&') && parent.ChildCount() >= 3 &&
 			parent.Child(0).StartByte() == node.StartByte() && parent.Child(1).Utf8Text(src) == "/" &&
@@ -310,6 +321,18 @@ func isFunctionNameIn(node, parent, grandparent *tree_sitter.Node, src []byte) b
 	}
 
 	return false
+}
+
+func isPipeTarget(node, parent *tree_sitter.Node, src []byte) bool {
+	if parent == nil || parent.Kind() != "binary_operator" {
+		return false
+	}
+	right := parent.ChildByFieldName("right")
+	if right == nil || right.StartByte() != node.StartByte() {
+		return false
+	}
+	op := parent.ChildByFieldName("operator")
+	return op != nil && op.Utf8Text(src) == "|>"
 }
 
 // isVariableIdentIn reports whether an identifier with the variable's name is
