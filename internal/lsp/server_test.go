@@ -3164,7 +3164,7 @@ end
 	server.docs.Set(bothURI, bothSrc)
 	tf := NewTokenizedFile(bothSrc)
 	aliases := tf.ExtractAliasesInScope(5)
-	if got := server.resolveBareFunctionModule(bothPath, bothSrc, tf, 5, 6, "injected_action", aliases); got != "SharedLib.SecondWorker" {
+	if got, _ := server.resolveBareFunctionModule(bothPath, tf, 5, 6, "injected_action", aliases); got != "SharedLib.SecondWorker" {
 		t.Fatalf("later use should win resolution: got %q", got)
 	}
 

@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -393,6 +394,19 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 		}
 		slices.Sort(cols)
 		cols = slices.Compact(cols)
+	}
+	// A line can hold both an export and a definition injected by
+	// its macro. A qualified call may also share it with a quoted call.
+	if site.bareOK && len(cols) > 0 && site.module != "" {
+		sf.ensureTokens()
+		cols = slices.DeleteFunc(cols, func(col int) bool {
+			offset := sf.lineStarts[site.line-1] + col
+			if _, qualified := sf.qualifierBefore(site.line, lineText, col); qualified {
+				return false
+			}
+			arity, _, _ := sf.arityAt(offset)
+			return len(sf.quotes.local(s, sf.tf, site.module, offset).lookup(token, arity)) > 0
+		})
 	}
 	if len(cols) > 0 && (site.kind == siteSpec || site.kind == siteTypespec || site.kind == "typespec") {
 		// A type of the function's name is not the function: in a
@@ -787,8 +801,16 @@ func selfCallLines(p *parsedSource, name string) []int {
 type quoteSpans []parser.Span
 
 func (q *quoteSpans) contains(src []byte, tokens []parser.Token, offset int) bool {
+	_, ok := q.at(src, tokens, offset)
+	return ok
+}
+
+func (q *quoteSpans) at(src []byte, tokens []parser.Token, offset int) (parser.Span, bool) {
 	if *q == nil {
 		*q = quoteSpans{}
+		if !bytes.Contains(src, []byte("quote")) {
+			return parser.Span{}, false
+		}
 		w := parser.NewTokenWalker(src, tokens)
 		for w.More() {
 			i := w.Pos()
@@ -805,7 +827,10 @@ func (q *quoteSpans) contains(src []byte, tokens []parser.Token, offset int) boo
 	}
 	spans := *q
 	i := sort.Search(len(spans), func(i int) bool { return spans[i].End > offset })
-	return i < len(spans) && spans[i].Start <= offset
+	if i == len(spans) || spans[i].Start > offset {
+		return parser.Span{}, false
+	}
+	return spans[i], true
 }
 
 // hasImplBefore reports whether the attributes right above line (1-based)

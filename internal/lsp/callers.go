@@ -13,6 +13,7 @@ import (
 
 	"github.com/remoteoss/dexter/internal/beam"
 	"github.com/remoteoss/dexter/internal/parser"
+	"github.com/remoteoss/dexter/internal/store"
 )
 
 // Caller is the code that holds a reference: a function, or, for a reference
@@ -379,11 +380,16 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 		// A function that a `use` injects: its def in the quote.
 		defs = s.lookupThroughUseOf(module, function)
 	}
+	return s.calleesFrom(module, function, arity, defs)
+}
+
+func (s *Server) calleesFrom(module, function string, arity int, defs []store.LookupResult) ([]Callee, error) {
 	if len(defs) == 0 {
 		return nil, nil
 	}
 	var order []callTarget
 	var exports map[callTarget][]beam.Function
+	var quoted map[callTarget][]store.LookupResult
 	lines := make(map[callTarget][]int)
 	add := func(k callTarget, line int) {
 		prev := lines[k]
@@ -482,7 +488,17 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 				call := callTarget{"", name, a}
 				mod, ok := resolved[call]
 				if !ok {
-					mod, _ = s.resolveBareFunctionModuleWithOrigin(d.FilePath, tf, tok.Line-1, tok.Start, name, fi.aliases, a)
+					var inline []store.LookupResult
+					mod, inline = s.resolveBareFunctionModuleWithOrigin(d.FilePath, tf, tok.Line-1, tok.Start, name, fi.aliases, a)
+					if len(inline) > 0 {
+						// The consumer owns the injected function. A qualified
+						// call to the injector's own export is a separate edge.
+						mod = module
+						if quoted == nil {
+							quoted = make(map[callTarget][]store.LookupResult)
+						}
+						quoted[callTarget{mod, name, a}] = inline
+					}
 					// A macro can generate local helpers with computed names.
 					// Use the consumer BEAM only after source resolution fails.
 					if mod == "" {
@@ -512,13 +528,16 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 	for _, k := range order {
 		opts := NameLookupOptions{ExcludeStdlib: true, Kind: NameKindCallable, CallArity: k.arity, HasArity: k.arity >= 0}
 		var locs []NameLocation
-		if fns := exports[k]; len(fns) > 0 {
+		if rows := quoted[k]; len(rows) > 0 {
+			locs = s.lookupLocations(rows, opts.ExcludeStdlib)
+		} else if fns := exports[k]; len(fns) > 0 {
 			results, err := s.generatedNameResults(k.module, fns, opts)
 			if err != nil {
 				continue
 			}
 			locs = s.lookupLocations(results, opts.ExcludeStdlib)
 		} else {
+			var err error
 			locs, err = s.LookupName(k.module, k.function, opts)
 			if err != nil {
 				continue

@@ -2,6 +2,8 @@ package lsp
 
 import (
 	"context"
+	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -33,39 +35,143 @@ func TestImportBindingFeatures(t *testing.T) {
 				f := bbFile{"lib/test.ex", "defmodule MyApp.Worker do\n  " + bindings + "\n  def run(), do: decorate(1)\nend\n"}
 				s, close := bbServer(t, pa, pb, pc, f)
 				defer close()
-				uri := bbOpen(t, s, f)
-				l, c := position(t, f.src, "def run(), do: decorate(1)", "decorate")
-				defs := bbLines(definitionAt(t, s, uri, l, c), s.projectRoot)
-				out, err := s.CalleesOf("MyApp.Worker", "run")
-				if err != nil {
-					t.Fatal(err)
-				}
-				var complete, signature string
-				s.docs.Set(uri, strings.Replace(f.src, "decorate(1)", "decor", 1))
-				for _, item := range completionAt(t, s, uri, l, c+5) {
-					if strings.HasPrefix(item.Label, "decorate") {
-						complete += item.Detail
-					}
-				}
-				s.docs.Set(uri, f.src)
-				sig, err := s.SignatureHelp(context.Background(), &protocol.SignatureHelpParams{
-					TextDocumentPositionParams: protocol.TextDocumentPositionParams{
-						TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(uri)},
-						Position:     protocol.Position{Line: l, Character: c + uint32(len("decorate("))},
-					},
-				})
-				if err != nil {
-					t.Fatal(err)
-				}
-				if sig != nil && len(sig.Signatures) > 0 {
-					signature = sig.Signatures[0].Label
-				}
-
-				if len(defs) != 1 || !bbHas(defs, "lib/two.ex:2") || len(out) != 1 || out[0].Module != "SharedLib.Two" || complete != "SharedLib.Two (def)" || signature != "decorate(expected)" {
-					t.Errorf("want only SharedLib.Two.decorate(expected), got definition=%v outgoing=%v completion=%q signature=%q", defs, out, complete, signature)
-				}
+				checkImportedFeatures(t, s, f, "SharedLib.Two", "lib/two.ex:2", "SharedLib.Two (def)")
 			})
 		}
+	}
+}
+
+func checkImportedFeatures(t *testing.T, s *Server, f bbFile, provider, location, detail string) {
+	t.Helper()
+	uri := bbOpen(t, s, f)
+	l, c := position(t, f.src, "def run(), do: decorate(1)", "decorate")
+	defs := bbLines(definitionAt(t, s, uri, l, c), s.projectRoot)
+	if hover := hoverAt(t, s, uri, l, c); hover == nil || !strings.Contains(hover.Contents.Value, "decorate(expected)") {
+		t.Errorf("want hover for decorate(expected), got %v", hover)
+	}
+	refs := bbLines(referencesAt(t, s, uri, l, c), s.projectRoot)
+	if want := fmt.Sprintf("%s:%d", f.rel, l+1); !bbHas(refs, want) {
+		t.Errorf("references %v missing %s", refs, want)
+	}
+	out, err := s.CalleesOf("MyApp.Worker", "run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) == 1 {
+		path, _ := filepath.Rel(s.projectRoot, out[0].FilePath)
+		if got := fmt.Sprintf("%s:%d", path, out[0].Line); got != location {
+			t.Errorf("outgoing location = %s, want %s", got, location)
+		}
+	}
+	var complete, signature string
+	s.docs.Set(uri, strings.Replace(f.src, "decorate(1)", "decor", 1))
+	for _, item := range completionAt(t, s, uri, l, c+5) {
+		if strings.HasPrefix(item.Label, "decorate") {
+			complete += item.Detail
+		}
+	}
+	s.docs.Set(uri, f.src)
+	sig, err := s.SignatureHelp(context.Background(), &protocol.SignatureHelpParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(uri)},
+			Position:     protocol.Position{Line: l, Character: c + uint32(len("decorate("))},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sig != nil && len(sig.Signatures) > 0 {
+		signature = sig.Signatures[0].Label
+	}
+
+	if len(defs) != 1 || !bbHas(defs, location) || len(out) != 1 || out[0].Module != provider || complete != detail || signature != "decorate(expected)" {
+		t.Errorf("want only %s.decorate(expected), got definition=%v outgoing=%v completion=%q signature=%q", provider, defs, out, complete, signature)
+	}
+}
+
+// The injector's excluded export and the consumer's injected definition
+// have the same name and arity but live on different lines.
+func TestImportBindingQuotedLocation(t *testing.T) {
+	base := bbFile{"lib/base.ex", `defmodule SharedLib.Base do
+  def decorate(excluded), do: {:other, excluded}
+  defmacro __using__(_) do
+    quote do
+      import unquote(__MODULE__), only: []
+      def decorate(expected), do: expected
+    end
+  end
+end
+`}
+	worker := bbFile{"lib/worker.ex", `defmodule MyApp.Worker do
+  use SharedLib.Base
+  def run(), do: decorate(1)
+  def both(), do: {decorate(1), SharedLib.Base.decorate(2)}
+  def other(), do: SharedLib.Base.decorate(3)
+end
+`}
+	s, cleanup := bbServer(t, base, worker)
+	defer cleanup()
+	checkImportedFeatures(t, s, worker, "MyApp.Worker", "lib/base.ex:6", "def")
+	if out, err := s.CalleesOf("MyApp.Worker", "both"); err != nil || len(out) != 2 || out[0].Line == out[1].Line {
+		t.Errorf("distinct local and qualified calls: %+v, %v", out, err)
+	}
+	if refs := bbLines(referencesAt(t, s, bbOpen(t, s, base), 1, 6), s.projectRoot); len(refs) != 2 || !bbHas(refs, "lib/worker.ex:4") || !bbHas(refs, "lib/worker.ex:5") {
+		t.Errorf("export references = %v", refs)
+	}
+	for _, cursor := range []struct {
+		file bbFile
+		text string
+	}{{base, "def decorate(expected)"}, {worker, "def run(), do: decorate(1)"}, {worker, "def both(), do: {decorate(1)"}} {
+		uri := bbOpen(t, s, cursor.file)
+		l, c := position(t, cursor.file.src, cursor.text, "decorate")
+		if got := bbLines(definitionAt(t, s, uri, l, c), s.projectRoot); len(got) != 1 || got[0] != "lib/base.ex:6" {
+			t.Errorf("quoted definition = %v", got)
+		}
+		refs := bbLines(referencesAt(t, s, uri, l, c), s.projectRoot)
+		if len(refs) != 2 || !bbHas(refs, "lib/worker.ex:3") || !bbHas(refs, "lib/worker.ex:4") {
+			t.Errorf("quoted references = %v", refs)
+		}
+		pos := protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(uri)},
+			Position:     protocol.Position{Line: l, Character: c},
+		}
+		items, err := s.PrepareCallHierarchy(context.Background(), &protocol.CallHierarchyPrepareParams{TextDocumentPositionParams: pos})
+		if err != nil || len(items) != 1 || items[0].Range.Start.Line != 5 {
+			t.Errorf("quoted hierarchy = %v, %v", items, err)
+		} else if calls, err := s.IncomingCalls(context.Background(), &protocol.CallHierarchyIncomingCallsParams{Item: items[0]}); err != nil || len(calls) != 2 || calls[0].From.Name == "MyApp.Worker.other/0" || calls[1].From.Name == "MyApp.Worker.other/0" {
+			t.Errorf("quoted callers = %v, %v", calls, err)
+		}
+		if r := prepareRenameAt(t, s, uri, l, c); r != nil {
+			t.Errorf("unsafe rename offered at %v", r)
+		}
+		if edit, _ := s.RenameEdit(context.Background(), &protocol.RenameParams{TextDocumentPositionParams: pos, NewName: "execute"}); edit != nil {
+			t.Errorf("quoted rename edited the exported function: %v", edit)
+		}
+	}
+	checkElixir(t, base.src+worker.src+"1 = MyApp.Worker.run()\n{1, {:other, 2}} = MyApp.Worker.both()\n")
+}
+
+// Elixir rejects unresolved import conflicts. During editing use the same
+// fallback order everywhere, including when one declaration is quoted.
+func TestImportBindingPrecedence(t *testing.T) {
+	one := bbFile{"lib/one.ex", "defmodule SharedLib.One do\n def decorate(earlier), do: earlier\nend\n"}
+	two := bbFile{"lib/two.ex", "defmodule SharedLib.Two do\n def decorate(expected), do: expected\nend\n"}
+	for _, tc := range []struct{ label, quote, extra, provider, path, detail string }{
+		{"nested", "import SharedLib.One\n      import SharedLib.Two", "", "SharedLib.Two", "lib/two.ex:2", "SharedLib.Two (def)"},
+		{"later", "import SharedLib.One", "  import SharedLib.Two\n", "SharedLib.Two", "lib/two.ex:2", "SharedLib.Two (def)"},
+		{"inline", "import SharedLib.One\n      def decorate(expected), do: expected", "", "MyApp.Worker", "lib/base.ex:5", "def"},
+		{"filtered", "import SharedLib.One, only: []\n      def decorate(expected), do: expected", "", "MyApp.Worker", "lib/base.ex:5", "def"},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			base := bbFile{"lib/base.ex", "defmodule SharedLib.Base do\n  defmacro __using__(_) do\n    quote do\n      " + tc.quote + "\n    end\n  end\nend\n"}
+			worker := bbFile{"lib/worker.ex", "defmodule MyApp.Worker do\n  use SharedLib.Base\n" + tc.extra + "  def run(), do: decorate(1)\nend\n"}
+			s, cleanup := bbServer(t, one, two, base, worker)
+			defer cleanup()
+			checkImportedFeatures(t, s, worker, tc.provider, tc.path, tc.detail)
+			if tc.label == "filtered" {
+				checkElixir(t, one.src+base.src+worker.src+"1 = MyApp.Worker.run()\n")
+			}
+		})
 	}
 }
 
@@ -439,4 +545,53 @@ end
 			t.Errorf("%s refs=%+v err=%v", module, got, err)
 		}
 	}
+}
+
+func TestImportBindingQuotedCalls(t *testing.T) {
+	const src = `defmodule SharedLib.Base do
+  def decorate(excluded), do: {:other, excluded}
+  defmacro __using__(_) do
+    quote do
+      import unquote(__MODULE__), only: []
+      def(decorate(expected), do: expected)
+      def extra(), do: {decorate(2), unquote(decorate(3))}
+    end
+  end
+end
+defmodule MyApp.Worker do
+  def run(), do: decorate(1)
+  use SharedLib.Base
+  def other(), do: SharedLib.Base.decorate(3)
+end
+`
+	const checks = "1 = MyApp.Worker.run()\n{2, {:other, 3}} = MyApp.Worker.extra()\n{:other, 3} = MyApp.Worker.other()\n"
+	f := bbFile{"lib/worker.ex", src}
+	s, cleanup := bbServer(t, f)
+	defer cleanup()
+	uri := bbOpen(t, s, f)
+	for _, marker := range []string{"decorate(expected)", "decorate(2)", "decorate(1)"} {
+		l, c := position(t, src, marker, "decorate")
+		defs := bbLines(definitionAt(t, s, uri, l, c), s.projectRoot)
+		refs := bbLines(referencesAt(t, s, uri, l, c), s.projectRoot)
+		if len(defs) != 1 || defs[0] != "lib/worker.ex:6" || len(refs) != 2 || !bbHas(refs, "lib/worker.ex:7") || !bbHas(refs, "lib/worker.ex:12") {
+			t.Errorf("%s: definitions %v, references %v", marker, defs, refs)
+		}
+		if marker == "decorate(2)" {
+			sig, err := s.SignatureHelp(context.Background(), &protocol.SignatureHelpParams{
+				TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+					TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(uri)},
+					Position:     protocol.Position{Line: l, Character: c + uint32(len("decorate("))},
+				},
+			})
+			if err != nil || sig == nil || len(sig.Signatures) == 0 || sig.Signatures[0].Label != "decorate(expected)" {
+				t.Errorf("quoted signature = %v, %v", sig, err)
+			}
+		}
+		if prepareRenameAt(t, s, uri, l, c) != nil {
+			t.Errorf("%s offered an unsafe rename", marker)
+		}
+	}
+	renamed := checkNavigationSites(t, src, "decorate", navigationSites{lines: []int{2, 7, 14}, lastOnLines: []int{7}})
+	checkElixir(t, src+checks)
+	checkElixir(t, renamed+checks)
 }

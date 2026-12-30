@@ -73,6 +73,7 @@ type NameReferenceOptions struct {
 	HasArity bool
 	// arities is the arity set of the function, once ReferenceNames read it.
 	arities map[int]bool
+	quoted  []store.LookupResult // The selected quote, distinct from the injector's own exports.
 }
 
 // LookupName resolves a canonical module/function name through the same
@@ -249,6 +250,9 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if len(opts.quoted) > 0 {
+		return s.quotedReferences(ctx, module, function, opts)
 	}
 	injectors := append([]string(nil), opts.InjectorModules...)
 	var injectorCh chan []string

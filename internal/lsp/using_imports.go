@@ -1,7 +1,9 @@
 package lsp
 
 import (
+	"context"
 	"slices"
+	"sort"
 
 	"github.com/remoteoss/dexter/internal/parser"
 	"github.com/remoteoss/dexter/internal/store"
@@ -124,8 +126,46 @@ func (e *useExpansion) expand(s *Server, scope scopedImport, module, which strin
 	}
 	expandTo(len(body.transCalls), len(body.optBindings))
 	if len(body.inlineDefs) > 0 {
-		e.inline = append(e.inline, quotedDefs{module, entry.filePath, body.inlineDefs})
+		e.inline = append(e.inline, quotedDefs{module: module, path: entry.filePath, defs: body.inlineDefs})
 	}
+}
+
+type bindingMatch struct {
+	module   string
+	rows     []store.LookupResult
+	quoted   bool
+	fallback string // an allowed head at another arity, for incomplete calls
+}
+
+// A definition injected into the consumer is local to it. Check these
+// before the imported heads, in the same order completion uses.
+func (e useExpansion) lookup(s *Server, name string, arity int, follow bool) bindingMatch {
+	for _, q := range e.inline {
+		if rows := q.lookup(name, arity); len(rows) > 0 {
+			return bindingMatch{module: q.module, rows: rows, quoted: true}
+		}
+	}
+	var fallback string
+	for _, imp := range e.imports {
+		if !imp.filter.Allows(name, arity) {
+			continue
+		}
+		rows := s.lookupImport(imp.module, name, imp.filter, -1, follow)
+		if len(rows) == 0 {
+			continue
+		}
+		if arity >= 0 {
+			rows = slices.DeleteFunc(rows, func(r store.LookupResult) bool { return r.Arity != arity })
+			if len(rows) == 0 {
+				if fallback == "" {
+					fallback = imp.module
+				}
+				continue
+			}
+		}
+		return bindingMatch{module: imp.module, rows: rows}
+	}
+	return bindingMatch{fallback: fallback}
 }
 
 func (s *Server) lookupImport(module, name string, filter parser.ImportOptions, arity int, follow bool) []store.LookupResult {
@@ -230,8 +270,8 @@ func (m *usingMatcher) filter(injector string, refs []store.ReferenceResult) []s
 		if static && !m.direct[r.FilePath] || len(m.defs) == 0 {
 			ok, known := matched[r.Arity]
 			if !known {
-				provider, _ := m.s.lookupUsing(injector, m.name, "", nil, map[string]bool{}, r.Arity, false)
-				ok = provider == m.module
+				match := m.s.lookupUsing(injector, m.name, "", nil, map[string]bool{}, r.Arity, false)
+				ok = match.module == m.module && !match.quoted
 				matched[r.Arity] = ok
 			}
 			if !ok {
@@ -256,4 +296,126 @@ func (m *usingMatcher) filter(injector string, refs []store.ReferenceResult) []s
 		}
 	}
 	return out
+}
+
+// The body of quote runs in the consumer. An unquote expression still
+// runs in the injector. Use the same boundaries for cursor and edit sites.
+func (q *quoteSpans) local(s *Server, tf *TokenizedFile, module string, offset int) quotedDefs {
+	span, ok := q.at(tf.source, tf.tokens, offset)
+	if !ok {
+		return quotedDefs{}
+	}
+	entry := s.cachedUsing(module)
+	if entry == nil {
+		return quotedDefs{}
+	}
+	if insideUnquote(tf, span.Start, offset) {
+		return quotedDefs{}
+	}
+	first := sort.SearchInts(tf.lineStarts, span.Start+1)
+	last := sort.SearchInts(tf.lineStarts, span.End)
+	for _, body := range entry.bodies() {
+		for _, defs := range body.inlineDefs {
+			for _, d := range defs {
+				if d.line >= first && d.line <= last {
+					return quotedDefs{module: module, path: entry.filePath, defs: body.inlineDefs}
+				}
+			}
+		}
+	}
+	return quotedDefs{}
+}
+
+func insideUnquote(tf *TokenizedFile, start, offset int) bool {
+	w := parser.NewTokenWalker(tf.source, tf.tokens)
+	w.SetPos(parser.TokenAtOffset(tf.tokens, start))
+	for w.Pos() >= 0 && w.More() && w.Current().Start < offset {
+		unquote := w.CurrentKind() == parser.TokIdent && (w.CurrentText() == "unquote" || w.CurrentText() == "unquote_splicing")
+		w.Advance()
+		if !unquote || !w.More() || w.CurrentKind() != parser.TokOpenParen {
+			continue
+		}
+		if end := matchingBracket(tf.tokens, tf.n, w.Pos()); end >= 0 {
+			if tf.tokens[end].End > offset {
+				return true
+			}
+			w.AdvanceTo(end + 1)
+		}
+	}
+	return false
+}
+
+// A declaration inside a quote is absent from the index. Match the line
+// as well as the name to distinguish it from the injector's own export.
+func (s *Server) quotedDeclaration(module, name, path string, line, arity int) []store.LookupResult {
+	entry := s.cachedUsing(module)
+	if entry == nil || entry.filePath != path {
+		return nil
+	}
+	for _, body := range entry.bodies() {
+		for _, d := range body.inlineDefs[name] {
+			if d.line == line {
+				q := quotedDefs{module: module, path: path, defs: body.inlineDefs}
+				return q.lookup(name, arity)
+			}
+		}
+	}
+	return nil
+}
+
+// Bare calls of an injected definition are recorded under the use that
+// supplied it. Only the selected quote identifies the right declaration
+// when two dispatch branches or a public export share the name.
+func (s *Server) quotedReferences(ctx context.Context, module, name string, opts NameReferenceOptions) ([]NameLocation, error) {
+	var out []NameLocation
+	seen := make(map[nameLocationKey]struct{})
+	if opts.IncludeDeclaration {
+		for _, loc := range s.lookupLocations(opts.quoted, opts.ExcludeStdlib) {
+			loc.IsDeclaration = true
+			appendNameLocation(&out, seen, loc)
+		}
+	}
+	// The same file can use several injectors, or call the same name
+	// repeatedly. Walk it once and check each call against the chosen quote.
+	scanned := make(map[string]bool)
+	injectors := closeOverUsingChain(s.loadUsingEntries(), []string{module}, map[string]bool{module: true})
+	for _, injector := range injectors {
+		// A function may be called before the use, when the index has
+		// no bare call candidate yet. The use itself always has a row.
+		refs, err := s.store.LookupReferences(injector, "")
+		if err != nil {
+			return nil, err
+		}
+		if injector == module {
+			refs = append(refs, store.ReferenceResult{FilePath: opts.quoted[0].FilePath, Kind: "use"})
+		}
+		for _, ref := range refs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			path := ref.FilePath
+			if ref.Kind != "use" || scanned[path] {
+				continue
+			}
+			scanned[path] = true
+			if opts.ExcludeStdlib && s.isStdlibPath(path) {
+				continue
+			}
+			text, _, ok := s.readFileText(path)
+			if !ok || !mayHoldImportSite(text, name) {
+				continue
+			}
+			tf := NewTokenizedFile(text)
+			walkBareCalls(tf.source, tf.tokens, tf.interp, tf.interpSpans, name, true, func(tok parser.Token, arity int) {
+				if opts.HasArity && arity >= 0 && arity != opts.Arity {
+					return
+				}
+				_, rows := s.resolveBareFunctionModuleWithOrigin(path, tf, tok.Line-1, tok.Start, name, nil, arity)
+				if len(rows) > 0 && rows[0].FilePath == opts.quoted[0].FilePath && rows[0].Line == opts.quoted[0].Line {
+					appendNameLocation(&out, seen, NameLocation{FilePath: path, Line: tok.Line, Kind: "call"})
+				}
+			})
+		}
+	}
+	return out, nil
 }

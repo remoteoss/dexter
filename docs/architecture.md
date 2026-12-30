@@ -117,9 +117,13 @@ When adding a call form, exercise it in `TestCallHierarchyMatchesElixir` in `int
 All navigation features share the same bare-function resolution priority via `resolveBareFunctionModule`:
 
 1. **Enclosing module** — check its callable definitions at the call's arity
-2. **Visible imports** — `readBindings` records each `import` and `use` in its lexical scope. `useExpansion.expand` expands quoted imports at the use site. `visibleImports` applies exclusions and selects the latest import of each module. Completion and signature help use these same bindings.
-3. **Inline definitions** — the selected quotes supply the functions they define. A same-file definition is a fallback for incomplete code.
+2. **Inline definitions** — the selected quotes supply local functions and macros. Outgoing calls retain the source location inside the quote.
+3. **Visible imports** — `readBindings` records each `import` and `use` in its lexical scope. `useExpansion.expand` expands quoted imports at the use site. `visibleImports` applies exclusions and selects the latest import of each module. Completion and signature help use these same bindings.
 4. **Kernel** — implicitly imported unless an explicit directive changes the selection.
+
+Elixir rejects ambiguous calls. While editing, Dexter prefers a quoted local definition over an import and searches imports newest first. If no arity matches, a same-file definition can serve as a fallback for an incomplete call.
+
+A function injected by a module-level `use` can be called earlier in the module. Imports and macros take effect at the directive. A bare call inside the quote can name the injected function, while a call inside `unquote` runs in the injector. Dexter keeps the quote's declaration location so a same-named export of the injector stays separate. The editor declines a rename of the injected definition because an edit by module and name alone can change the injector's export.
 
 For **module references** (e.g. `Foo.bar`), `resolveModuleWithNesting` handles implicit aliases from nested `defmodule` by walking up enclosing parent modules.
 

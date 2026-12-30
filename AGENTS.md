@@ -80,7 +80,7 @@ index again, the next start tells the user that two Dexter versions use the proj
 
 | Area changed | Also check |
 |---|---|
-| `parseUsingBody` / use-chain logic | `useExpansion.expand`, `visibleImports`, `lookupUsing`, `findModulesWhoseUsingImports` |
+| `parseUsingBody` / use-chain logic | `useExpansion.expand`, `visibleImports`, `useExpansion.lookup`, `lookupUsing`, `findModulesWhoseUsingImports` |
 | `resolveBareFunctionModule` | Pass the line for `LookupFunctionInFile` to prefer the enclosing module and the call's byte position to select the visible imports |
 | Rename and references sites (`siteCollector` in `function_sites.go`) | References list the same sites. In `rename_sites.go`, `findFunctionTokenColumns` skips keyword keys, `importCols` records exact columns of imported calls and `only:` and `except:` keys, and sites with `includeKeyword` (`defoverridable`, callbacks) use `findAllTokenColumns`. `tokenArity` must count arity as the parser does (`parser.CallArity`) |
 | Variable scoping (`variables.go`) | Pin operator handling, `with` multi-clause, stab body rebinds |

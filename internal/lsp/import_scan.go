@@ -39,17 +39,21 @@ func scopedImports(src []byte, tokens []parser.Token, limit int) []scopedImport 
 type quotedDefs struct {
 	module, path string
 	defs         map[string][]inlineDef
+	later        bool // injected by a module-level use after the cursor
+}
+
+func (q quotedDefs) visible(d inlineDef) bool {
+	return !q.later || d.kind == "def" || d.kind == "defp" || d.kind == "defdelegate"
 }
 
 func (s *Server) boundImports(tf *TokenizedFile, limit int, aliases map[string]string) []scopedImport {
-	imports, _ := s.bindings(tf, limit, -1, aliases)
-	return imports
+	return s.bindings(tf, limit, -1, aliases).imports
 }
 
 // bindings expands each use at its directive. The expansion inherits the
 // same lifetime as a written import, including pipe targets and siblings.
 // A negative offset asks for all the intervals, for references and rename.
-func (s *Server) bindings(tf *TokenizedFile, limit, offset int, aliases map[string]string) ([]scopedImport, []quotedDefs) {
+func (s *Server) bindings(tf *TokenizedFile, limit, offset int, aliases map[string]string) useExpansion {
 	directives := scopedImports(tf.source, tf.tokens, limit)
 	var expansion useExpansion
 	for i, imp := range directives {
@@ -90,7 +94,7 @@ func (s *Server) bindings(tf *TokenizedFile, limit, offset int, aliases map[stri
 		expansion.imports = directives
 	}
 	applyImportFilters(expansion.imports)
-	return expansion.imports, expansion.inline
+	return expansion
 }
 
 func applyImportFilters(imports []scopedImport) {
@@ -113,12 +117,53 @@ func lastImport(imports []scopedImport, module string, offset int) *scopedImport
 	return nil
 }
 
-func (s *Server) visibleImports(tf *TokenizedFile, line, offset int, aliases map[string]string) ([]scopedImport, []quotedDefs) {
-	imports, inline := s.bindings(tf, line+1, offset, aliases)
-	return activeImports(imports, offset), inline
+// Avoid a second pass over the whole file for ordinary names like user.
+func (tf *TokenizedFile) hasLaterUse(offset int) bool {
+	for offset >= 0 && offset < len(tf.source) {
+		i := bytes.Index(tf.source[offset:], []byte("use"))
+		if i < 0 {
+			break
+		}
+		offset += i
+		if pos := parser.TokenAtOffset(tf.tokens, offset); pos >= 0 && tf.tokens[pos].Kind == parser.TokUse {
+			return true
+		}
+		offset += len("use")
+	}
+	return false
 }
 
-func activeImports(imports []scopedImport, offset int) []scopedImport {
+func (s *Server) visibleImports(tf *TokenizedFile, line, offset int, aliases map[string]string) useExpansion {
+	e := s.bindings(tf, line+1, offset, aliases)
+	// A function defined by use belongs to the entire consumer module.
+	// Its imports and macros only become visible at the use itself.
+	if tf.hasLaterUse(offset) {
+		var later useExpansion
+		var module string
+		for _, call := range tf.moduleUses() {
+			if tf.tokens[call.token].Start <= offset {
+				continue
+			}
+			if module == "" {
+				module = extractEnclosingModuleFromTokens(tf.source, tf.tokens, line)
+			}
+			if module != "" && extractEnclosingModuleFromTokens(tf.source, tf.tokens, call.line-1) == module {
+				later.expand(s, scopedImport{}, call.Module, call.dispatchAtom(), call.Opts, map[string]bool{})
+			}
+		}
+		for _, q := range later.inline {
+			q.later = true
+			e.inline = append(e.inline, q)
+		}
+	}
+	return e.activeAt(offset)
+}
+
+// Pick the latest directive for each module before testing its filters.
+// Return both lists in lookup order. Elixir rejects ambiguous imports,
+// but an editor still needs a consistent choice until the conflict is fixed.
+func (e useExpansion) activeAt(offset int) useExpansion {
+	imports := e.imports
 	seen := make(map[string]bool)
 	start := len(imports)
 	for _, imp := range slices.Backward(imports) {
@@ -129,11 +174,14 @@ func activeImports(imports []scopedImport, offset int) []scopedImport {
 		start--
 		imports[start] = imp
 	}
-	return imports[start:]
+	e.imports = imports[start:]
+	slices.Reverse(e.imports)
+	slices.Reverse(e.inline)
+	return e
 }
 
 func (s *Server) importsFor(tf *TokenizedFile, name string, arity, line, offset int, aliases map[string]string) []scopedImport {
-	imports, _ := s.visibleImports(tf, line, offset, aliases)
+	imports := s.visibleImports(tf, line, offset, aliases).imports
 	return slices.DeleteFunc(imports, func(imp scopedImport) bool { return !imp.filter.Allows(name, arity) })
 }
 
