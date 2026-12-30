@@ -3,6 +3,7 @@ package lsp
 import (
 	"bytes"
 	"slices"
+	"sort"
 
 	"github.com/remoteoss/dexter/internal/parser"
 )
@@ -11,14 +12,16 @@ import (
 // A nested module inherits its parent's imports, a sibling does not.
 type scopedImport struct {
 	module, written string
-	line, end       int
+	line, end       int                // line-only index rows
+	start, limit    int                // byte interval [start, limit), zero limit means still open
+	targets         parser.PipeTargets // pipe targets resolved in the outer scope
 	pos             int
 	opts            parser.ImportOptions // written options and positions, for edits
 	filter          parser.ImportOptions // effective selection, including earlier imports
 }
 
-func (imp scopedImport) inScope(line int) bool {
-	return imp.line <= line && (imp.end == 0 || line <= imp.end)
+func (imp *scopedImport) inScope(offset int) bool {
+	return imp.start <= offset && (imp.limit == 0 || offset < imp.limit) && !imp.targets.Contains(offset)
 }
 
 // A zero limit reads the whole file. A cursor query only needs its prefix.
@@ -28,7 +31,7 @@ func scopedImports(src []byte, tokens []parser.Token, limit int) []scopedImport 
 		return nil
 	}
 	var imports []scopedImport
-	readBindings(src, tokens, limit-1, false, &imports)
+	readBindings(src, tokens, limit-1, -1, false, &imports)
 	return imports
 }
 
@@ -51,7 +54,7 @@ func (s *Server) boundImports(tf *TokenizedFile, limit int, aliases map[string]s
 		}
 		imp.filter = imp.opts
 		if imp.opts.Kind == "except" {
-			if previous := lastImport(imports[:i], imp.module, imp.line); previous != nil {
+			if previous := lastImport(imports[:i], imp.module, imp.start); previous != nil {
 				imp.filter = imp.opts.After(previous.filter)
 			}
 		}
@@ -59,21 +62,21 @@ func (s *Server) boundImports(tf *TokenizedFile, limit int, aliases map[string]s
 	return imports
 }
 
-func lastImport(imports []scopedImport, module string, line int) *scopedImport {
+func lastImport(imports []scopedImport, module string, offset int) *scopedImport {
 	for i := len(imports) - 1; i >= 0; i-- {
-		if imports[i].module == module && imports[i].inScope(line) {
+		if imports[i].module == module && imports[i].inScope(offset) {
 			return &imports[i]
 		}
 	}
 	return nil
 }
 
-func (s *Server) importsFor(tf *TokenizedFile, name string, arity, line int, aliases map[string]string) []scopedImport {
+func (s *Server) importsFor(tf *TokenizedFile, name string, arity, line, offset int, aliases map[string]string) []scopedImport {
 	imports := s.boundImports(tf, line+1, aliases)
 	seen := make(map[string]bool)
 	start := len(imports)
 	for _, imp := range slices.Backward(imports) {
-		if !imp.inScope(line+1) || seen[imp.module] {
+		if !imp.inScope(offset) || seen[imp.module] {
 			continue
 		}
 		seen[imp.module] = true
@@ -85,11 +88,11 @@ func (s *Server) importsFor(tf *TokenizedFile, name string, arity, line int, ali
 	return imports[start:]
 }
 
-// bareCallHit is one line with an unqualified call or capture of a name.
+// Keep each occurrence. Two calls of the same arity can straddle an import.
 type bareCallHit struct {
-	line     int
-	module   string // the module at the line (extractEnclosingModuleFromTokens)
-	typespec bool   // the line is in a typespec
+	line, offset, arity int
+	module              string // the module at the line (extractEnclosingModuleFromTokens)
+	typespec            bool   // the line is in a typespec
 }
 
 // importScanFile is what the site collector needs from a file that imports
@@ -105,11 +108,46 @@ func (f *importScanFile) callsOf(name string) []bareCallHit {
 		return h
 	}
 	var hits []bareCallHit
-	for _, line := range findBareCallLines(f.p.src, f.p.tokens, f.p.interp, f.p.interpSpans, name) {
-		hits = append(hits, bareCallHit{line: line, module: f.p.moduleAt(line), typespec: f.p.inTypespec(line)})
-	}
+	walkBareCalls(f.p.src, f.p.tokens, f.p.interp, f.p.interpSpans, name, true, func(tok parser.Token, arity int) {
+		hits = append(hits, bareCallHit{line: tok.Line, offset: tok.Start, arity: arity, module: f.p.moduleAt(tok.Line), typespec: f.p.inTypespec(tok.Line)})
+	})
 	f.calls[name] = hits
 	return hits
+}
+
+// A use alias can make two differently written imports refer to the same
+// module. Index rows have only a line. If a binding changes on that line,
+// check each actual call before applying a later exclusion to the row.
+func (f *importScanFile) importForRef(module, written, name string, line, arity int) (*scopedImport, bool) {
+	if f == nil {
+		return nil, true
+	}
+	for i := len(f.imports) - 1; i >= 0; i-- {
+		imp := &f.imports[i]
+		if imp.module != module || imp.line > line || imp.end != 0 && imp.end < line {
+			continue
+		}
+		if imp.line != line && imp.end != line && len(imp.targets) == 0 {
+			return imp, (written == "" || imp.written == written) && imp.filter.Allows(name, arity)
+		}
+		calls := f.callsOf(name)
+		start := sort.Search(len(calls), func(i int) bool { return calls[i].line >= line })
+		for _, h := range calls[start:] {
+			if h.line != line {
+				break
+			}
+			if arity >= 0 && h.arity >= 0 && h.arity != arity {
+				continue
+			}
+			at := lastImport(f.imports, module, h.offset)
+			if at != nil && (written == "" || at.written == written) && at.filter.Allows(name, arity) {
+				return at, true
+			}
+		}
+		return nil, false
+	}
+	// A direct reference without a local import has no extra filter.
+	return nil, true
 }
 
 // importFile returns the importScanFile of path. f is nil when the file

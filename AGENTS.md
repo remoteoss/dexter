@@ -43,6 +43,8 @@ go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.4
 - Combine the changed syntax with a second binding of the same name. Reverse the order, check before,
   inside and after a scope, and put the provider in a separate file so fallback lookup cannot mask a miss.
   For imports, try a written name and a `use` alias for the same module, a later exclusion and two directives on one line.
+- Put a call before and after each binding change, including on the same line. Try a grouped
+  keyword body followed by a comparison or pipeline. Check the pipe target and its arguments separately.
 - Add the smallest useful combinations to `TestCallHierarchyImportBindings` or `TestCallHierarchyMatchesElixir`.
   Use `checkHierarchyAgainstElixir` for a compiler comparison independent of Dexter's scanners.
   Run `go test ./internal/lsp -run '^TestCallHierarchy' -count=1` with Elixir available.
@@ -75,11 +77,11 @@ index again, the next start tells the user that two Dexter versions use the proj
 | Area changed | Also check |
 |---|---|
 | `parseUsingBody` / use-chain logic | `lookupInUsingEntry`, `resolveModuleViaUseChainWithOpts`, `findModulesWhoseUsingImports` |
-| `resolveBareFunctionModule` | All callers pass `lineNum` — used by `LookupFunctionInFile` to prefer the enclosing module |
-| Rename and references sites (`siteCollector` in `function_sites.go`) | References list the same sites. Columns come from `siteColumns`/`siteColumnsAnyArity` in `rename_sites.go`: `findFunctionTokenColumns` skips keyword keys, `importCols` records exact `only:` and `except:` key columns, and sites with `includeKeyword` (`defoverridable`, callbacks) use `findAllTokenColumns`. `tokenArity` must count arity as the parser does (`parser.CallArity`) |
+| `resolveBareFunctionModule` | Pass the line for `LookupFunctionInFile` to prefer the enclosing module and the call's byte position to select the visible imports |
+| Rename and references sites (`siteCollector` in `function_sites.go`) | References list the same sites. In `rename_sites.go`, `findFunctionTokenColumns` skips keyword keys, `importCols` records exact columns of imported calls and `only:` and `except:` keys, and sites with `includeKeyword` (`defoverridable`, callbacks) use `findAllTokenColumns`. `tokenArity` must count arity as the parser does (`parser.CallArity`) |
 | Variable scoping (`variables.go`) | Pin operator handling, `with` multi-clause, stab body rebinds |
 | Tokenizer string/heredoc/sigil scanning | `TokenResult.Interp` (the `#{}` token stream), `flushInterpRefs`, `TokenizedFile.ExpressionAtCursor` |
-| `ExtractAliases` | Handlers that resolve a name at a position use the scope-aware `ExtractAliasesInScope(lineNum)`. The unscoped `ExtractAliases` is for whole-file work: parts of `Completion`, the `use` readers in `module_members.go`, `CalleesOf`, and rename in a file with one module and no alias in a function body |
+| `ExtractAliases` | Resolve a name at the cursor with `tf.aliasesAt(lineNum, col)`. Use `ExtractAliasesInScope(lineNum)` for a line and `ExtractAliases` for whole-file work. |
 | Any new store query | Add an index if the query will run on hot paths (definition, hover, references). Check `EXPLAIN QUERY PLAN` first: index build time is a large part of a cold build |
 | Parser output (definitions, refs, arity) | The release's `IndexVersion` (see "Version numbers"). Refs store the arity of each call (-1 when unknown); count it with `parser.CallArity` so the index and rename agree |
 | `store.ResolveRoot` / containers | `internal/store/project.go` tests, the CLI (`requireProjectRoot`), the LSP proxy routing (`store.NestedProject`, `internal/daemon/lsp_route.go`), and the MCP `project` argument (`internal/mcp/projects.go`) |

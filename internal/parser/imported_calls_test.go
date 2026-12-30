@@ -17,6 +17,22 @@ func TestParseText_ImportedCalls(t *testing.T) {
 		notWant []string
 	}{
 		{
+			name: "a grouped conditional restores the enclosing imports",
+			src: `defmodule MyApp.Worker do
+  import SharedLib.One
+  def run(x) do
+    if x, do: (
+      import SharedLib.One, only: []
+      import SharedLib.Two
+      decorate(1)
+    )
+    decorate(2)
+  end
+end`,
+			want:    []string{"SharedLib.Two.decorate:7:bare", "SharedLib.One.decorate:9:bare"},
+			notWant: []string{"SharedLib.One.decorate:7:bare", "SharedLib.Two.decorate:9:bare"},
+		},
+		{
 			name: "the first directive of a grouped inline body stays in the function",
 			src: `defmodule MyApp.Worker do
   import SharedLib.One

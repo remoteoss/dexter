@@ -476,8 +476,8 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		}
 	}
 	type bareHit struct {
-		path    string
-		arities map[int]bool
+		path string
+		col  int
 		bareCallHit
 	}
 	var hits []bareHit
@@ -488,15 +488,15 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 			var arities map[int]bool
 			// The innermost, most recent binding wins.
 			for _, imp := range slices.Backward(allowed[filePath]) {
-				if imp.scope.inScope(h.line) {
+				if imp.scope.inScope(h.offset) {
 					visible, arities = imp.enabled, imp.arities
 					break
 				}
 			}
-			if !visible {
+			if !visible || arities != nil && h.arity >= 0 && !arities[h.arity] {
 				continue
 			}
-			hits = append(hits, bareHit{filePath, arities, h})
+			hits = append(hits, bareHit{filePath, h.offset - f.p.lineStarts[h.line-1], h})
 			if h.module != "" && h.module != module {
 				enclosingSet[h.module] = true
 			}
@@ -519,10 +519,10 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		if h.typespec {
 			kind = siteTypespec
 		}
-		site := renameSite{module: module, filePath: h.path, line: h.line, bareOK: true, kind: kind}
+		// Never authorize the entire line just because one call is imported.
+		site := renameSite{module: module, filePath: h.path, line: h.line, importCols: []int{h.col}, kind: kind}
 		if h.module != module {
 			site.localArities = local[h.module]
-			site.ownArities = h.arities
 		}
 		c.add(site)
 	}

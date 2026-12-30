@@ -385,8 +385,12 @@ func (sf *siteFile) codeColumns(line int, cols []int) []int {
 func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token string) []int {
 	cols := s.siteColumnsAnyArity(sf, site, lineText, token)
 	if len(site.importCols) > 0 {
-		// Only the parsed keys, never text in a comment or another option.
-		cols = append(cols, site.importCols...)
+		// Exact keys and calls, checked again against the current buffer.
+		for _, col := range site.importCols {
+			if col >= 0 && col <= len(lineText) && strings.HasPrefix(lineText[col:], token) && isTokenBoundary(lineText, col, len(token)) {
+				cols = append(cols, col)
+			}
+		}
 		slices.Sort(cols)
 		cols = slices.Compact(cols)
 	}
@@ -437,7 +441,7 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 		// added the line (its own module, or the module the file imports).
 		module := site.module
 		if q, qualified := sf.qualifierBefore(site.line, lineText, c); qualified && q != "" {
-			module = s.qualifierModule(sf, site.line, q)
+			module = s.qualifierModule(sf, site.line, c, q)
 		}
 		if sf.arityOK(sf.lineStarts[site.line-1]+c, sf.arities.forModule(module)) {
 			out = append(out, c)
@@ -630,7 +634,7 @@ func qualifierEndingAt(line string, end int) (q string, qualified bool) {
 // qualifierModule returns the member module that the module expression q on
 // line (1-based) names, or "". A member's name, or the only member whose
 // name ends in q, needs no alias resolution.
-func (s *Server) qualifierModule(sf *siteFile, line int, q string) string {
+func (s *Server) qualifierModule(sf *siteFile, line, col int, q string) string {
 	match := ""
 	for _, m := range sf.modules {
 		if m == q {
@@ -652,7 +656,7 @@ func (s *Server) qualifierModule(sf *siteFile, line int, q string) string {
 	if rest, ok := strings.CutPrefix(q, "__MODULE__"); ok {
 		resolved = extractEnclosingModuleFromTokens(sf.tf.source, sf.tf.tokens, line-1) + rest
 	} else {
-		aliases := sf.tf.ExtractAliasesInScope(line - 1)
+		aliases := sf.tf.aliasesAt(line-1, col)
 		s.mergeAliasesFromUseTokenized(sf.tf, aliases)
 		resolved = resolveModule(q, aliases)
 	}
@@ -679,7 +683,7 @@ func (s *Server) qualifierIs(sf *siteFile, line, col int, q string) bool {
 		enclosing := extractEnclosingModuleFromTokens(sf.tf.source, sf.tf.tokens, line-1)
 		return enclosing != "" && in(enclosing+rest)
 	}
-	aliases := sf.tf.ExtractAliasesInScope(line - 1)
+	aliases := sf.tf.aliasesAt(line-1, col)
 	s.mergeAliasesFromUseTokenized(sf.tf, aliases)
 	return in(resolveModule(q, aliases))
 }

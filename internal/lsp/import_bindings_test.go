@@ -35,6 +35,51 @@ end
 		one, two           navigationSites
 		calls              []int
 	}{
+		{"injected_mid_line", injected + `  import Tools
+  def first() do
+    a = decorate(1); import SharedLib.One, only: []; import SharedLib.Two; _ = decorate(2)
+    a
+  end
+  def run(), do: SharedLib.Two.decorate(2)
+end
+`, both, navigationSites{lines: []int{2, 19}}, navigationSites{lines: []int{6, 19, 22}, lastOnLines: []int{19}}, []int{22}},
+		{"injected_mid_line_exclusion", injected + `  import SharedLib.One
+  def first() do
+    a = decorate(1); import Tools, only: []; import SharedLib.Two; _ = decorate(2)
+    a
+  end
+  def run(), do: SharedLib.Two.decorate(2)
+end
+`, both, navigationSites{lines: []int{2, 19}}, navigationSites{lines: []int{6, 19, 22}, lastOnLines: []int{19}}, []int{22}},
+		{"nested_branch", providers + worker + `  import SharedLib.Two
+  def first() do
+    if true, do: (
+      import SharedLib.Two, only: []
+      import SharedLib.One
+      callbacks = [fn -> import SharedLib.One, only: []; import SharedLib.Two; decorate(2) end]
+      {callbacks, decorate(1)}
+    )
+    decorate(2)
+    SharedLib.One.decorate(1)
+  end
+  def run(), do: decorate(2)
+end
+`, both, navigationSites{lines: []int{2, 15, 18}}, navigationSites{lines: []int{6, 14, 17, 20}}, []int{20}},
+		{"alias_before_end", providers + worker + `  alias SharedLib.Two, as: Tools
+  def first() do
+    alias SharedLib.One, as: Tools
+    Tools.decorate(1) end; def run(), do: Tools.decorate(2)
+end
+`, both, navigationSites{lines: []int{2, 12}}, navigationSites{lines: []int{6, 12}, lastOnLines: []int{12}}, []int{12}},
+		{"conditional_on_head", providers + worker + `  import SharedLib.Two
+  def first(), do: if(true, do: (
+    import SharedLib.Two, only: []
+    import SharedLib.One
+    decorate(1)
+  ))
+  def run(), do: decorate(2)
+end
+`, both, navigationSites{lines: []int{2, 13}}, navigationSites{lines: []int{6, 15}}, []int{15}},
 		{"injected_alias", injected + `  import Tools
   def first(), do: decorate(1)
   import SharedLib.One, except: [decorate: 1]
@@ -60,7 +105,7 @@ end
   def first(), do: decorate(1)
   def run(), do: decorate(1, 1)
 end
-`, both, navigationSites{lines: []int{2, 9, 10}}, navigationSites{lines: []int{6, 9, 11}, lastOnLine: 9}, []int{11}},
+`, both, navigationSites{lines: []int{2, 9, 10}}, navigationSites{lines: []int{6, 9, 11}, lastOnLines: []int{9}}, []int{11}},
 		{"inline_function", providers + worker + `  import SharedLib.Two
   def first(), do: (
     import SharedLib.Two, only: []
@@ -131,6 +176,141 @@ end
 			})
 		})
 	}
+}
+
+// A single line can hold two different bindings or belong to two callers.
+// Check exact edits from both providers, including the calls on either side
+// of the import change. The edited source must still compile and run.
+func TestCallHierarchyStatementBoundaries(t *testing.T) {
+	const src = `defmodule SharedLib.One do
+  def decorate(x), do: {:one, x}
+end
+defmodule SharedLib.Two do
+  def decorate(x), do: {:two, x}
+end
+defmodule MyApp.Worker do
+  import SharedLib.One
+  def conditional(x) do
+    a = if x, do: (
+      import SharedLib.One, only: []
+      import SharedLib.Two
+      decorate(1)
+    )
+    {a, decorate(2)}
+  end
+  def switch() do
+    a = decorate(1); import SharedLib.One, only: []; import SharedLib.Two; {a, decorate(2)}
+  end
+  def continued(),
+    do: SharedLib.One.decorate(1); def next(), do: SharedLib.Two.decorate(2)
+  def tail() do
+    SharedLib.One.decorate(1) end; def after_tail(), do: SharedLib.Two.decorate(2)
+  def compare(), do: (
+    import SharedLib.One, only: []
+    import SharedLib.Two
+    decorate(1)
+  ) == decorate(1)
+  def check(x) do
+    if x, do: (
+      import SharedLib.One, only: []
+      import SharedLib.Two
+      decorate(1)
+    ) == decorate(1), else: decorate(2)
+  end
+  def pipe(), do: (
+    import SharedLib.One, only: []
+    import SharedLib.Two
+    decorate(1)
+  ) |> decorate()
+end
+`
+	const checks = `
+{{:two, 1}, {:one, 2}} = MyApp.Worker.conditional(true)
+{{:one, 1}, {:two, 2}} = MyApp.Worker.switch()
+{:one, 1} = MyApp.Worker.continued()
+{:two, 2} = MyApp.Worker.next()
+{:one, 1} = MyApp.Worker.tail()
+{:two, 2} = MyApp.Worker.after_tail()
+true = MyApp.Worker.compare()
+true = MyApp.Worker.check(true)
+{:one, 2} = MyApp.Worker.check(false)
+{:one, {:two, 1}} = MyApp.Worker.pipe()
+`
+	for mod, sites := range map[string]navigationSites{
+		"SharedLib.One": {lines: []int{2, 15, 18, 21, 23, 34, 40}, lastOnLines: []int{34}},
+		"SharedLib.Two": {lines: []int{5, 13, 18, 21, 23, 27, 28, 33, 34, 39}, lastOnLines: []int{18, 21, 23}},
+	} {
+		t.Run(mod, func(t *testing.T) {
+			renamed := checkNavigationSites(t, src, "decorate", sites)
+			t.Run("Elixir", func(t *testing.T) { checkElixir(t, renamed+checks) })
+		})
+	}
+	t.Run("original", func(t *testing.T) {
+		checkHierarchyAgainstElixir(t, src, checks, nil, "SharedLib.One.decorate/1", "SharedLib.Two.decorate/1")
+	})
+}
+
+// A pipe target is resolved before its arguments. The grouped left
+// operand can change the bindings used by later arguments.
+func TestCallHierarchyPipelineBindings(t *testing.T) {
+	const src = `defmodule SharedLib.One do
+  def decorate(x), do: {:one, x}
+  def pair(x, y), do: {:one, x, y}
+end
+defmodule SharedLib.Two do
+  def decorate(x), do: {:two, x}
+  def pair(x, y), do: {:two, x, y}
+end
+defmodule MyApp.Worker do
+  import SharedLib.One
+  alias SharedLib.One, as: Tools
+  def nested(), do: (
+    import SharedLib.One, only: []
+    import SharedLib.Two
+    decorate(1)
+  ) |> pair(decorate(2))
+    |> pair(decorate(3))
+  def compare(), do: (
+    import SharedLib.One, only: []
+    import SharedLib.Two
+    decorate(1)
+  ) == 1 |> decorate()
+  def qualified(), do: (
+    alias SharedLib.Two, as: Tools
+    Tools.decorate(1)
+  ) |> Tools.pair(Tools.decorate(2))
+  def direct(), do: SharedLib.Two.pair(1, 2)
+  def join(), do: (
+    import SharedLib.One, only: []
+    import SharedLib.Two
+    "hello"
+  ) <> "!" |> decorate()
+end
+`
+	const checks = `
+{:one, {:one, {:two, 1}, {:two, 2}}, {:two, 3}} = MyApp.Worker.nested()
+true = MyApp.Worker.compare()
+{:one, {:two, 1}, {:two, 2}} = MyApp.Worker.qualified()
+{:two, 1, 2} = MyApp.Worker.direct()
+{:one, "hello!"} = MyApp.Worker.join()
+`
+	for _, tc := range []struct {
+		name  string
+		lines []int
+	}{
+		{"decorate", []int{2, 32}},
+		{"decorate", []int{6, 15, 16, 17, 21, 22, 25, 26}},
+		{"pair", []int{3, 16, 17, 26}},
+		{"pair", []int{7, 27}},
+	} {
+		t.Run(fmt.Sprintf("%s_%d", tc.name, tc.lines[0]), func(t *testing.T) {
+			renamed := checkNavigation(t, src, tc.name, tc.lines)
+			t.Run("Elixir", func(t *testing.T) { checkElixir(t, renamed+checks) })
+		})
+	}
+	t.Run("original", func(t *testing.T) {
+		checkHierarchyAgainstElixir(t, src, checks, nil, "SharedLib.One.decorate/1", "SharedLib.Two.decorate/1", "SharedLib.One.pair/2", "SharedLib.Two.pair/2")
+	})
 }
 
 func TestCallHierarchySelfImport(t *testing.T) {

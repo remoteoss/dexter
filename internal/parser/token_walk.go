@@ -26,7 +26,7 @@ func StaticDeclarationName(source []byte, tokens []Token, n, declarationIdx int)
 				return "", nameIdx, false
 			}
 		}
-		if op, _, ok := declarationOperator(source, tokens[:n], nameIdx+1); ok {
+		if op, _, ok := infixOperator(source, tokens[:n], nameIdx+1); ok {
 			return op, nameIdx + 1, true
 		}
 		if !isValidFuncNameToken(tokens[nameIdx].Kind) {
@@ -61,8 +61,8 @@ func StaticDeclarationName(source []byte, tokens []Token, n, declarationIdx int)
 	return name, nameIdx, true
 }
 
-// declarationOperator reads an infix operator after a head's left operand.
-func declarationOperator(source []byte, tokens []Token, i int) (string, int, bool) {
+// infixOperator reads a complete operator after its left operand.
+func infixOperator(source []byte, tokens []Token, i int) (string, int, bool) {
 	if i >= len(tokens) {
 		return "", i, false
 	}
@@ -192,18 +192,61 @@ func InlineDeclarationBodyStart(source []byte, tokens []Token, headEnd int) int 
 	return -1
 }
 
-// InlineBindingEnd returns the end of a grouped do: body, or zero for
-// ordinary parentheses. The body owns its imports and aliases even though
-// it has no do/end pair for the block walker to count.
-func InlineBindingEnd(source []byte, tokens []Token, start int) int {
+func inlineBindingStart(source []byte, tokens []Token, start int) bool {
 	if start < 0 || start >= len(tokens) || tokens[start].Kind != TokOpenParen {
-		return 0
+		return false
 	}
 	colon := prevSigToken(tokens, start-1)
-	if colon < 1 || tokens[colon].Kind != TokColon || tokens[colon-1].Kind != TokIdent || TokenText(source, tokens[colon-1]) != "do" {
-		return 0
+	if colon < 1 || tokens[colon].Kind != TokColon || tokens[colon-1].Kind != TokIdent {
+		return false
 	}
-	return scanDeclarationExpressionEnd(source, tokens, start)
+	switch TokenText(source, tokens[colon-1]) {
+	case "do", "else", "after", "rescue", "catch":
+		return true
+	}
+	return false
+}
+
+// PipeTargets are the names resolved before expanding a grouped left
+// operand. In (import M; x) |> f(g()), g sees the import but f does not.
+type PipeTargets []Span
+
+func (targets PipeTargets) Contains(offset int) bool {
+	for _, target := range targets {
+		if offset < target.Start {
+			break
+		}
+		if offset < target.End {
+			return true
+		}
+	}
+	return false
+}
+
+func (targets *PipeTargets) add(source []byte, tokens []Token, from int) {
+	name := NextSigToken(tokens, len(tokens), from)
+	if name >= len(tokens) {
+		return
+	}
+	last := name
+	if tokens[name].Kind == TokModule {
+		_, dot := CollectModuleName(source, tokens, len(tokens), name)
+		if fn := remoteFunctionToken(tokens, len(tokens), dot); fn >= 0 {
+			last = fn
+		}
+	}
+	*targets = append(*targets, Span{tokens[name].Start, tokens[last].End})
+}
+
+// ScanInlineBindings returns the token past a grouped keyword body and
+// any pipe targets that use the outer bindings. Ordinary parentheses do
+// not introduce a scope.
+func ScanInlineBindings(source []byte, tokens []Token, start int) (end int, targets PipeTargets) {
+	if !inlineBindingStart(source, tokens, start) {
+		return 0, nil
+	}
+	end = scanExpressionEnd(source, tokens, start, &targets)
+	return end, targets
 }
 
 // ScanDeclarationBody returns the half-open token range of a body given the
@@ -241,13 +284,26 @@ func ScanBlockEnd(tokens []Token, open int) int {
 }
 
 func scanDeclarationExpressionEnd(source []byte, tokens []Token, from int) int {
+	return scanExpressionEnd(source, tokens, from, nil)
+}
+
+func scanExpressionEnd(source []byte, tokens []Token, from int, targets *PipeTargets) int {
 	w := NewTokenWalker(source, tokens)
 	w.SetPos(from)
 	last := -1
+	pipedGroup := targets != nil
 	for w.More() {
 		tok := w.Current()
 		if w.AtBalancedPoint() {
 			switch tok.Kind {
+			case TokComma:
+				if targets != nil {
+					return w.Pos()
+				}
+			case TokPipe:
+				if pipedGroup {
+					targets.add(source, tokens, w.Pos()+1)
+				}
 			case TokEOL:
 				next := NextSigToken(tokens, w.N, w.Pos()+1)
 				if !declarationExpressionContinues(source, tokens, last, next) {
@@ -257,9 +313,22 @@ func scanDeclarationExpressionEnd(source []byte, tokens []Token, from int) int {
 				continue
 			case TokEnd, TokCloseParen, TokCloseBracket, TokCloseBrace, TokCloseAngle:
 				return w.Pos()
-			case TokOther:
-				if w.CurrentText() == ";" {
+			case TokOther, TokIdent:
+				if tok.Kind == TokOther && w.CurrentText() == ";" {
 					return w.Pos()
+				}
+				// In (import M; x) == y |> f(), f sees M. Read the
+				// complete operator since <> binds more tightly than |>.
+				if pipedGroup && !FollowsDot(tokens, w.Pos()) {
+					if op, end, ok := infixOperator(source, tokens, w.Pos()); ok {
+						switch op {
+						case "==", "!=", "===", "!==", "<", ">", "<=", ">=", "=~", "&&", "||", "&&&", "|||", "and", "or", "|":
+							pipedGroup = false
+						}
+						last = end - 1
+						w.AdvanceTo(end)
+						continue
+					}
 				}
 			}
 		}

@@ -21,9 +21,9 @@ func checkNavigation(t *testing.T, src, name string, lines []int) string {
 }
 
 type navigationSites struct {
-	lines      []int // declaration followed by references
-	except     []int // except: keys are edited but are not references
-	lastOnLine int   // the second of two import keys on this line
+	lines       []int // declaration followed by references
+	except      []int // except: keys are edited but are not references
+	lastOnLines []int // the second of two occurrences on each of these lines
 }
 
 func checkNavigationSites(t *testing.T, src, name string, sites navigationSites) string {
@@ -44,7 +44,7 @@ func checkNavigationSites(t *testing.T, src, name string, sites navigationSites)
 			t.Fatalf("line %d out of range", line)
 		}
 		col := strings.Index(text[line-1], name)
-		if line == sites.lastOnLine {
+		if slices.Contains(sites.lastOnLines, line) {
 			col = strings.LastIndex(text[line-1], name)
 		}
 		if col < 0 {

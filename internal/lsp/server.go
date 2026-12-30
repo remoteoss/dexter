@@ -2240,7 +2240,7 @@ func (s *Server) definition(ctx context.Context, params *protocol.DefinitionPara
 		}
 	}
 
-	aliases := tf.ExtractAliasesInScope(lineNum)
+	aliases := tf.aliasesAt(lineNum, col)
 	s.mergeAliasesFromUseTokenized(tf, aliases)
 	s.debugf("Definition: expr=%q module=%q function=%q", expr, moduleRef, functionName)
 
@@ -3032,7 +3032,7 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 		return nil, nil
 	}
 
-	aliases := tf.ExtractAliasesInScope(lineNum)
+	aliases := tf.aliasesAt(lineNum, col)
 	s.mergeAliasesFromUseTokenized(tf, aliases)
 
 	// Check if the first segment is already aliased — if so, the reference
@@ -4659,7 +4659,7 @@ func (s *Server) buildOptionInjectorGraph() optionInjectors {
 // A functionName narrows the result to calls of that function through the
 // injected alias (`Repo.all(...)` for MyApp.Repo.all); empty matches the
 // module itself and every module under it.
-func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs []store.ModuleReferenceResult, moduleSitesOnly bool) ([]injectedAliasReference, map[string][]scopedImport) {
+func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs []store.ModuleReferenceResult, moduleSitesOnly bool) ([]injectedAliasReference, map[string]*importScanFile) {
 	aliases := s.findInjectedAliasesFor(targetModule, targetRefs)
 	if len(aliases) == 0 {
 		return nil, nil
@@ -4688,7 +4688,7 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 		scope  []int
 	}
 	refCache := make(map[refKey][]refOccurrence)
-	var importsByPath map[string][]scopedImport
+	var importsByPath map[string]*importScanFile
 	tokenizedAt := func(filePath string) (*TokenizedFile, bool) {
 		tf, ok := tokenizedFiles[filePath]
 		if !ok {
@@ -4759,7 +4759,7 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 		}
 		return occurrences
 	}
-	importsAt := func(path string) []scopedImport {
+	importsAt := func(path string) *importScanFile {
 		if imports, ok := importsByPath[path]; ok {
 			return imports
 		}
@@ -4768,11 +4768,12 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 			return nil
 		}
 		if importsByPath == nil {
-			importsByPath = make(map[string][]scopedImport)
+			importsByPath = make(map[string]*importScanFile)
 		}
-		imports := s.boundImports(tf, 0, nil)
-		importsByPath[path] = imports
-		return imports
+		p := &parsedSource{src: tf.source, tokens: tf.tokens, lineStarts: tf.lineStarts, interp: tf.interp, interpSpans: tf.interpSpans}
+		file := &importScanFile{p: p, imports: s.boundImports(tf, 0, nil), calls: make(map[string][]bareCallHit)}
+		importsByPath[path] = file
+		return file
 	}
 	refOccurrencesAt := func(filePath string, line int, module, function string) ([]refOccurrence, bool) {
 		key := refKey{filePath, line, module, function}
@@ -4947,10 +4948,13 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 					if len(consumers[r.FilePath]) == 0 {
 						continue
 					}
-					imports := importsAt(r.FilePath)
+					file := importsAt(r.FilePath)
+					if file == nil {
+						continue
+					}
 					line, fn = 0, ""
 					if r.Kind == "import_only" {
-						for _, imp := range imports {
+						for _, imp := range file.imports {
 							if imp.written != ia.shortName || imp.module != ia.module {
 								continue
 							}
@@ -4960,7 +4964,7 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 								}
 							}
 						}
-					} else if imp := lastImport(imports, ia.module, r.Line); imp != nil && imp.written == ia.shortName && imp.filter.Allows(functionName, r.Arity) {
+					} else if imp, ok := file.importForRef(ia.module, ia.shortName, functionName, r.Line, r.Arity); ok && imp != nil {
 						line = imp.line
 					}
 					if line == 0 {
@@ -5037,10 +5041,11 @@ func (s *Server) withInjectedAliasReferences(fullModule, functionName string, mo
 		kept := out[:0]
 		for _, r := range out {
 			if _, bare := parser.ImportFilterForRef(r.Kind); bare {
-				if imp := lastImport(bindings[r.FilePath], fullModule, r.Line); imp != nil {
-					if !imp.filter.Allows(functionName, r.Arity) {
-						continue
-					}
+				imp, ok := bindings[r.FilePath].importForRef(fullModule, "", functionName, r.Line, r.Arity)
+				if !ok {
+					continue
+				}
+				if imp != nil {
 					r.Kind = imp.filter.ReferenceKind()
 				}
 			}
@@ -5162,7 +5167,7 @@ func (s *Server) resolveBareFunctionModule(filePath, text string, tf *TokenizedF
 		tf = NewTokenizedFile(text)
 	}
 	arity := tf.bareArity(lineNum, col, functionName)
-	module, _ := s.resolveBareFunctionModuleWithOrigin(filePath, tf, lineNum, functionName, aliases, arity)
+	module, _ := s.resolveBareFunctionModuleWithOrigin(filePath, tf, lineNum, parser.LineColToOffset(tf.lineStarts, lineNum, col), functionName, aliases, arity)
 	return module
 }
 
@@ -5181,7 +5186,7 @@ func hasCallable(results []store.LookupResult, arity int, opts *parser.ImportOpt
 // distinguish a consumer override from a function supplied by its use chain:
 // both resolve to the consumer module, but only the latter should expand across
 // other consumers of the injector.
-func (s *Server) resolveBareFunctionModuleWithOrigin(filePath string, tf *TokenizedFile, lineNum int, functionName string, aliases map[string]string, arity int) (module string, definedInFile bool) {
+func (s *Server) resolveBareFunctionModuleWithOrigin(filePath string, tf *TokenizedFile, lineNum, offset int, functionName string, aliases map[string]string, arity int) (module string, definedInFile bool) {
 	// The module around the cursor, read from the tokens: the index has no
 	// module end lines, so after a nested module's end it would name the
 	// nested module. A bare call there is a call of the outer module's.
@@ -5198,7 +5203,7 @@ func (s *Server) resolveBareFunctionModuleWithOrigin(filePath string, tf *Tokeni
 
 	// A sibling definition in this file is only a fallback. Two imports
 	// can supply the same name at different arities, even from this file.
-	imports := s.importsFor(tf, functionName, arity, lineNum, aliases)
+	imports := s.importsFor(tf, functionName, arity, lineNum, offset, aliases)
 	var fallback string
 	for _, imp := range imports {
 		if results, err := s.store.LookupPublicFunction(imp.module, functionName); err == nil && len(results) > 0 {
@@ -6640,7 +6645,7 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 		}
 	}
 
-	aliases := tf.ExtractAliasesInScope(lineNum)
+	aliases := tf.aliasesAt(lineNum, col)
 	s.mergeAliasesFromUseTokenized(tf, aliases)
 
 	if moduleRef == "" {
@@ -6801,7 +6806,7 @@ func (s *Server) Implementation(ctx context.Context, params *protocol.Implementa
 		if exprCtx.ModuleRef == "" {
 			return nil, nil
 		}
-		aliases := tf.ExtractAliasesInScope(lineNum)
+		aliases := tf.aliasesAt(lineNum, col)
 		impls, ok := s.ProtocolImplementations(s.resolveModuleWithNesting(exprCtx.ModuleRef, aliases, uriToPath(params.TextDocument.URI), lineNum))
 		if !ok {
 			return nil, nil
@@ -6928,7 +6933,7 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 
 	// Try module/function rename via the index
 	if !exprCtx.Empty() {
-		aliases := tf.ExtractAliasesInScope(lineNum)
+		aliases := tf.aliasesAt(lineNum, col)
 
 		// Detect `as:` aliases — these are file-local renames, not module renames.
 		// An `as:` alias has a short name that differs from the last segment of
@@ -7080,7 +7085,7 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 		}
 	}
 
-	aliases := tf.ExtractAliasesInScope(lineNum)
+	aliases := tf.aliasesAt(lineNum, col)
 	s.mergeAliasesFromUseTokenized(tf, aliases)
 	s.debugf("References: expr=%q module=%q function=%q", expr, moduleRef, functionName)
 
@@ -7135,7 +7140,7 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 		}
 
 		// Bare function — resolve to its defining module
-		fullModule, definedInCursorFile = s.resolveBareFunctionModuleWithOrigin(uriToPath(protocol.DocumentURI(docURI)), tf, lineNum, functionName, aliases, tf.bareArity(lineNum, col, functionName))
+		fullModule, definedInCursorFile = s.resolveBareFunctionModuleWithOrigin(uriToPath(protocol.DocumentURI(docURI)), tf, lineNum, parser.LineColToOffset(tf.lineStarts, lineNum, col), functionName, aliases, tf.bareArity(lineNum, col, functionName))
 		s.debugf("References: resolved bare %q -> %q", functionName, fullModule)
 		if fullModule == "" {
 			currentModule := s.store.LookupEnclosingModule(uriToPath(protocol.DocumentURI(docURI)), lineNum+1)
@@ -7326,7 +7331,7 @@ func (s *Server) renameEdit(ctx context.Context, params *protocol.RenameParams) 
 
 	// Try module/function rename via the index
 	if !renameCtx.Empty() {
-		aliases := tf.ExtractAliasesInScope(lineNum)
+		aliases := tf.aliasesAt(lineNum, col)
 
 		// Detect `as:` aliases — file-local rename of the alias name, not
 		// the underlying module. This check runs before merging use-injected
@@ -9205,7 +9210,7 @@ type renameSite struct {
 	filePath       string
 	line           int
 	includeKeyword bool  // keyword keys name functions (callbacks and defoverridable)
-	importCols     []int // exact columns of import keys, including explicit {:name, arity} pairs
+	importCols     []int // exact columns of import keys and calls through imports
 	// fromIndex is true when the index lists a reference or definition of
 	// the function on this line, so the line must hold the token.
 	fromIndex bool
@@ -10071,7 +10076,7 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 		return nil, nil
 	}
 
-	aliases := tf.ExtractAliasesInScope(lineNum)
+	aliases := tf.aliasesAt(lineNum, col)
 	s.mergeAliasesFromUseTokenized(tf, aliases)
 
 	// Resolve the function to a store lookup result
@@ -10267,7 +10272,7 @@ func (s *Server) TypeDefinition(ctx context.Context, params *protocol.TypeDefini
 		return nil, nil
 	}
 
-	aliases := tf.ExtractAliasesInScope(lineNum)
+	aliases := tf.aliasesAt(lineNum, col)
 	s.mergeAliasesFromUseTokenized(tf, aliases)
 	fullModule := s.resolveModuleWithNesting(typeCtx.ModuleRef, aliases, uriToPath(protocol.DocumentURI(docURI)), lineNum)
 
@@ -10340,7 +10345,7 @@ func (s *Server) PrepareCallHierarchy(ctx context.Context, params *protocol.Call
 		return nil, nil
 	}
 
-	aliases := tf.ExtractAliasesInScope(lineNum)
+	aliases := tf.aliasesAt(lineNum, col)
 	s.mergeAliasesFromUseTokenized(tf, aliases)
 	var fullModule string
 	if callCtx.ModuleRef != "" {

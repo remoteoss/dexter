@@ -233,6 +233,12 @@ func (tf *TokenizedFile) ExtractAliasesInScope(targetLine int) map[string]string
 	return extractAliasesFromTokens(tf.source, tf.tokens, targetLine)
 }
 
+// An alias can change or leave scope between two calls on the same line.
+// Keep the complete stream for finding the ends of grouped bodies.
+func (tf *TokenizedFile) aliasesAt(line, col int) map[string]string {
+	return readBindings(tf.source, tf.tokens, line, parser.LineColToOffset(tf.lineStarts, line, col), false, nil)
+}
+
 // ExtractAliases parses all alias declarations from the tokenized file.
 func (tf *TokenizedFile) ExtractAliases() map[string]string {
 	return extractAliasesFromTokens(tf.source, tf.tokens, -1)
@@ -1219,13 +1225,13 @@ func extractAliasesFromTokens(source []byte, tokens []parser.Token, targetLine i
 // A provider resolves its helpers against module-level aliases. Aliases
 // introduced by each quote are read separately while parsing that body.
 func readAliases(source []byte, tokens []parser.Token, targetLine int, providerOnly bool) map[string]string {
-	return readBindings(source, tokens, targetLine, providerOnly, nil)
+	return readBindings(source, tokens, targetLine, -1, providerOnly, nil)
 }
 
 // Scan aliases and imports together. A receiver binds at the import token,
 // before any later rebindings. Only a block that actually introduces a
 // directive needs its own frame. Parentheses alone never open a scope.
-func readBindings(source []byte, tokens []parser.Token, targetLine int, providerOnly bool, imports *[]scopedImport) map[string]string {
+func readBindings(source []byte, tokens []parser.Token, targetLine, offset int, providerOnly bool, imports *[]scopedImport) map[string]string {
 	n := len(tokens)
 
 	type moduleFrame struct {
@@ -1234,6 +1240,7 @@ func readBindings(source []byte, tokens []parser.Token, targetLine int, provider
 		end         int
 		local       bool
 		firstImport int
+		targets     parser.PipeTargets
 		// aliases in scope here, seeded from the parent (Elixir aliases are
 		// lexically scoped, so a nested module sees the enclosing ones) and
 		// extended as this scope declares more. Drives chain resolution.
@@ -1295,12 +1302,13 @@ func readBindings(source []byte, tokens []parser.Token, targetLine int, provider
 		}
 		stack = append(stack, frame)
 	}
-	pop := func(lastLine int) {
+	pop := func(lastLine, limit int) {
 		top := stack[len(stack)-1]
 		if imports != nil {
 			for i := top.firstImport; i < len(*imports); i++ {
-				if (*imports)[i].end == 0 {
+				if (*imports)[i].limit == 0 {
 					(*imports)[i].end = lastLine
+					(*imports)[i].limit = limit
 				}
 			}
 		}
@@ -1333,21 +1341,22 @@ func readBindings(source []byte, tokens []parser.Token, targetLine int, provider
 		}
 	}
 
+bindings:
 	for w.More() {
 		i, tok, depth := w.Pos(), w.Current(), w.BlockDepth()
 		w.Advance()
 
-		if targetLine >= 0 && (tok.Line > targetLine1 || tok.Line == targetLine1 && tok.Kind == parser.TokEOL) {
+		if targetLine >= 0 && (tok.Line > targetLine1 || tok.Line == targetLine1 && (tok.Kind == parser.TokEOL || offset >= 0 && tok.Start > offset)) {
 			break
 		}
 		for len(stack) > 0 && stack[len(stack)-1].end > 0 && i >= stack[len(stack)-1].end {
-			pop(tokens[i-1].Line)
+			pop(tokens[i-1].Line, tokens[i-1].End)
 		}
 		if !unscoped {
 			if len(stack) > 0 {
 				top := stack[len(stack)-1]
 				if top.local && top.depth == depth && parser.StartsSiblingBranch(source, tokens, i) {
-					pop(tok.Line - 1)
+					pop(tok.Line, tok.Start)
 				}
 			}
 			if tok.Kind == parser.TokAlias || tok.Kind == parser.TokRequire || imports != nil && tok.Kind == parser.TokImport {
@@ -1365,13 +1374,17 @@ func readBindings(source []byte, tokens []parser.Token, targetLine int, provider
 		switch tok.Kind {
 		case parser.TokOpenParen:
 			if !unscoped {
-				if end := parser.InlineBindingEnd(source, tokens, i); end > 0 && (len(stack) == 0 || stack[len(stack)-1].end != end) {
+				if end, targets := parser.ScanInlineBindings(source, tokens, i); end > 0 && (len(stack) == 0 || stack[len(stack)-1].end != end) {
+					if targets.Contains(offset) {
+						break bindings
+					}
 					push(currentModule(), end, false)
+					stack[len(stack)-1].targets = targets
 				}
 			}
 		case parser.TokEnd:
 			if len(stack) > 0 && stack[len(stack)-1].depth == depth && stack[len(stack)-1].end == 0 {
-				pop(tok.Line)
+				pop(tok.Line, tok.Start)
 			}
 
 		case parser.TokDefmodule, parser.TokDefprotocol, parser.TokDefimpl:
@@ -1391,7 +1404,11 @@ func readBindings(source []byte, tokens []parser.Token, targetLine int, provider
 			}
 			if tok.Kind == parser.TokImport {
 				opts := parser.ScanImportOptions(source, tokens, n, w.Pos())
-				*imports = append(*imports, scopedImport{module: resolved, written: mod, line: tok.Line, pos: i, opts: opts})
+				imp := scopedImport{module: resolved, written: mod, line: tok.Line, pos: i, start: tok.Start, opts: opts}
+				if len(stack) > 0 {
+					imp.targets = stack[len(stack)-1].targets
+				}
+				*imports = append(*imports, imp)
 				continue
 			}
 			if tok.Kind == parser.TokAlias {

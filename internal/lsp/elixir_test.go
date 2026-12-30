@@ -3625,6 +3625,24 @@ end
 // TestModuleScopeConsistency verifies that functions handling module scope
 // produce consistent results for tricky edge cases.
 func TestModuleScopeConsistency(t *testing.T) {
+	t.Run("grouped inline branch", func(t *testing.T) {
+		const src = `defmodule MyApp.Worker do
+  alias SharedLib.One, as: Tools
+  def run(x) do
+    if x, do: (
+      alias SharedLib.Two, as: Tools
+      Tools.decorate(1)
+    )
+    Tools.decorate(2)
+  end
+end`
+		tf := NewTokenizedFile(src)
+		for line, want := range map[int]string{5: "SharedLib.Two", 7: "SharedLib.One"} {
+			if got := tf.ExtractAliasesInScope(line)["Tools"]; got != want {
+				t.Errorf("line %d got %q, want %q", line+1, got, want)
+			}
+		}
+	})
 	t.Run("an alias binds at its declaration and leaves with the branch", func(t *testing.T) {
 		const src = `defmodule MyApp.Worker do
   alias SharedLib.One, as: Tools
@@ -3646,7 +3664,7 @@ end`
 				t.Errorf("line %d got %q, want %q", line+1, got, want)
 			}
 		}
-		imports := (&Server{}).importsFor(tf, "decorate", 1, 12, tf.ExtractAliasesInScope(12))
+		imports := (&Server{}).importsFor(tf, "decorate", 1, 12, tf.lineStarts[12], tf.ExtractAliasesInScope(12))
 		if len(imports) != 1 || imports[0].module != "SharedLib.One" {
 			t.Errorf("imports %v", imports)
 		}
@@ -3666,7 +3684,11 @@ end`
 end`
 		tf := NewTokenizedFile(src)
 		for _, line := range []int{6, 7, 10} {
-			got := (&Server{}).importsFor(tf, "valid", 1, line, nil)
+			offset := tf.lineStarts[line]
+			if line == 7 {
+				offset = strings.Index(src, "valid(n)")
+			}
+			got := (&Server{}).importsFor(tf, "valid", 1, line, offset, nil)
 			if line == 6 && len(got) != 0 || line != 6 && (len(got) != 1 || got[0].module != "SharedLib.Tools") {
 				t.Errorf("line %d: %v", line+1, got)
 			}
@@ -3690,7 +3712,7 @@ end`
 			{6, 1, []string{"SharedLib.Base"}}, {6, 2, nil},
 		} {
 			var got []string
-			for _, imp := range (&Server{}).importsFor(tf, "valid", tc.arity, tc.line, nil) {
+			for _, imp := range (&Server{}).importsFor(tf, "valid", tc.arity, tc.line, tf.lineStarts[tc.line], nil) {
 				got = append(got, imp.module)
 			}
 			if !slices.Equal(got, tc.want) {
@@ -3896,6 +3918,11 @@ func TestDepthTrackingConsistency(t *testing.T) {
 		line   int
 		wantOK bool // should not crash or return garbage
 	}{
+		{
+			name: "incomplete grouped branch with a local import",
+			text: "defmodule MyApp.Worker do\n  def run(x) do\n    if x, do: (\n      import SharedLib.One\n      decorate(x",
+			line: 4, wantOK: true,
+		},
 		{
 			name: "incomplete sibling guard with nested import",
 			text: "defmodule MyApp.Worker do\n  def run(x) do\n    case x do\n      :ok ->\n        import SharedLib.One\n        :ok\n      y when valid(y",

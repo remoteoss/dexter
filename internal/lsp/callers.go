@@ -84,7 +84,8 @@ func (r *CallerResolver) CallersOf(filePath string, line int, module, name strin
 		}
 		var callers []Caller
 		for _, clause := range fc.shared[line] {
-			for target := range clause.calls {
+			for _, call := range clause.calls {
+				target := call.callTarget
 				if target.function != name || known && target.arity >= 0 && !family[target.arity] {
 					continue
 				}
@@ -96,7 +97,7 @@ func (r *CallerResolver) CallersOf(filePath string, line int, module, name strin
 						aliases = tf.ExtractAliasesInScope(line - 1)
 						r.s.mergeAliasesFromUseTokenized(tf, aliases)
 					}
-					mod, _ = r.s.resolveBareFunctionModuleWithOrigin(filePath, tf, line-1, name, aliases, target.arity)
+					mod, _ = r.s.resolveBareFunctionModuleWithOrigin(filePath, tf, line-1, call.offset, name, aliases, target.arity)
 					if mod == "" {
 						mod = enclosing
 					}
@@ -218,42 +219,46 @@ type callTarget struct {
 	arity            int
 }
 
+type clauseCall struct {
+	callTarget
+	offset int
+}
+
 type sharedClause struct {
 	caller   Caller
 	minArity int
-	calls    map[callTarget]bool
+	calls    []clauseCall
 }
 
-// When several declarations share a line, the index alone cannot tell
-// which owns a call. Read only that clause's tokens, including interpolations.
-func clauseCalls(tf *TokenizedFile, start, end int) sharedClause {
+func (c *sharedClause) contains(target callTarget) bool {
+	return slices.ContainsFunc(c.calls, func(call clauseCall) bool { return call.callTarget == target })
+}
+
+// Read only the calls on the shared line within this declaration. The
+// declaration may have started earlier. Keep that line for navigation.
+func clauseCalls(tf *TokenizedFile, start, end, line int) sharedClause {
 	source, tokens := tf.source, tf.tokens
 	name, idx, ok := parser.StaticDeclarationName(source, tokens, len(tokens), start)
 	if !ok {
 		return sharedClause{}
 	}
 	arity, defaults, _, _ := parser.CollectDeclarationParams(source, tokens, len(tokens), idx+1)
-	line := tokens[start].Line
-	caller := Caller{Function: name, Arity: arity, Line: line}
-	calls := make(map[callTarget]bool)
+	caller := Caller{Function: name, Arity: arity, Line: tokens[start].Line}
+	var calls []clauseCall
 	walkBareCalls(source, tokens[start:end], tf.interp, tf.interpSpans, "", true, func(tok parser.Token, a int) {
 		if tok.Line == line {
-			calls[callTarget{"", parser.TokenText(source, tok), a}] = true
+			calls = append(calls, clauseCall{callTarget{"", parser.TokenText(source, tok), a}, tok.Start})
 		}
 	})
-	var aliases map[string]string
 	interp := parser.InterpArities{Source: source, Spans: tf.interpSpans}
 	for k, stream := range [][]parser.Token{tokens[start:end], tf.interp} {
 		w := parser.NewTokenWalker(source, stream)
-		if k == 1 {
-			w.SetPos(sort.Search(len(stream), func(i int) bool { return stream[i].Start >= tokens[start].Start }))
-		}
+		from := max(tokens[start].Start, tf.lineStarts[line-1])
+		w.SetPos(sort.Search(len(stream), func(i int) bool { return stream[i].Start >= from }))
 		for w.More() && w.Current().Line == line && w.Current().Start < tokens[end-1].End {
 			if w.CurrentKind() == parser.TokIdent {
 				if q, qualified := splitCallQualifier(source, stream, w.Pos()); qualified && q != "" {
-					if aliases == nil {
-						aliases = tf.ExtractAliasesInScope(line - 1)
-					}
+					aliases := tf.aliasesAt(line-1, w.Current().Start-tf.lineStarts[line-1])
 					var a int
 					if k == 1 {
 						a = interp.Arity(w.Current())
@@ -264,7 +269,7 @@ func clauseCalls(tf *TokenizedFile, start, end int) sharedClause {
 					if strings.HasPrefix(q, "__MODULE__") {
 						mod = parser.ResolveModuleRef(q, aliases, extractEnclosingModuleFromTokens(source, tokens, line-1))
 					}
-					calls[callTarget{mod, w.CurrentText(), a}] = true
+					calls = append(calls, clauseCall{callTarget{mod, w.CurrentText(), a}, w.Current().Start})
 				}
 			}
 			w.Advance()
@@ -296,15 +301,15 @@ func scanCallerSpans(source []byte) *fileCallers {
 		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop, parser.TokDefguard, parser.TokDefguardp:
 			headEnd := parser.ScanFunctionHeadEnd(source, tokens, i+1)
 			_, end := parser.ScanDeclarationBody(source, tokens, headEnd)
-			if prevStart >= 0 && tokens[prevStart].Line == tok.Line {
+			if prevStart >= 0 && lastLine(prevEnd) == tok.Line {
 				if fc.shared == nil {
 					fc.shared = make(map[int][]sharedClause)
 					fc.sharedFile = tf
 				}
 				if fc.shared[tok.Line] == nil {
-					fc.shared[tok.Line] = append(fc.shared[tok.Line], clauseCalls(tf, prevStart, prevEnd))
+					fc.shared[tok.Line] = append(fc.shared[tok.Line], clauseCalls(tf, prevStart, prevEnd, tok.Line))
 				}
-				fc.shared[tok.Line] = append(fc.shared[tok.Line], clauseCalls(tf, i, end))
+				fc.shared[tok.Line] = append(fc.shared[tok.Line], clauseCalls(tf, i, end, tok.Line))
 			}
 			prevStart, prevEnd = i, end
 			fc.defs = append(fc.defs, lineSpan{start: tok.Line, end: lastLine(end)})
@@ -434,15 +439,11 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 			}
 			last := tf.tokens[clause.end-1]
 			endLine := last.EndLine(tf.source)
-			// An end on its own line can be followed by another declaration
-			// after a semicolon. Its calls belong to the next clause.
-			if last.Kind == parser.TokEnd && clause.end >= 2 && tf.tokens[clause.end-2].EndLine(tf.source) < endLine {
-				endLine--
-			}
 			if refs, err := s.store.LookupRefsInRange(d.FilePath, d.Line, endLine); err == nil {
 				for _, r := range refs {
 					target := callTarget{r.Module, r.Function, r.Arity}
-					if r.Line == d.Line && clause.shared != nil && !clause.shared.calls[target] {
+					if r.Line == d.Line && clause.shared != nil && !clause.shared.contains(target) ||
+						r.Line == endLine && clause.tail != nil && !clause.tail.contains(target) {
 						continue
 					}
 					add(target, r.Line)
@@ -464,7 +465,7 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 				call := callTarget{"", name, a}
 				mod, ok := resolved[call]
 				if !ok {
-					mod, _ = s.resolveBareFunctionModuleWithOrigin(d.FilePath, tf, tok.Line-1, name, fi.aliases, a)
+					mod, _ = s.resolveBareFunctionModuleWithOrigin(d.FilePath, tf, tok.Line-1, tok.Start, name, fi.aliases, a)
 					// A macro can generate local helpers with computed names.
 					// Use the consumer BEAM only after source resolution fails.
 					if mod == "" {
@@ -529,8 +530,9 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 
 type clauseSpan struct {
 	start, end int
-	shared     *sharedClause
-	changes    []int // byte positions of local binding changes
+	shared     *sharedClause // first line also contains another statement
+	tail       *sharedClause // last line of a multiline clause does too
+	changes    []int         // byte positions of local binding changes
 }
 
 // clausesAt returns every declaration starting on the indexed line,
@@ -540,7 +542,6 @@ func clausesAt(tf *TokenizedFile, line int) iter.Seq[clauseSpan] {
 		tokens := tf.tokens
 		w := parser.NewTokenWalker(tf.source, tokens)
 		w.SetPos(sort.Search(len(tokens), func(i int) bool { return tokens[i].Line >= line }))
-		shared := false
 		for w.More() && w.Current().Line == line {
 			if !w.IsFunctionDefiningToken() {
 				w.Advance()
@@ -550,17 +551,46 @@ func clausesAt(tf *TokenizedFile, line int) iter.Seq[clauseSpan] {
 			head := parser.ScanFunctionHeadEnd(tf.source, tokens, start+1)
 			_, end := parser.ScanDeclarationBody(tf.source, tokens, head)
 			span := clauseSpan{start: start, end: end}
+			nestedBinding := false
 			for w.More() && w.Pos() < end {
-				if w.CurrentKind() == parser.TokImport || w.CurrentKind() == parser.TokUse ||
-					len(span.changes) > 0 && (w.CurrentKind() == parser.TokEnd || parser.StartsSiblingBranch(tf.source, tokens, w.Pos())) {
+				switch {
+				case w.CurrentKind() == parser.TokImport || w.CurrentKind() == parser.TokUse:
+					nestedBinding = nestedBinding || w.Depth() > 0
+					span.changes = append(span.changes, w.Current().Start)
+				case len(span.changes) > 0 && (w.CurrentKind() == parser.TokEnd || parser.StartsSiblingBranch(tf.source, tokens, w.Pos())):
 					span.changes = append(span.changes, w.Current().Start)
 				}
 				w.Advance()
 			}
-			shared = shared || w.CurrentKind() == parser.TokOther && w.Current().Line == line && w.CurrentText() == ";"
-			if shared {
-				c := clauseCalls(tf, start, end)
+			// Only clauses with a nested directive need the extra walk.
+			// Invalidate cached targets where the binding reader restores
+			// the outer imports, including between calls on the same line.
+			if nestedBinding {
+				groups := parser.NewTokenWalker(tf.source, tokens[:end])
+				groups.SetPos(start)
+				for ; groups.More(); groups.Advance() {
+					if groups.CurrentKind() == parser.TokOpenParen {
+						limit, targets := parser.ScanInlineBindings(tf.source, groups.Tokens, groups.Pos())
+						for _, target := range targets {
+							span.changes = append(span.changes, target.Start, target.End)
+						}
+						if limit > 0 && limit < end {
+							span.changes = append(span.changes, tokens[limit-1].End)
+						}
+					}
+				}
+				slices.Sort(span.changes)
+			}
+			// Check both edges. A multiline body can share its last line
+			// with the start of the next declaration.
+			semicolon := w.CurrentKind() == parser.TokOther && w.CurrentText() == ";"
+			if start > 0 && tokens[start-1].Line == line || semicolon && w.Current().Line == line {
+				c := clauseCalls(tf, start, end, line)
 				span.shared = &c
+			}
+			if semicolon && w.Current().Line != line {
+				c := clauseCalls(tf, start, end, w.Current().Line)
+				span.tail = &c
 			}
 			if !yield(span) {
 				return

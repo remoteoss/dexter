@@ -30,7 +30,10 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	var moduleStack []moduleFrame
 	// Inline modules and grouped inline function bodies have an expression
 	// boundary instead of an end token. Bound every reader to that expression.
-	type inlineScope struct{ outerLimit, moduleCount, outerDepth, outerStart int }
+	type inlineScope struct {
+		outerLimit, moduleCount, outerDepth, outerStart int
+		targets                                         PipeTargets
+	}
 	var inlineScopes []inlineScope
 	scopeStart := 0
 	depth := 0
@@ -48,8 +51,8 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	var injected []injectedRef
 
 	n := len(tokens)
-	enterInline := func(start, end int) {
-		inlineScopes = append(inlineScopes, inlineScope{n, len(moduleStack), depth, scopeStart})
+	enterInline := func(start, end int, targets PipeTargets) {
+		inlineScopes = append(inlineScopes, inlineScope{n, len(moduleStack), depth, scopeStart, targets})
 		scopeStart, n = start, end
 		tokens = tokens[:n]
 	}
@@ -82,6 +85,15 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		injectors map[string]injector
 	}
 	var scopes []blockScope
+	pipeScope := func(offset int) *blockScope {
+		if len(inlineScopes) > 0 && len(scopes) > 0 {
+			outer := &scopes[len(scopes)-1]
+			if outer.depth == depth && inlineScopes[len(inlineScopes)-1].targets.Contains(offset) {
+				return outer
+			}
+		}
+		return nil
+	}
 	restoreScope := func() {
 		b := scopes[len(scopes)-1]
 		aliases, injectors = b.aliases, b.injectors
@@ -289,7 +301,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			if start >= end {
 				return end
 			}
-			enterInline(start, end)
+			enterInline(start, end, nil)
 			frameDepth = -1 // closed at the expression boundary
 			body = start
 		}
@@ -319,7 +331,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	// lines, in blocks and in the editor. An interpolation's reduced token
 	// stream omits punctuation, so read its arity from the original span.
 	interpCalls := InterpArities{Source: source, Spans: interpSpans}
-	emitCall := func(name string, pos int, inInterp bool) {
+	emitCall := func(name string, pos int, inInterp bool, bindings map[string]injector) {
 		if elixirKeyword[name] {
 			return
 		}
@@ -327,7 +339,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		cm := currentModule()
 		arity, line := argsUnread, 0
 		var kind string
-		for mod, filter := range injectors {
+		for mod, filter := range bindings {
 			if arity == argsUnread && filter.Kind == "only" && !filter.Allows(name, -1) {
 				continue
 			}
@@ -454,7 +466,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				w.SetPos(start)
 				for w.NextIdentifier("") {
 					if !FollowsDot(interp, w.Pos()) {
-						emitCall(w.CurrentText(), w.Pos(), true)
+						emitCall(w.CurrentText(), w.Pos(), true, injectors)
 					}
 					w.Advance()
 				}
@@ -529,10 +541,23 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		switch tok.Kind {
 		case TokEOL, TokComment, TokString, TokHeredoc, TokSigil,
 			TokCharLiteral, TokAtom, TokNumber, TokOther,
-			TokDot, TokColon, TokOpenParen, TokCloseParen,
+			TokDot, TokColon, TokCloseParen,
 			TokOpenBracket, TokCloseBracket, TokOpenBrace, TokCloseBrace,
 			TokOpenAngle, TokCloseAngle, TokBackslash, TokRightArrow,
 			TokLeftArrow, TokAssoc, TokDoubleColon, TokComma, TokWhen:
+			i++
+			continue
+
+		case TokOpenParen:
+			// Declarations and inline modules already bounded their own
+			// expression. Nested keyword bodies (if x, do: (...)) need
+			// the same restoration on leaving the group.
+			if i != inlineBodyStart && i != scopeStart {
+				if end, targets := ScanInlineBindings(source, tokens, i); end != 0 {
+					enterInline(i, end, targets)
+					depth++
+				}
+			}
 			i++
 			continue
 
@@ -606,8 +631,8 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 						macroBodies = append(macroBodies, functionBody{depth: depth + 1, macro: macro})
 					} else {
 						inlineBodyStart, inlineMacro = InlineDeclarationBodyStart(source, tokens, headEnd), macro
-						if end := InlineBindingEnd(source, tokens, inlineBodyStart); end > 0 {
-							enterInline(declarationIdx, end)
+						if end, targets := ScanInlineBindings(source, tokens, inlineBodyStart); end > 0 {
+							enterInline(declarationIdx, end, targets)
 							depth++
 							macroBodies = append(macroBodies, functionBody{depth: depth, macro: macro})
 						}
@@ -966,7 +991,11 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			if fn := remoteFunctionToken(tokens, n, k); fn >= 0 {
 				funcName := tokenText(tokens[fn])
 				if !elixirKeyword[funcName] {
-					resolved := ResolveModuleRef(modName, aliases, cm)
+					bindings := aliases
+					if outer := pipeScope(tok.Start); outer != nil {
+						bindings = outer.aliases
+					}
+					resolved := ResolveModuleRef(modName, bindings, cm)
 					if resolved != "" {
 						refs = appendCallRefs(refs, tok.Line, Reference{Module: resolved, Function: funcName, Arity: callArity(source, tokens, n, fn), Line: tokens[fn].Line, FilePath: path, Kind: callKind(i)})
 					}
@@ -989,8 +1018,12 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			if tok.End-tok.Start == 5 && !FollowsDot(tokens, i) {
 				markQuote(i)
 			}
-			if len(injectors) > 0 {
-				emitCall(tokenText(tok), i, false)
+			bindings := injectors
+			if outer := pipeScope(tok.Start); outer != nil {
+				bindings = outer.injectors
+			}
+			if len(bindings) > 0 {
+				emitCall(tokenText(tok), i, false, bindings)
 			}
 			i++
 			continue
@@ -1008,11 +1041,12 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			}
 			lineEnd := i
 			for lineEnd < n && tokens[lineEnd].Kind != TokEOL && tokens[lineEnd].Kind != TokEOF && !isSemicolon(source, tokens[lineEnd]) {
+				// A nested branch can open on the declaration line. The
+				// main walk must see its opener before any directives.
+				if tokens[lineEnd].Kind == TokOpenParen && lineEnd > i && inlineBindingStart(source, tokens, lineEnd) {
+					break
+				}
 				lineEnd++
-			}
-			// Let the main walk process directives in `def f, do: (import ...; ...)`.
-			if inlineBodyStart > i && inlineBodyStart < lineEnd && tokens[inlineBodyStart].Kind == TokOpenParen {
-				lineEnd = inlineBodyStart
 			}
 
 			if lineStart == lineEnd {
@@ -1035,7 +1069,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				w.SetPos(lineStart + 1)
 				for w.NextIdentifier("") {
 					if decl || tokens[w.Pos()-1].Kind == TokPipe {
-						emitCall(w.CurrentText(), w.Pos(), false)
+						emitCall(w.CurrentText(), w.Pos(), false, injectors)
 					}
 					w.Advance()
 				}
@@ -1340,7 +1374,7 @@ func CollectDeclarationParams(source []byte, tokens []Token, n, i int) (int, int
 		i++
 	}
 	if i >= 2 {
-		if _, right, ok := declarationOperator(source, tokens[:n], i-1); ok {
+		if _, right, ok := infixOperator(source, tokens[:n], i-1); ok {
 			_, defaults, names, end := collectParamList(source, tokens, n, right, true)
 			lhs := ""
 			if tokens[i-2].Kind == TokIdent {
