@@ -10265,47 +10265,47 @@ func (s *Server) PrepareCallHierarchy(ctx context.Context, params *protocol.Call
 	return []protocol.CallHierarchyItem{item}, nil
 }
 
-// extractCallHierarchyArity reads either Go or JSON-decoded hierarchy data.
-func extractCallHierarchyArity(data interface{}) (module, function string, arity int, hasArity bool) {
-	var arityText string
-	if m, ok := data.(map[string]interface{}); ok {
-		module, _ = m["module"].(string)
-		function, _ = m["function"].(string)
-		arityText, _ = m["arity"].(string)
-	} else if m, ok := data.(map[string]string); ok {
-		module = m["module"]
-		function = m["function"]
-		arityText = m["arity"]
+// The item can come directly from PrepareCallHierarchy or back through JSON.
+func hierarchyField(data any, key string) string {
+	switch fields := data.(type) {
+	case map[string]any:
+		value, _ := fields[key].(string)
+		return value
+	case map[string]string:
+		return fields[key]
 	}
-	if a, err := strconv.Atoi(arityText); err == nil && arityText != "" {
-		arity, hasArity = a, true
+	return ""
+}
+
+func extractCallHierarchyArity(data any) (module, function string, arity int, hasArity bool) {
+	module, function = hierarchyField(data, "module"), hierarchyField(data, "function")
+	arity, err := strconv.Atoi(hierarchyField(data, "arity"))
+	if err != nil || arity < 0 {
+		return module, function, -1, false
+	}
+	return module, function, arity, true
+}
+
+// Both directions must distinguish unknown arity from /0. A stale quote
+// must never fall back to the same-named export of the injector.
+func (s *Server) hierarchyTarget(item protocol.CallHierarchyItem) (module, name string, arity int, quoted []store.LookupResult, ok bool) {
+	module, name, arity, _ = extractCallHierarchyArity(item.Data)
+	ok = module != "" && name != ""
+	if ok && hierarchyField(item.Data, "quoted") == "true" {
+		quoted = s.quotedDeclaration(module, name, uriToPath(item.URI), int(item.Range.Start.Line)+1, arity)
+		ok = len(quoted) > 0
 	}
 	return
 }
 
-// The item can come directly from PrepareCallHierarchy or back through JSON.
-func (s *Server) hierarchyQuote(item protocol.CallHierarchyItem, module, name string, arity int) []store.LookupResult {
-	var quoted bool
-	switch data := item.Data.(type) {
-	case map[string]interface{}:
-		quoted = data["quoted"] == "true"
-	case map[string]string:
-		quoted = data["quoted"] == "true"
-	}
-	if !quoted {
-		return nil
-	}
-	return s.quotedDeclaration(module, name, uriToPath(item.URI), int(item.Range.Start.Line)+1, arity)
-}
-
 func (s *Server) IncomingCalls(ctx context.Context, params *protocol.CallHierarchyIncomingCallsParams) ([]protocol.CallHierarchyIncomingCall, error) {
-	module, functionName, arity, hasArity := extractCallHierarchyArity(params.Item.Data)
-	if module == "" || functionName == "" {
+	module, functionName, arity, quoted, ok := s.hierarchyTarget(params.Item)
+	if !ok {
 		return nil, nil
 	}
+	hasArity := arity >= 0
 
 	// The same sites as find-references, the CLI, and MCP.
-	quoted := s.hierarchyQuote(params.Item, module, functionName, arity)
 	var quotedCallers map[int][]Caller
 	if len(quoted) > 0 {
 		quotedCallers = make(map[int][]Caller)
@@ -10400,17 +10400,14 @@ func (s *Server) callerItem(filePath string, caller Caller, quoted bool) protoco
 }
 
 func (s *Server) OutgoingCalls(ctx context.Context, params *protocol.CallHierarchyOutgoingCallsParams) ([]protocol.CallHierarchyOutgoingCall, error) {
-	module, functionName, arity, known := extractCallHierarchyArity(params.Item.Data)
-	if module == "" || functionName == "" {
+	module, functionName, arity, quoted, ok := s.hierarchyTarget(params.Item)
+	if !ok {
 		return nil, nil
-	}
-	if !known {
-		arity = -1
 	}
 	var callees []Callee
 	var err error
-	if rows := s.hierarchyQuote(params.Item, module, functionName, arity); len(rows) > 0 {
-		callees, err = s.calleesFrom(module, functionName, arity, rows)
+	if len(quoted) > 0 {
+		callees, err = s.calleesFrom(module, functionName, arity, quoted)
 	} else {
 		callees, err = s.calleesOf(module, functionName, arity)
 	}

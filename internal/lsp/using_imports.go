@@ -354,9 +354,15 @@ func (s *Server) quotedDeclaration(module, name, path string, line, arity int) [
 	}
 	for _, body := range entry.bodies() {
 		for _, d := range body.inlineDefs[name] {
-			if d.line == line {
+			if d.line == line && (arity < 0 || d.arity == arity) {
 				q := quotedDefs{module: module, path: path, defs: body.inlineDefs}
-				return q.lookup(name, arity)
+				rows := q.lookup(name, arity)
+				if arity < 0 {
+					// The item still identifies the declaration even when
+					// the client omitted its arity.
+					rows = slices.DeleteFunc(rows, func(r store.LookupResult) bool { return r.Line != line })
+				}
+				return rows
 			}
 		}
 	}

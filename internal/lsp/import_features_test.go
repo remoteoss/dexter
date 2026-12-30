@@ -611,3 +611,59 @@ end
 	checkElixir(t, src+checks)
 	checkElixir(t, renamed+checks)
 }
+
+// A client can return a hierarchy item without arity. The source line
+// still distinguishes the quoted definition from the injector's export.
+func TestImportBindingHierarchyArity(t *testing.T) {
+	const src = `defmodule SharedLib.Tools do
+  def echo(value), do: value
+end
+defmodule SharedLib.Base do
+  def decorate(value), do: {:export, value}
+  defmacro __using__(_) do
+    quote do
+      import unquote(__MODULE__), only: []
+      def decorate(), do: :zero
+      def decorate(value), do: SharedLib.Tools.echo(value)
+    end
+  end
+end
+defmodule MyApp.Worker do
+  use SharedLib.Base
+  def run(), do: decorate(1)
+  def empty(), do: decorate()
+  def other(), do: SharedLib.Base.decorate(1)
+end
+`
+	f := bbFile{"lib/worker.ex", src}
+	s, cleanup := bbServer(t, f)
+	defer cleanup()
+	uri := bbOpen(t, s, f)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		line          int
+		arity, caller string
+		out           int
+	}{
+		{10, "", "MyApp.Worker.run/0", 1},
+		{10, "1", "MyApp.Worker.run/0", 1},
+		{9, "0", "MyApp.Worker.empty/0", 0},
+		{9, "", "MyApp.Worker.empty/0", 0},
+		{10, "0", "", 0}, // stale item must never fall back to the export
+	} {
+		data := map[string]any{"module": "SharedLib.Base", "function": "decorate", "quoted": "true"}
+		if tc.arity != "" {
+			data["arity"] = tc.arity
+		}
+		item := protocol.CallHierarchyItem{URI: protocol.DocumentURI(uri), Range: lineRange(tc.line - 1), Data: data}
+		in, err := s.IncomingCalls(ctx, &protocol.CallHierarchyIncomingCallsParams{Item: item})
+		if err != nil || tc.caller == "" && len(in) != 0 || tc.caller != "" && (len(in) != 1 || in[0].From.Name != tc.caller) {
+			t.Errorf("line %d arity %q: want caller %q, got %v, %v", tc.line, tc.arity, tc.caller, in, err)
+		}
+		out, err := s.OutgoingCalls(ctx, &protocol.CallHierarchyOutgoingCallsParams{Item: item})
+		if err != nil || len(out) != tc.out || len(out) == 1 && out[0].To.Name != "SharedLib.Tools.echo" {
+			t.Errorf("line %d arity %q: outgoing %v, %v", tc.line, tc.arity, out, err)
+		}
+	}
+	checkElixir(t, src+"1 = MyApp.Worker.run()\n:zero = MyApp.Worker.empty()\n{:export, 1} = MyApp.Worker.other()\n")
+}
