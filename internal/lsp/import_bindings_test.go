@@ -378,6 +378,12 @@ func TestCallHierarchyImportReuse(t *testing.T) {
 	if local > 2*module {
 		t.Errorf("repeated calls allocated %.0f objects with a local import, %.0f at module level", local, module)
 	}
+	// Four times as many occurrences of one target should grow the
+	// result slices without allocating a new name for every occurrence.
+	longer := testing.AllocsPerRun(3, repeatedImportCalls(t, 1000, true))
+	if longer > 2*local {
+		t.Errorf("repeated calls allocated %.0f objects for 1000 calls, %.0f for 250", longer, local)
+	}
 }
 
 func BenchmarkCalleesOfImports(b *testing.B) {

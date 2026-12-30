@@ -1248,7 +1248,8 @@ func readBindings(source []byte, tokens []parser.Token, targetLine, offset int, 
 		aliases map[string]string
 	}
 
-	var stack []moduleFrame
+	// Most queries need just the enclosing module and one local scope.
+	stack := make([]moduleFrame, 0, 2)
 	w := parser.NewTokenWalker(source, tokens)
 	var topAliases map[string]string
 

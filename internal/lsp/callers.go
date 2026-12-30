@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"bytes"
 	"cmp"
 	"iter"
 	"os"
@@ -421,8 +422,15 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 			data, readErr := os.ReadFile(d.FilePath)
 			if readErr == nil {
 				tf := newTokenizedFileBytes(data)
-				fi = &fileInfo{tf: tf, aliases: tf.ExtractAliases()}
-				s.mergeAliasesFromUseTokenized(tf, fi.aliases)
+				fi = &fileInfo{tf: tf}
+				// Bare calls only need the file's aliases for use chains.
+				// Direct imports bind their own aliases at the import token.
+				if bytes.Contains(data, []byte("use")) {
+					fi.aliases = tf.ExtractAliases()
+					s.mergeAliasesFromUseTokenized(tf, fi.aliases)
+				} else {
+					fi.aliases = map[string]string{}
+				}
 			}
 			files[d.FilePath] = fi
 		}
@@ -453,14 +461,23 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 			// lookups until a directive or the end of its scope changes them.
 			resolved := make(map[callTarget]string)
 			changes := clause.changes
+			var lastCall callTarget
 			walkBareCalls(tf.source, tf.tokens[clause.start:clause.end], tf.interp, tf.interpSpans, "", true, func(tok parser.Token, a int) {
+				for len(changes) > 0 && changes[0] <= tok.Start {
+					clear(resolved)
+					lastCall = callTarget{}
+					changes = changes[1:]
+				}
+				// Compare bytes before allocating a name or hashing the same key again.
+				if lastCall.arity == a && lastCall.function == string(tf.source[tok.Start:tok.End]) {
+					if lastCall.module != "" {
+						add(lastCall, tok.Line)
+					}
+					return
+				}
 				name := parser.TokenText(tf.source, tok)
 				if parser.IsElixirKeyword(name) {
 					return
-				}
-				for len(changes) > 0 && changes[0] <= tok.Start {
-					clear(resolved)
-					changes = changes[1:]
 				}
 				call := callTarget{"", name, a}
 				mod, ok := resolved[call]
@@ -483,8 +500,9 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 					}
 					resolved[call] = mod
 				}
+				lastCall = callTarget{mod, name, a}
 				if mod != "" {
-					add(callTarget{mod, name, a}, tok.Line)
+					add(lastCall, tok.Line)
 				}
 			})
 		}
