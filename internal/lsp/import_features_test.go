@@ -1889,6 +1889,82 @@ end
 	}
 }
 
+func TestReferenceNamesMultipleQuotedProviders(t *testing.T) {
+	const providers = `defmodule SharedLib.First do
+  defmacro __using__(_) do
+    quote do
+      def work(), do: :empty
+      def work(x), do: {:first, x}
+    end
+  end
+end
+defmodule SharedLib.Second do
+  defmacro __using__(_) do
+    quote do
+      def work(x, y), do: {:second, x, y}
+    end
+  end
+end
+`
+	const consumers = `defmodule MyApp.Worker do
+  use SharedLib.First
+  use SharedLib.Second
+  def zero(), do: work()
+  def one(), do: work(1)
+  def two(), do: work(1, 2)
+end
+defmodule MyApp.Caller do
+  def zero(), do: MyApp.Worker.work()
+  def one(), do: MyApp.Worker.work(1)
+  def two(), do: MyApp.Worker.work(1, 2)
+end
+`
+	// This file only uses the first provider. A scan rooted at the last
+	// provider cannot discover its calls, even when both providers share a file.
+	const other = `defmodule MyApp.Other do
+  use SharedLib.First
+  def run(), do: work(1)
+end
+`
+	for _, mixed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("mixed=%t", mixed), func(t *testing.T) {
+			src := consumers
+			shift := 0
+			if mixed {
+				src = strings.Replace(src, "def zero(), do: work()", "def work(a, b, c), do: {a, b, c}\n  def three(), do: work(1, 2, 3)\n  def zero(), do: work()", 1)
+				shift = 2
+			}
+			s, cleanup := bbServer(t, bbFile{"lib/providers.ex", providers}, bbFile{"lib/consumers.ex", src}, bbFile{"lib/other.ex", other})
+			defer cleanup()
+			for _, arity := range []int{-1, 0, 1, 2} {
+				refs, err := s.ReferenceNames("MyApp.Worker", "work", NameReferenceOptions{Kind: NameKindCallable, IncludeDeclaration: true, HasArity: arity >= 0, Arity: arity})
+				if err != nil {
+					t.Fatal(err)
+				}
+				var want []string
+				for a, head := range []int{4, 5, 12} {
+					if arity < 0 || arity == a {
+						want = append(want, fmt.Sprintf("lib/providers.ex:%d", head), fmt.Sprintf("lib/consumers.ex:%d", 4+a+shift), fmt.Sprintf("lib/consumers.ex:%d", 9+a+shift))
+						if a == 1 {
+							want = append(want, "lib/other.ex:3")
+						}
+					}
+				}
+				if arity < 0 && mixed {
+					want = append(want, "lib/consumers.ex:4", "lib/consumers.ex:5")
+				}
+				got := nameLines(refs, s.projectRoot)
+				slices.Sort(got)
+				slices.Sort(want)
+				if !slices.Equal(got, want) {
+					t.Errorf("work arity %d: got %v, want %v", arity, got, want)
+				}
+			}
+			checkElixir(t, providers+src+other+":empty = MyApp.Worker.zero()\n{:first, 1} = MyApp.Caller.one()\n{:second, 1, 2} = MyApp.Caller.two()\n{:first, 1} = MyApp.Other.run()\n")
+		})
+	}
+}
+
 func TestReferenceNamesDirectInjectedAndMixedArities(t *testing.T) {
 	s, cleanup := setupTestServer(t)
 	defer cleanup()

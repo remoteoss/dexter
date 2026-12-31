@@ -556,10 +556,21 @@ defmodule SharedLib.Worker do
 end
 `
 	checkNavigation(t, src, "valid", []int{2, 3, 6, 9})
+	checkNavigation(t, src, "normalize", []int{11, 7})
 	indexFile(t, s.store, s.projectRoot, "lib/worker.ex", src)
-	in, err := s.IncomingCalls(context.Background(), &protocol.CallHierarchyIncomingCallsParams{
-		Item: protocol.CallHierarchyItem{Data: map[string]string{"module": "MyApp.Worker", "function": "valid"}},
+	doc := pathToURI(filepath.Join(s.projectRoot, "lib/worker.ex"))
+	s.docs.Set(string(doc), src)
+	l, c := position(t, src, "when valid(x) and x < 0", "valid")
+	items, err := s.PrepareCallHierarchy(t.Context(), &protocol.CallHierarchyPrepareParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: doc},
+			Position:     protocol.Position{Line: l, Character: c},
+		},
 	})
+	if err != nil || len(items) != 1 || items[0].Name != "MyApp.Worker.valid/1" {
+		t.Fatalf("private guard hierarchy = %v, %v", items, err)
+	}
+	in, err := s.IncomingCalls(context.Background(), &protocol.CallHierarchyIncomingCallsParams{Item: items[0]})
 	if err != nil {
 		t.Fatal(err)
 	}

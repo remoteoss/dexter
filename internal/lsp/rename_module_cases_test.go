@@ -67,6 +67,16 @@ func TestRenameModule_AliasCases(t *testing.T) {
 			want: map[string]string{"lib/a/u.ex": "F.Baz.hi()"},
 		},
 		{
+			name: "same-line namespace alias rebinding",
+			files: map[string]string{
+				"lib/a/foo/bar.ex": bar,
+				"lib/b/foo/bar.ex": "defmodule B.Foo.Bar do\n  def hi, do: :other\nend\n",
+				"lib/a/u.ex":       "defmodule A.U do\n  alias A.Foo, as: F; def x, do: F.Bar.hi(); alias B.Foo, as: F; def y, do: F.Bar.hi()\nend\n",
+			},
+			from: "A.Foo.Bar", to: "A.Foo.Baz",
+			want: map[string]string{"lib/a/u.ex": "alias A.Foo, as: F; def x, do: F.Baz.hi(); alias B.Foo, as: F; def y, do: F.Bar.hi()"},
+		},
+		{
 			name: "as: alias of an ancestor namespace, leaving it",
 			files: map[string]string{
 				"lib/a/u.ex":         "defmodule A.U do\n  alias A.Foo, as: F\n  def x, do: F.Bar.hi()\n  def y, do: F.Thing.t()\nend\n",

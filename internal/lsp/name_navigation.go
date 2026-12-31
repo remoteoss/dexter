@@ -267,22 +267,8 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 	}
 	injectors := append([]string(nil), opts.InjectorModules...)
 	var injectorCh chan []string
-	if function != "" && function != "__using__" && len(injectors) == 0 {
-		injectorCh = make(chan []string, 1)
-		go func() {
-			defer func() {
-				if value := recover(); value != nil {
-					s.index.reporter.Panicked("request", "the search for __using__ injectors", value, debug.Stack())
-					injectorCh <- nil
-				}
-			}()
-			injectorCh <- s.findModulesWhoseUsingImports(module)
-		}()
-	}
-
 	var moduleRefs []store.ReferenceResult
 	var defs []store.LookupResult
-	var extraQuotedMod string
 	var extraQuotedRows []store.LookupResult
 	var err error
 	if function != "" && function != "__using__" {
@@ -300,16 +286,27 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 						return s.quotedReferences(ctx, injMod, function, opts)
 					}
 				}
-			} else if !hasDirectCallable(defs, -1, false) {
-				if injMod, qRows := s.lookupQuotedThroughUseOf(module, function, -1); len(qRows) > 0 {
-					opts.quoted = qRows
-					return s.quotedReferences(ctx, injMod, function, opts)
-				}
 			} else if len(s.usingProviders().unique) > 0 {
-				if injMod, qRows := s.lookupQuotedThroughUseOf(module, function, -1); hasUnoverriddenQuotedCallable(defs, qRows) {
-					extraQuotedMod, extraQuotedRows = injMod, qRows
+				_, extraQuotedRows = s.lookupQuotedThroughUseOf(module, function, -1)
+				if len(extraQuotedRows) > 0 && !hasDirectCallable(defs, -1, false) {
+					return s.appendQuotedReferences(ctx, function, opts, nil, extraQuotedRows, nil)
 				}
 			}
+		}
+		// A quoted-only request returns above. Do not start a second,
+		// unused provider search that would outlive that request.
+		if len(injectors) == 0 && s.index.backgroundWork.start() {
+			injectorCh = make(chan []string, 1)
+			go func() {
+				defer s.index.backgroundWork.done()
+				defer func() {
+					if value := recover(); value != nil {
+						s.index.reporter.Panicked("request", "the search for __using__ injectors", value, debug.Stack())
+						injectorCh <- nil
+					}
+				}()
+				injectorCh <- s.findModulesWhoseUsingImports(module)
+			}()
 		}
 		moduleRefs, _ = s.store.LookupReferences(module, "")
 	}
@@ -474,33 +471,38 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 	if err != nil || len(extraQuotedRows) == 0 {
 		return locs, err
 	}
-	seen := make(map[nameLocationKey]struct{}, len(locs))
-	for _, loc := range locs {
-		seen[nameLocationKey{loc.FilePath, loc.Line}] = struct{}{}
-	}
-	type quoteKey struct {
-		path string
-		line int
-	}
-	doneQuotes := make(map[quoteKey]bool)
-	for _, q := range extraQuotedRows {
-		if !parser.IsFunctionKind(q.Kind) || hasDirectCallable(defs, q.Arity, true) {
+	return s.appendQuotedReferences(ctx, function, opts, defs, extraQuotedRows, locs)
+}
+
+// A name-wide query can span several providers and distinct declaration
+// lines in one quote. Each head needs its own origin and default-arity family.
+func (s *Server) appendQuotedReferences(ctx context.Context, name string, opts NameReferenceOptions, direct, quoted []store.LookupResult, locs []NameLocation) ([]NameLocation, error) {
+	var seen map[nameLocationKey]struct{}
+	for i, q := range quoted {
+		if !parser.IsFunctionKind(q.Kind) || hasDirectCallable(direct, q.Arity, true) {
 			continue
 		}
-		qk := quoteKey{q.FilePath, q.Line}
-		if doneQuotes[qk] {
+		// Default arguments produce consecutive rows for the same head.
+		if i > 0 && quoted[i-1].FilePath == q.FilePath && quoted[i-1].Line == q.Line && !hasDirectCallable(direct, quoted[i-1].Arity, true) {
 			continue
 		}
-		doneQuotes[qk] = true
-		qOpts := opts
-		qOpts.quoted = []store.LookupResult{q}
-		qOpts.Arity = q.Arity
-		qOpts.HasArity = true
-		qLocs, qErr := s.quotedReferences(ctx, extraQuotedMod, function, qOpts)
-		if qErr != nil {
-			return nil, qErr
+		opts.quoted = quoted[i : i+1]
+		opts.Arity, opts.HasArity = q.Arity, true
+		refs, err := s.quotedReferences(ctx, q.Module, name, opts)
+		if err != nil {
+			return nil, err
 		}
-		for _, loc := range qLocs {
+		if len(locs) == 0 {
+			locs = refs
+			continue
+		}
+		if seen == nil {
+			seen = make(map[nameLocationKey]struct{}, len(locs)+len(refs))
+			for _, loc := range locs {
+				seen[nameLocationKey{loc.FilePath, loc.Line}] = struct{}{}
+			}
+		}
+		for _, loc := range refs {
 			appendNameLocation(&locs, seen, loc)
 		}
 	}

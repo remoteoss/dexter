@@ -735,10 +735,7 @@ func (s *Server) resolveQualifiedCallee(k callTarget, opts NameLookupOptions) (l
 		return s.lookupLocations(results, opts.ExcludeStdlib), ""
 	}
 	if injMod, qRows := s.lookupPublicQuotedThroughUseOf(k.module, k.function, k.arity); len(qRows) > 0 {
-		qRows = filterPublicCallables(qRows)
-		if len(qRows) > 0 {
-			return s.lookupLocations(qRows, opts.ExcludeStdlib), injMod
-		}
+		return s.lookupLocations(qRows, opts.ExcludeStdlib), injMod
 	}
 	if generated, found := s.generatedSymbol(k.module, "", k.function); found && len(generated) > 0 {
 		genResults, genErr := s.generatedNameResults(k.module, generated, opts)

@@ -62,6 +62,18 @@ func checkNavigationSites(t *testing.T, src, name string, sites navigationSites)
 		if len(defs) != 1 || defs[0].URI != doc || int(defs[0].Range.Start.Line)+1 != lines[0] {
 			t.Fatalf("cursor line %d: definitions %v, want line %d", line, defs, lines[0])
 		}
+		// Exercise the editor entry point as well as the direct hierarchy
+		// queries in the compiler comparison. A valid edge is of no use if
+		// the client cannot prepare its item from this occurrence.
+		items, err := s.PrepareCallHierarchy(t.Context(), &protocol.CallHierarchyPrepareParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: doc},
+				Position:     protocol.Position{Line: l, Character: c + uint32(len(name)/2)},
+			},
+		})
+		if err != nil || len(items) != 1 || items[0].URI != doc || int(items[0].Range.Start.Line)+1 != lines[0] {
+			t.Fatalf("cursor line %d: prepared hierarchy %v, %v, want declaration on line %d", line, items, err, lines[0])
+		}
 		var got []int
 		for _, ref := range referencesAt(t, s, string(doc), l, c) {
 			if ref.URI != doc {

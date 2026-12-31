@@ -13,7 +13,7 @@ import (
 )
 
 func moduleUseCalls(fileText, module string) []UseCall {
-	return (*Server)(nil).moduleUseCalls(fileText, module)
+	return usesOfModule((*Server)(nil).moduleLevelUses(NewTokenizedFile(fileText)), module)
 }
 
 func TestModuleUseCalls_OwnershipAndOptions(t *testing.T) {
