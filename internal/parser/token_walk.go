@@ -529,10 +529,11 @@ func scanQuoteBodyAt(source []byte, tokens []Token, from, do int) (start, end in
 		return do + 1, ScanBlockEnd(tokens, do), opts.allowUnquote()
 	}
 	start, end = do+2, inlineQuoteEnd(source, tokens, do)
-	// In an inline keyword list, do: need not be the last option.
+	// In an inline keyword list, do: need not be the last option. Any
+	// trailing quote option runs in the caller's scope outside the quoted AST.
 	if end > start {
 		body := source[tokens[start].Start:tokens[end-1].End]
-		if bytes.Contains(body, []byte("unquote:")) || bytes.Contains(body, []byte("bind_quoted:")) {
+		if bytes.IndexByte(body, ':') >= 0 {
 			w := NewTokenWalker(source, tokens[:end])
 			w.SetPos(start)
 			for ; w.More(); w.Advance() {
@@ -540,18 +541,33 @@ func scanQuoteBodyAt(source []byte, tokens []Token, from, do int) (start, end in
 					continue
 				}
 				key := NextSigToken(tokens, end, w.Pos()+1)
-				if key+1 < end && tokens[key+1].Kind == TokColon {
-					switch TokenText(source, tokens[key]) {
-					case "unquote", "bind_quoted":
-						opts.scan(source, tokens, key, end)
-						end = w.Pos()
-						return start, end, opts.allowUnquote()
+				var optName string
+				if key+1 < end && tokens[key].Kind == TokIdent && tokens[key+1].Kind == TokColon {
+					optName = TokenText(source, tokens[key])
+				} else if key < end && tokens[key].Kind == TokOpenBrace {
+					k := NextSigToken(tokens, end, key+1)
+					comma := NextSigToken(tokens, end, k+1)
+					if comma < end && tokens[k].Kind == TokAtom && tokens[comma].Kind == TokComma {
+						optName = TokenText(source, tokens[k])[1:]
 					}
+				}
+				if isQuoteOptionKey(optName) {
+					opts.scan(source, tokens, key, end)
+					end = w.Pos()
+					return start, end, opts.allowUnquote()
 				}
 			}
 		}
 	}
 	return start, end, opts.allowUnquote()
+}
+
+func isQuoteOptionKey(name string) bool {
+	switch name {
+	case "unquote", "bind_quoted", "location", "context", "generated", "file", "line":
+		return true
+	}
+	return false
 }
 
 type quoteOptions struct {

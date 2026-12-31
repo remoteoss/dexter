@@ -554,3 +554,31 @@ end
 		t.Fatalf("got calls %v, want %v", calls, want)
 	}
 }
+
+func TestInlineQuoteTrailingOptionsResolveCallerScope(t *testing.T) {
+	const src = `defmodule SharedLib.Provider do
+  def path(), do: "custom.ex"
+  def line_no(), do: 42
+  def a(), do: quote(file: __MODULE__.path(), do: __MODULE__.caller_only())
+  def b(), do: quote(do: __MODULE__.caller_only(), file: __MODULE__.path(), line: __MODULE__.line_no())
+end
+`
+	_, refs, err := ParseText("provider.ex", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	for _, r := range refs {
+		if r.Function != "" {
+			calls = append(calls, fmt.Sprintf("%s.%s/%d@%d:%s", r.Module, r.Function, r.Arity, r.Line, r.Kind))
+		}
+	}
+	want := []string{
+		"SharedLib.Provider.path/0@4:call",
+		"SharedLib.Provider.path/0@5:call",
+		"SharedLib.Provider.line_no/0@5:call",
+	}
+	if fmt.Sprint(calls) != fmt.Sprint(want) {
+		t.Fatalf("got calls %v, want %v", calls, want)
+	}
+}

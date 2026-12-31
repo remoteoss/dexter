@@ -2439,16 +2439,41 @@ func publicOnly(results []store.LookupResult) []store.LookupResult {
 // than none. Callers must apply this only when the call site's enclosing module
 // differs from the module that was looked up.
 func filterOutPrivate(results []store.LookupResult) []store.LookupResult {
+	public := filterPublic(results)
+	if len(public) > 0 {
+		return public
+	}
+	return results
+}
+
+func filterPublic(results []store.LookupResult) []store.LookupResult {
 	var public []store.LookupResult
 	for _, r := range results {
 		if !parser.IsPrivateFunctionKind(r.Kind) {
 			public = append(public, r)
 		}
 	}
-	if len(public) > 0 {
-		return public
+	return public
+}
+
+func filterCallables(results []store.LookupResult) []store.LookupResult {
+	var callables []store.LookupResult
+	for _, r := range results {
+		if parser.IsFunctionKind(r.Kind) {
+			callables = append(callables, r)
+		}
 	}
-	return results
+	return callables
+}
+
+func filterPublicCallables(results []store.LookupResult) []store.LookupResult {
+	var callables []store.LookupResult
+	for _, r := range results {
+		if parser.IsFunctionKind(r.Kind) && !parser.IsPrivateFunctionKind(r.Kind) {
+			callables = append(callables, r)
+		}
+	}
+	return callables
 }
 
 // byKindForContext picks the definitions that match how the name is written:
@@ -3686,6 +3711,13 @@ func (s *Server) lookupQuotedThroughUseOf(module, name string, arity int) (strin
 	return injector, rows
 }
 
+// lookupPublicQuotedThroughUseOf restricts consumer lookup to exported quoted
+// declarations, matching Elixir remote call visibility (Mod.fun).
+func (s *Server) lookupPublicQuotedThroughUseOf(module, name string, arity int) (string, []store.LookupResult) {
+	injector, rows, _ := s.lookupUseDefinition(module, name, arity, NameLookupOptions{Kind: NameKindCallable, publicOnly: true})
+	return injector, rows
+}
+
 func (s *Server) lookupUseDefinition(module, name string, arity int, opts NameLookupOptions) (string, []store.LookupResult, store.LookupResult) {
 	mods, err := s.store.LookupModule(module)
 	if err != nil || len(mods) == 0 {
@@ -3718,6 +3750,11 @@ func (s *Server) lookupUseCalls(calls []UseCall, name string, arity int, opts Na
 		}
 		for _, q := range slices.Backward(expansion.inline) {
 			matches := q.lookup(name, arity)
+			if opts.publicOnly {
+				matches = filterPublic(matches)
+			} else if opts.External {
+				matches = filterOutPrivate(matches)
+			}
 			if len(matches) == 0 {
 				continue
 			}
@@ -5243,7 +5280,7 @@ func (s *Server) resolveBareFunctionInScope(filePath string, tf *TokenizedFile, 
 		if !imp.filter.Allows(functionName, arity) {
 			continue
 		}
-		if _, results := s.lookupQuotedThroughUseOf(imp.module, functionName, arity); hasCallable(results, arity, &imp.filter) {
+		if _, results := s.lookupPublicQuotedThroughUseOf(imp.module, functionName, arity); hasCallable(results, arity, &imp.filter) {
 			return imp.module, nil, false
 		}
 	}
@@ -6766,9 +6803,10 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 			}
 		}
 		if err == nil && !tf.InTypespecAt(lineNum, col) {
+			results = filterPublic(results)
 			arity := tf.bareArity(lineNum, col, functionName)
 			if !hasCallable(results, arity, nil) {
-				if _, injected := s.lookupQuotedThroughUseOf(fullModule, functionName, arity); len(injected) > 0 {
+				if _, injected := s.lookupPublicQuotedThroughUseOf(fullModule, functionName, arity); len(injected) > 0 {
 					results = injected
 				}
 			}
@@ -7198,9 +7236,12 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 			fullModule = s.resolveCursorModule(tf, moduleRef, docPath, lineNum, col, true)
 			if fullModule != "" && functionName != "" && !tf.InTypespecAt(lineNum, col) {
 				curArity := tf.bareArity(lineNum, col, functionName)
-				if direct, _ := s.store.LookupFunction(fullModule, functionName); !hasCallable(direct, curArity, nil) {
-					if injMod, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName, curArity); len(qRows) > 0 {
+				direct, _ := s.store.LookupFunction(fullModule, functionName)
+				if !hasCallable(filterPublic(direct), curArity, nil) {
+					if injMod, qRows := s.lookupPublicQuotedThroughUseOf(fullModule, functionName, curArity); len(qRows) > 0 {
 						fullModule, quoted = injMod, qRows
+					} else if _, privRows := s.lookupQuotedThroughUseOf(fullModule, functionName, curArity); len(privRows) > 0 {
+						return nil, nil
 					}
 				}
 			}
@@ -8146,7 +8187,7 @@ func (mr *moduleRename) findModuleEdits(fp string, line int, lineText, token str
 		return nil
 	}
 	if columns != nil {
-		return mr.findShortEdits(fp, line, lineText, token, newToken, false)
+		return mr.findShortEdits(fp, line, lineText, token, newToken, false, columns)
 	}
 	_, full := mr.moduleRenames[token]
 	var results []moduleEditResult
@@ -8158,7 +8199,8 @@ func (mr *moduleRename) findModuleEdits(fp string, line int, lineText, token str
 		if full && !strings.HasSuffix(lineText[:col], "Elixir.") {
 			// An alias in scope can make the first segment of the new name
 			// mean another module (`alias X.Zed`, new name Zed.Bar).
-			spelled = fullSpelling(newToken, mr.aliasesAt(fp, line))
+			all, _ := mr.aliasesAt(fp, line, col)
+			spelled = fullSpelling(newToken, all)
 		}
 		results = append(results, moduleEditResult{col, len(token), spelled + mr.aliasAs(fp, line, lineText, col, token, newToken)})
 	}
@@ -8177,7 +8219,7 @@ func (mr *moduleRename) findModuleEdits(fp string, line int, lineText, token str
 	// spelling counts only through an alias of the file; one with no alias
 	// there (an injected alias) has its own site with columns.
 	spelledHere := len(results) > 0 || len(self) > 0
-	return mergeEdits(results, self, mr.findShortEdits(fp, line, lineText, token, newToken, spelledHere))
+	return mergeEdits(results, self, mr.findShortEdits(fp, line, lineText, token, newToken, spelledHere, nil))
 }
 
 // mergeEdits joins edit lists, leaving out an edit that overlaps an earlier
@@ -8221,7 +8263,8 @@ func (mr *moduleRename) selfEdits(fp string, line int, lineText, token, newToken
 		if name != rel && !strings.HasPrefix(name, rel+".") {
 			continue
 		}
-		repl := fullSpelling(newToken, mr.aliasesAt(fp, line))
+		all, _ := mr.aliasesAt(fp, line, col)
+		repl := fullSpelling(newToken, all)
 		if strings.HasPrefix(newToken, enclosing+".") {
 			repl = self + newToken[len(enclosing)+1:]
 		}
@@ -8257,9 +8300,9 @@ func (mr *moduleRename) aliasAs(fp string, line int, lineText string, col int, t
 
 // findShortEdits finds the spellings of token through an alias; see
 // findModuleEdits.
-func (mr *moduleRename) findShortEdits(fp string, line int, lineText, token, newToken string, aliasOnly bool) []moduleEditResult {
+func (mr *moduleRename) findShortEdits(fp string, line int, lineText, token, newToken string, aliasOnly bool, columns []int) []moduleEditResult {
 	segs := strings.Split(token, ".")
-	var aliases map[string]string
+	_ = mr.tf(fp)
 	var results []moduleEditResult
 	for first := 1; first < len(segs); first++ {
 		written := strings.Join(segs[first:], ".")
@@ -8267,59 +8310,67 @@ func (mr *moduleRename) findShortEdits(fp string, line int, lineText, token, new
 		if len(cols) == 0 {
 			continue
 		}
-		if aliases == nil {
-			aliases = mr.aliasesAt(fp, line)
-		}
 		head := segs[first]
 		target := strings.Join(segs[:first+1], ".")
-		inFile := false
-		if t, ok := aliases[head]; ok {
-			if t != target {
-				continue // here the segment names a different module
-			}
-			inFile = true
-		} else if aliasOnly {
-			continue
-		}
-		var repl string
-		if enclosing := strings.Join(segs[:first], "."); mr.multiModule[fp] && mr.definesModule(fp, enclosing) && mr.definesModule(fp, target) {
-			repl = mr.nestedSpelling(enclosing, newToken, aliases)
-		} else {
-			repl = mr.shortSpelling(fp, head, target, inFile, written, newToken, aliases)
-		}
-		if repl == written {
-			continue
-		}
 		for _, col := range cols {
-			results = append(results, moduleEditResult{col, len(written), repl})
+			if columns != nil && !slices.Contains(columns, col) {
+				continue
+			}
+			all, local := mr.aliasesAt(fp, line, col)
+			inFile := false
+			if t, ok := all[head]; ok {
+				if t != target {
+					continue // here the segment names a different module
+				}
+				inFile = local[head] == target
+			} else if aliasOnly {
+				continue
+			}
+			var repl string
+			if enclosing := strings.Join(segs[:first], "."); mr.multiModule[fp] && mr.definesModule(fp, enclosing) && mr.definesModule(fp, target) {
+				repl = mr.nestedSpelling(enclosing, newToken, all)
+			} else {
+				repl = mr.shortSpelling(fp, head, target, inFile, written, newToken, all)
+			}
+			if repl != written {
+				results = append(results, moduleEditResult{col, len(written), repl})
+			}
 		}
 	}
-	if aliases == nil {
-		aliases = mr.aliasesAt(fp, line)
-	}
-	return mergeEdits(results, mr.asAliasEdits(lineText, token, newToken, aliases))
+	return mergeEdits(results, mr.asAliasEdits(fp, line, lineText, token, newToken, columns))
 }
 
 // asAliasEdits finds spellings of token through an `as:` alias of a namespace
 // above it (`alias A.Foo, as: F` and `F.Bar`): the alias line does not
 // change, so the spelling keeps the alias when the new name is still in that
 // namespace, and gets the full new name otherwise.
-func (mr *moduleRename) asAliasEdits(lineText, token, newToken string, aliases map[string]string) []moduleEditResult {
+func (mr *moduleRename) asAliasEdits(fp string, line int, lineText, token, newToken string, columns []int) []moduleEditResult {
+	startAliases, _ := mr.aliasesAt(fp, line, 0)
+	endAliases, _ := mr.aliasesAt(fp, line, len(lineText))
+	candidates := make(map[string]string, len(startAliases)+len(endAliases))
+	maps.Copy(candidates, startAliases)
+	maps.Copy(candidates, endAliases)
 	var out []moduleEditResult
-	for name, target := range aliases {
+	for name, target := range candidates {
 		if moduleLastSegment(target) == name || !strings.HasPrefix(token, target+".") || mr.renamed(target) != target {
 			continue
 		}
 		written := name + token[len(target):]
-		repl := fullSpelling(newToken, aliases)
-		if strings.HasPrefix(newToken, target+".") {
-			repl = name + newToken[len(target):]
-		}
-		if repl == written {
-			continue
-		}
 		for _, col := range shortColumns(lineText, written) {
-			out = append(out, moduleEditResult{col, len(written), repl})
+			if columns != nil && !slices.Contains(columns, col) {
+				continue
+			}
+			atCol, _ := mr.aliasesAt(fp, line, col)
+			if atCol[name] != target {
+				continue
+			}
+			repl := fullSpelling(newToken, atCol)
+			if strings.HasPrefix(newToken, target+".") {
+				repl = name + newToken[len(target):]
+			}
+			if repl != written {
+				out = append(out, moduleEditResult{col, len(written), repl})
+			}
 		}
 	}
 	return out
@@ -8441,7 +8492,7 @@ func (mr *moduleRename) collectImplSites(refs []store.ModuleReferenceResult, add
 			continue
 		}
 		tf := NewTokenizedFile(text)
-		proto := parser.ResolveModuleRef(m[1], tf.ExtractAliasesInScope(r.Line-1), mr.server.store.LookupEnclosingModule(r.FilePath, r.Line))
+		proto := parser.ResolveModuleRef(m[1], mr.server.aliasesAt(tf, r.Line-1, len(lines[r.Line-1])), mr.server.store.LookupEnclosingModule(r.FilePath, r.Line))
 		if proto == "" {
 			continue
 		}
@@ -8603,53 +8654,46 @@ func (mr *moduleRename) hasAsName(fp, name string) bool {
 	return false
 }
 
-// aliasesAt returns the aliases in scope at the 1-based line of fp. A file
-// with one module (defmodule, defimpl, or defprotocol) has one alias scope,
-// so its aliases are read once.
-func (mr *moduleRename) aliasesAt(fp string, line int) map[string]string {
-	if a, ok := mr.fileAliases[fp]; ok {
-		return a
+func (mr *moduleRename) tf(fp string) *TokenizedFile {
+	if tf, ok := mr.tokenized[fp]; ok {
+		return tf
 	}
-	tf, ok := mr.tokenized[fp]
-	if !ok {
-		lines := mr.files[fp].lines
-		tf = NewTokenizedFile(strings.Join(lines, "\n"))
-		if mr.tokenized == nil {
-			mr.tokenized = make(map[string]*TokenizedFile)
-			mr.fileAliases = make(map[string]map[string]string)
-		}
-		mr.tokenized[fp] = tf
-		modules := 0
-		for _, l := range lines {
-			if strings.Contains(l, "defmodule") || strings.Contains(l, "defimpl") || strings.Contains(l, "defprotocol") {
-				modules++
-			}
-		}
-		if modules > 1 {
-			if mr.multiModule == nil {
-				mr.multiModule = make(map[string]bool)
-			}
-			mr.multiModule[fp] = true
-		} else if !aliasInBody(tf.source, tf.tokens) {
-			a := tf.ExtractAliases()
-			mr.fileAliases[fp] = a
-			return a
+	lines := mr.files[fp].lines
+	tf := NewTokenizedFile(strings.Join(lines, "\n"))
+	if mr.tokenized == nil {
+		mr.tokenized = make(map[string]*TokenizedFile)
+		mr.fileAliases = make(map[string]map[string]string)
+	}
+	mr.tokenized[fp] = tf
+	modules := 0
+	hasAliasOrUse := false
+	for _, tok := range tf.tokens {
+		switch tok.Kind {
+		case parser.TokDefmodule, parser.TokDefimpl, parser.TokDefprotocol:
+			modules++
+		case parser.TokAlias, parser.TokRequire, parser.TokUse:
+			hasAliasOrUse = true
 		}
 	}
-	return tf.ExtractAliasesInScope(line - 1)
+	if modules > 1 {
+		if mr.multiModule == nil {
+			mr.multiModule = make(map[string]bool)
+		}
+		mr.multiModule[fp] = true
+	} else if !hasAliasOrUse {
+		mr.fileAliases[fp] = map[string]string{}
+	}
+	return tf
 }
 
-// aliasInBody reports whether an alias statement is inside a function body,
-// where its scope is that body and not the whole module.
-func aliasInBody(source []byte, tokens []parser.Token) bool {
-	for _, b := range bodySpansBefore(source, tokens, len(tokens)) {
-		for i := b[0]; i < b[1] && i < len(tokens); i++ {
-			if tokens[i].Kind == parser.TokAlias {
-				return true
-			}
-		}
+// aliasesAt returns the active aliases (including use-injected aliases) and
+// the file-local aliases at the 1-based line and 0-based byte column of fp.
+func (mr *moduleRename) aliasesAt(fp string, line, col int) (all, local map[string]string) {
+	tf := mr.tf(fp)
+	if a, ok := mr.fileAliases[fp]; ok {
+		return a, a
 	}
-	return false
+	return mr.server.aliasesAt(tf, line-1, col), tf.aliasesAt(line-1, col)
 }
 
 // isCode reports whether a module token starts at the 1-based line and
@@ -10091,9 +10135,12 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 	if moduleRef != "" {
 		fullModule := s.resolveCursorModule(tf, moduleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, true)
 		results, _ := s.store.LookupFunction(fullModule, functionName)
+		results = filterPublicCallables(results)
 		if !hasCallable(results, arity, nil) {
-			if _, injected := s.lookupQuotedThroughUseOf(fullModule, functionName, arity); len(injected) > 0 {
+			if _, injected := s.lookupPublicQuotedThroughUseOf(fullModule, functionName, arity); len(injected) > 0 {
 				results = injected
+			} else if len(results) == 0 && arity >= 0 {
+				_, results = s.lookupPublicQuotedThroughUseOf(fullModule, functionName, -1)
 			}
 		}
 		if len(results) > 0 {
@@ -10393,13 +10440,13 @@ func (s *Server) PrepareCallHierarchy(ctx context.Context, params *protocol.Call
 	var err error
 	if !quoted {
 		defResults, err = s.store.LookupFunction(fullModule, functionName)
-		defResults = filterLookupKind(defResults, NameKindCallable)
+		defResults = filterPublicCallables(defResults)
 	}
 	if err == nil && !quoted && !hasDirectCallable(defResults, arity, hasArity) && len(generatedFunctions) == 0 {
 		if !hasArity {
 			arity = -1
 		}
-		if injMod, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName, arity); len(qRows) > 0 {
+		if injMod, qRows := s.lookupPublicQuotedThroughUseOf(fullModule, functionName, arity); len(qRows) > 0 {
 			dataModule, defResults, quoted = injMod, qRows, true
 		}
 	}

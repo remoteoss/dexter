@@ -492,7 +492,9 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 						consumerDirectArities[owner][d.Arity] = true
 					}
 				}
-				consumers = append(consumers, owner)
+				if !parser.IsPrivateFunctionKind(qRows[0].Kind) {
+					consumers = append(consumers, owner)
+				}
 			}
 			if !mayHoldImportSite(text, name) {
 				continue

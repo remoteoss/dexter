@@ -1649,3 +1649,321 @@ end
 		}
 	})
 }
+
+func TestImportBindingSplicedQuoteInsideUnquoteAndInlineHelper(t *testing.T) {
+	ctx := context.Background()
+	s, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	const providers = `defmodule SharedLib.Extra do
+  def extra_fn(x), do: {:extra, x}
+end
+defmodule SharedLib.Tools do
+  def tool_fn(x), do: {:tool, x}
+end
+defmodule SharedLib.InlineHelperMod do
+  def inline_fn(x), do: {:inline, x}
+end
+defmodule SharedLib.SecondHelperMod do
+  def second_fn(x), do: {:second, x}
+end
+defmodule SharedLib.Base do
+  defmacro __using__(opts) do
+    quote do
+      unquote(
+        if Keyword.get(opts, :extra, true) do
+          quote do
+            import SharedLib.Extra
+            alias SharedLib.Tools
+          end
+        end
+      )
+      {unquote(inline_helper()), unquote(second_helper())}
+    end
+  end
+
+  defp inline_helper(), do: quote(do: import(SharedLib.InlineHelperMod))
+  defp second_helper(), do: quote(do: import(SharedLib.SecondHelperMod))
+end
+`
+	const worker = `defmodule MyApp.Worker do
+  use SharedLib.Base, extra: true
+  def run(x), do: {extra_fn(x), Tools.tool_fn(x), inline_fn(x), second_fn(x)}
+end
+`
+	provPath := filepath.Join(s.projectRoot, "lib/providers.ex")
+	workPath := filepath.Join(s.projectRoot, "lib/worker.ex")
+	indexFile(t, s.store, s.projectRoot, "lib/providers.ex", providers)
+	indexFile(t, s.store, s.projectRoot, "lib/worker.ex", worker)
+	workURI := pathToURI(workPath)
+	s.docs.Set(string(workURI), worker)
+
+	for _, tc := range []struct {
+		call     string
+		wantLine uint32
+	}{
+		{"extra_fn", 1},
+		{"tool_fn", 4},
+		{"inline_fn", 7},
+		{"second_fn", 10},
+	} {
+		l, c := position(t, worker, "def run(x), do: {extra_fn(x), Tools.tool_fn(x), inline_fn(x), second_fn(x)}", tc.call)
+		defs, err := s.Definition(ctx, &protocol.DefinitionParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: workURI},
+				Position:     protocol.Position{Line: l, Character: c},
+			},
+		})
+		if err != nil || len(defs) != 1 || uriToPath(defs[0].URI) != provPath || defs[0].Range.Start.Line != tc.wantLine {
+			t.Errorf("Definition(%s) = %+v, %v; want %s:%d", tc.call, defs, err, provPath, tc.wantLine+1)
+		}
+	}
+
+	callees, err := s.CalleesOf("MyApp.Worker", "run")
+	if err != nil || len(callees) != 4 {
+		t.Fatalf("CalleesOf(MyApp.Worker.run) = %+v, %v; want 4 callees", callees, err)
+	}
+
+	t.Run("Elixir", func(t *testing.T) {
+		checkElixir(t, providers+"\n"+worker+`
+{:extra, 1} = elem(MyApp.Worker.run(1), 0)
+{:tool, 1} = elem(MyApp.Worker.run(1), 1)
+{:inline, 1} = elem(MyApp.Worker.run(1), 2)
+{:second, 1} = elem(MyApp.Worker.run(1), 3)
+`)
+	})
+}
+
+func TestSignatureHelpQualifiedInjectedIncompleteArity(t *testing.T) {
+	ctx := context.Background()
+	s, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	const base = `defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      def work(first, second), do: {first, second}
+    end
+  end
+end
+defmodule MyApp.Worker do
+  @type work :: atom()
+  use SharedLib.Base
+end
+`
+	indexFile(t, s.store, s.projectRoot, "lib/base.ex", base)
+
+	callerURI := pathToURI(filepath.Join(s.projectRoot, "lib/caller.ex"))
+	for _, tc := range []struct {
+		name      string
+		code      string
+		cursorCol int
+		wantParam uint32
+	}{
+		{
+			name:      "empty_parens",
+			code:      "defmodule MyApp.Caller do\n  def run(), do: MyApp.Worker.work()\nend\n",
+			cursorCol: len("  def run(), do: MyApp.Worker.work("),
+			wantParam: 0,
+		},
+		{
+			name:      "first_arg_before_comma",
+			code:      "defmodule MyApp.Caller do\n  def run(a), do: MyApp.Worker.work(a)\nend\n",
+			cursorCol: len("  def run(a), do: MyApp.Worker.work(a"),
+			wantParam: 0,
+		},
+		{
+			name:      "second_arg_after_comma",
+			code:      "defmodule MyApp.Caller do\n  def run(a), do: MyApp.Worker.work(a, )\nend\n",
+			cursorCol: len("  def run(a), do: MyApp.Worker.work(a, "),
+			wantParam: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.docs.Set(string(callerURI), tc.code)
+			sig, err := s.SignatureHelp(ctx, &protocol.SignatureHelpParams{
+				TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+					TextDocument: protocol.TextDocumentIdentifier{URI: callerURI},
+					Position:     protocol.Position{Line: 1, Character: uint32(tc.cursorCol)},
+				},
+			})
+			if err != nil || sig == nil || len(sig.Signatures) == 0 {
+				t.Fatalf("SignatureHelp(%s) = %+v, %v; want work(first, second)", tc.name, sig, err)
+			}
+			if sig.Signatures[0].Label != "work(first, second)" || sig.ActiveParameter != tc.wantParam {
+				t.Errorf("SignatureHelp(%s) = label %q active %d, want work(first, second) active %d",
+					tc.name, sig.Signatures[0].Label, sig.ActiveParameter, tc.wantParam)
+			}
+		})
+	}
+}
+
+func TestImportBindingQuotedPrivateRemoteVisibility(t *testing.T) {
+	ctx := context.Background()
+	s, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	const src = `defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      defp secret(x), do: {:secret, x}
+    end
+  end
+end
+defmodule MyApp.Worker do
+  use SharedLib.Base
+  def ok(x), do: secret(x)
+end
+defmodule MyApp.Caller do
+  def bad(x), do: MyApp.Worker.secret(x)
+end
+`
+	filePath := filepath.Join(s.projectRoot, "lib/private_quote.ex")
+	indexFile(t, s.store, s.projectRoot, "lib/private_quote.ex", src)
+	docURI := pathToURI(filePath)
+	s.docs.Set(string(docURI), src)
+
+	// Bare call inside MyApp.Worker resolves to defp secret/1.
+	okLine, okCol := position(t, src, "def ok(x), do: secret(x)", "secret")
+	defs, err := s.Definition(ctx, &protocol.DefinitionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: docURI},
+			Position:     protocol.Position{Line: okLine, Character: okCol},
+		},
+	})
+	if err != nil || len(defs) != 1 || defs[0].Range.Start.Line != 3 {
+		t.Fatalf("Definition(bare secret) = %+v, %v; want line 4", defs, err)
+	}
+	okCallees, err := s.CalleesOf("MyApp.Worker", "ok")
+	if err != nil || len(okCallees) != 1 || okCallees[0].Function != "secret" {
+		t.Fatalf("CalleesOf(MyApp.Worker.ok) = %+v, %v; want [secret]", okCallees, err)
+	}
+
+	// Remote qualified call MyApp.Worker.secret(x) is invalid in Elixir and must not
+	// produce call-hierarchy edges, hover/signature help for defp, or references.
+	badCallees, err := s.CalleesOf("MyApp.Caller", "bad")
+	if err != nil || len(badCallees) != 0 {
+		t.Errorf("CalleesOf(MyApp.Caller.bad) = %+v, %v; want empty", badCallees, err)
+	}
+
+	badLine, badCol := position(t, src, "def bad(x), do: MyApp.Worker.secret(x)", "secret")
+	items, err := s.PrepareCallHierarchy(ctx, &protocol.CallHierarchyPrepareParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: docURI},
+			Position:     protocol.Position{Line: badLine, Character: badCol},
+		},
+	})
+	if err != nil || len(items) != 0 {
+		t.Errorf("PrepareCallHierarchy(MyApp.Worker.secret) = %+v, %v; want empty", items, err)
+	}
+
+	sig, err := s.SignatureHelp(ctx, &protocol.SignatureHelpParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: docURI},
+			Position:     protocol.Position{Line: badLine, Character: badCol + uint32(len("secret("))},
+		},
+	})
+	if err != nil || sig != nil {
+		t.Errorf("SignatureHelp(MyApp.Worker.secret(x)) = %+v, %v; want nil", sig, err)
+	}
+
+	// References from defp secret in quote must include bare ok(x) on line 10, not MyApp.Caller.bad on line 13.
+	defLine, defCol := position(t, src, "defp secret(x)", "secret")
+	refs, err := s.References(ctx, &protocol.ReferenceParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: docURI},
+			Position:     protocol.Position{Line: defLine, Character: defCol},
+		},
+		Context: protocol.ReferenceContext{IncludeDeclaration: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var refLines []int
+	for _, r := range refs {
+		refLines = append(refLines, int(r.Range.Start.Line)+1)
+	}
+	slices.Sort(refLines)
+	if !slices.Equal(refLines, []int{4, 10}) {
+		t.Errorf("References(defp secret) lines = %v, want [4 10]", refLines)
+	}
+}
+
+func TestReferenceNamesDirectInjectedAndMixedArities(t *testing.T) {
+	s, cleanup := setupTestServer(t)
+	defer cleanup()
+
+	const src = `defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      def work(x), do: {:injected, x}
+    end
+  end
+end
+defmodule MyApp.OnlyInjected do
+  use SharedLib.Base
+  def local(x), do: work(x)
+end
+defmodule MyApp.MixedArity do
+  use SharedLib.Base
+  def work(x, y), do: {x, y}
+  def local(x), do: {work(x), work(x, 1)}
+end
+defmodule MyApp.Caller do
+  def call_all(x), do: {MyApp.OnlyInjected.work(x), MyApp.MixedArity.work(x), MyApp.MixedArity.work(x, 2)}
+end
+`
+	indexFile(t, s.store, s.projectRoot, "lib/mixed.ex", src)
+
+	onlyLocs, err := s.ReferenceNames("MyApp.OnlyInjected", "work", NameReferenceOptions{
+		Kind:               NameKindCallable,
+		IncludeDeclaration: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onlyLines []int
+	for _, loc := range onlyLocs {
+		onlyLines = append(onlyLines, loc.Line)
+	}
+	slices.Sort(onlyLines)
+	if !slices.Contains(onlyLines, 4) || !slices.Contains(onlyLines, 10) || !slices.Contains(onlyLines, 15) || !slices.Contains(onlyLines, 18) {
+		t.Errorf("ReferenceNames(MyApp.OnlyInjected, work) lines = %v, want 4, 10, 15, 18 included", onlyLines)
+	}
+
+	mixedArity1, err := s.ReferenceNames("MyApp.MixedArity", "work", NameReferenceOptions{
+		Kind:               NameKindCallable,
+		IncludeDeclaration: true,
+		Arity:              1,
+		HasArity:           true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var arity1Lines []int
+	for _, loc := range mixedArity1 {
+		arity1Lines = append(arity1Lines, loc.Line)
+	}
+	slices.Sort(arity1Lines)
+	if !slices.Contains(arity1Lines, 4) || !slices.Contains(arity1Lines, 15) || !slices.Contains(arity1Lines, 18) || slices.Contains(arity1Lines, 14) {
+		t.Errorf("ReferenceNames(MyApp.MixedArity, work/1) lines = %v, want 4, 15, 18 (not 14)", arity1Lines)
+	}
+
+	mixedAll, err := s.ReferenceNames("MyApp.MixedArity", "work", NameReferenceOptions{
+		Kind:               NameKindCallable,
+		IncludeDeclaration: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var allLines []int
+	for _, loc := range mixedAll {
+		allLines = append(allLines, loc.Line)
+	}
+	slices.Sort(allLines)
+	for _, wantLine := range []int{4, 14, 15, 18} {
+		if !slices.Contains(allLines, wantLine) {
+			t.Errorf("ReferenceNames(MyApp.MixedArity, work all arities) lines = %v, missing %d", allLines, wantLine)
+		}
+	}
+}

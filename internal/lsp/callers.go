@@ -182,10 +182,10 @@ func (r *CallerResolver) sharedCallMatchesTarget(origin bindingMatch, call claus
 				return false
 			}
 			direct, _ := r.s.store.LookupFunction(origin.module, call.function)
-			if hasDirectCallable(direct, call.arity, call.arity >= 0) {
+			if hasDirectCallable(filterPublic(direct), call.arity, call.arity >= 0) {
 				return false
 			}
-			origin.module, origin.rows = r.s.lookupQuotedThroughUseOf(origin.module, call.function, call.arity)
+			origin.module, origin.rows = r.s.lookupPublicQuotedThroughUseOf(origin.module, call.function, call.arity)
 		}
 		q := r.quoted[0]
 		return origin.module == r.shared.module && len(origin.rows) > 0 && origin.rows[0].FilePath == q.FilePath && origin.rows[0].Line == q.Line
@@ -478,11 +478,11 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 	if err != nil {
 		return nil, err
 	}
-	defs = filterLookupKind(defs, NameKindCallable)
+	defs = filterCallables(defs)
 	if !hasDirectCallable(defs, arity, arity >= 0) {
 		// A function that a `use` injects: its def in the quote.
 		_, qRows := s.lookupQuotedThroughUseOf(module, function, arity)
-		qRows = filterLookupKind(qRows, NameKindCallable)
+		qRows = filterCallables(qRows)
 		if arity >= 0 {
 			defs = qRows
 		} else {
@@ -727,14 +727,15 @@ func (s *Server) resolveQualifiedCallee(k callTarget, opts NameLookupOptions) (l
 	if err != nil {
 		return nil, ""
 	}
+	results = filterPublicCallables(results)
 	// A different direct arity is not a match: it must not hide an
 	// injected function with the requested arity.
 	if hasDirectCallable(results, opts.CallArity, opts.HasArity) {
-		results = filterArity(filterLookupKind(results, opts.Kind), opts)
+		results = filterArity(results, opts)
 		return s.lookupLocations(results, opts.ExcludeStdlib), ""
 	}
-	if injMod, qRows := s.lookupQuotedThroughUseOf(k.module, k.function, k.arity); len(qRows) > 0 {
-		qRows = filterLookupKind(qRows, opts.Kind)
+	if injMod, qRows := s.lookupPublicQuotedThroughUseOf(k.module, k.function, k.arity); len(qRows) > 0 {
+		qRows = filterPublicCallables(qRows)
 		if len(qRows) > 0 {
 			return s.lookupLocations(qRows, opts.ExcludeStdlib), injMod
 		}

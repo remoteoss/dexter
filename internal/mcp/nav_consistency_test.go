@@ -344,3 +344,33 @@ end
 	wantContains(t, out, "[in MyApp.Flow.multi/1]")
 	wantNotContains(t, out, "MyApp.Flow.multi/1, MyApp.Flow.multi/1")
 }
+
+func TestReferencesTool_ConsumerInjectedFunction(t *testing.T) {
+	e := setupUseChainProject(t)
+	e.indexFile("lib/my_app/injected_refs.ex", `defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      def work(x), do: {:ok, x}
+    end
+  end
+end
+defmodule MyApp.Worker do
+  use SharedLib.Base
+  def run(x), do: work(x)
+end
+defmodule MyApp.SecondWorker do
+  use SharedLib.Base
+  def work(x, y), do: {x, y}
+  def run_both(x), do: {work(x), work(x, 1)}
+end
+defmodule MyApp.Caller do
+  def call(x), do: MyApp.Worker.work(x)
+  def call_two(x), do: MyApp.SecondWorker.work(x, 2)
+end
+`)
+	out := e.callTool("dexter_references", map[string]any{"module": "MyApp.Worker", "function": "work"})
+	wantContains(t, out, "def run(x), do: work(x)", "def run_both(x), do: {work(x), work(x, 1)}", "def call(x), do: MyApp.Worker.work(x)")
+	wantNotContains(t, out, "call_two")
+	out = e.callTool("dexter_references", map[string]any{"module": "MyApp.SecondWorker", "function": "work"})
+	wantContains(t, out, "def run(x), do: work(x)", "def run_both(x), do: {work(x), work(x, 1)}", "def call(x), do: MyApp.Worker.work(x)", "def call_two(x), do: MyApp.SecondWorker.work(x, 2)")
+}

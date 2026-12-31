@@ -1500,327 +1500,39 @@ func generatedModuleEnd(source []byte, tokens []parser.Token, i int) int {
 }
 
 func parseHelperQuoteBody(hs *helperSource, helperName string, fileAliases map[string]string, visited map[string]bool) (out usingBody) {
+	body, _ := hs.parseHelperQuote(helperName, fileAliases, visited)
+	return body
+}
+
+func (hs *helperSource) parseHelperQuote(helperName string, fileAliases map[string]string, visited map[string]bool) (out usingBody, ok bool) {
 	if visited[helperName] {
-		return
+		return usingBody{}, false
 	}
 	visited[helperName] = true
 	defer delete(visited, helperName)
 
-	var (
-		imported      []usingImport
-		inlineDefs    map[string][]inlineDef
-		transUses     []string
-		transUseCalls []UseCall
-		optBindings   []optBinding
-		aliases       map[string]string
-		aliasSteps    []usingAlias
-		derives       []string
-		optUses       []string
-	)
-	recordAlias := func(short, full string) {
-		if aliases == nil {
-			aliases = make(map[string]string)
-		}
-		aliases[short] = full
-		aliasSteps = append(aliasSteps, usingAlias{short: short, full: full, callsBefore: len(transUseCalls), bindingsBefore: len(optBindings)})
-	}
-
 	source, tokens := hs.source, hs.tokens
 	n := len(tokens)
-
-	resolveAlias := func(modName string) string {
-		if modName == unknownOpt {
-			return modName
-		}
-		if resolved := parser.ResolveModuleRef(modName, aliases, ""); resolved != modName {
-			return resolved
-		}
-		return parser.ResolveModuleRef(modName, fileAliases, "")
-	}
-
-	// Find def/defp helperName
-	var helperStart, helperEnd int
 	for _, i := range hs.declarations {
 		if tokens[i].Kind != parser.TokDef && tokens[i].Kind != parser.TokDefp {
 			continue
 		}
-		name, j, ok := parser.StaticDeclarationName(source, tokens, n, i)
-		if ok && name == helperName {
-			headEnd := parser.ScanFunctionHeadEnd(source, tokens, j+1)
-			helperStart, helperEnd = parser.ScanDeclarationBody(source, tokens, headEnd)
-			break
-		}
-	}
-	if helperStart >= helperEnd {
-		return
-	}
-
-	// Find `quote do` inside the function body
-	quoteBodyStart := -1
-	hasLocalAlias := false
-	for i := helperStart; i < helperEnd; i++ {
-		if tokens[i].Kind == parser.TokAlias || tokens[i].Kind == parser.TokRequire {
-			hasLocalAlias = true
-		}
-		if tokens[i].Kind != parser.TokIdent || parser.TokenText(source, tokens[i]) != "quote" {
+		name, j, valid := parser.StaticDeclarationName(source, tokens, n, i)
+		if !valid || name != helperName {
 			continue
 		}
-		if do := parser.ScanQuoteHead(source, tokens[:helperEnd], i+1); do >= 0 && tokens[do].Kind == parser.TokDo {
-			quoteBodyStart = do + 1
-			break
-		}
-	}
-	if quoteBodyStart < 0 {
-		return
-	}
-	// The helper's statements before its quote bind its options variables
-	// (`opts = Keyword.put_new(opts, :key, Mod)`) and its reads of one option
-	// (`mod = opts[:key] || Mod`), as in a __using__ body.
-	// unquote(__MODULE__) in the quote, and __MODULE__ in the code before
-	// it, is the module that defines the helper.
-	definingModule := extractEnclosingModuleFromTokens(source, tokens, tokens[helperStart].Line-1)
-	// Local aliases reach this helper's quote, but not a sibling helper
-	// reached through unquote(other_helper()).
-	providerAliases := fileAliases
-	if hasLocalAlias {
-		local := extractAliasesFromTokens(source, tokens[helperStart:quoteBodyStart-1], -1)
-		for short, full := range local {
-			local[short] = parser.ResolveModuleRef(full, providerAliases, definingModule)
-		}
-		for short, full := range providerAliases {
-			if _, ok := local[short]; !ok {
-				local[short] = full
-			}
-		}
-		fileAliases = local
-	}
-	ob := newOptBinder(source, tokens, definingModule, resolveAlias)
-	vars := ob.vars
-	depth := 1
-	for i := helperStart; i < quoteBodyStart && depth > 0; i++ {
-		parser.TrackBlockDepth(tokens[i].Kind, &depth)
-		ob.block(tokens[i].Kind)
-		ob.boundary(i)
-		if i > 0 && tokens[i-1].Kind != parser.TokEOL && tokens[i-1].Kind != parser.TokComment {
+		headEnd := parser.ScanFunctionHeadEnd(source, tokens, j+1)
+		helperStart, helperEnd := parser.ScanDeclarationBody(source, tokens, headEnd)
+		if helperStart >= helperEnd {
 			continue
 		}
-		switch tokens[i].Kind {
-		case parser.TokIdent:
-			if end, mods, handled := ob.assignment(i, fileAliases); handled {
-				for _, m := range mods {
-					optUses = append(optUses, resolveAlias(m))
-				}
-				i = end - 1
-			}
-		case parser.TokOpenBrace:
-			if end, handled := ob.tupleAssignment(i); handled {
-				i = end - 1
-			}
+		// Only helpers that actually produce or delegate to a quote inject
+		// directives; ordinary functions in the provider module do not.
+		if body, sawQuote := hs.parseUsingRange(helperStart, helperEnd, fileAliases, visited); sawQuote {
+			return body, true
 		}
 	}
-
-	// Walk the quote do block (depth 1 = inside quote do, 0 = we hit its end)
-	inlineDefs = make(map[string][]inlineDef)
-	depth = 1
-	for i := quoteBodyStart; i < helperEnd && depth > 0; i++ {
-		tok := tokens[i]
-		parser.TrackBlockDepth(tok.Kind, &depth)
-		switch tok.Kind {
-
-		case parser.TokDefmodule, parser.TokDefprotocol, parser.TokDefimpl:
-			i = generatedModuleEnd(source, tokens[:helperEnd], i) - 1
-
-		case parser.TokImport:
-			imported, i = ob.readImport(imported, i, len(transUseCalls), len(optBindings))
-			i--
-
-		case parser.TokUse:
-			j := parser.DirectiveArgStart(tokens, n, i)
-			self, k, isSelf := unquotedSelfModule(source, tokens, j, definingModule)
-			// use unquote(var), or use unquote(<a read of an option>)
-			if !isSelf && j+1 < n && tokens[j].Kind == parser.TokIdent && parser.TokenText(source, tokens[j]) == "unquote" && tokens[j+1].Kind == parser.TokOpenParen {
-				if b, ok := ob.unquotedBinding(j + 1); ok {
-					binding := optBinding{optKey: b.optKey, defaultMod: b.defaultMod, kind: "use", readEdits: b.readEdits}
-					if end := matchingBracket(tokens, n, j+1); end > 0 {
-						if c := tokNextSig(tokens, n, end+1); c < n && tokens[c].Kind == parser.TokComma {
-							binding.forwardEdits, binding.forwardOpts, _ = forwardedOpts(source, tokens, n, c+1, vars, ob.quoteScope(fileAliases))
-						}
-					}
-					binding.callsBefore = len(transUseCalls)
-					optBindings = append(optBindings, binding)
-				}
-				i = skipToEndOfStatement(tokens, n, j) - 1
-				continue
-			}
-			mod := self
-			if !isSelf {
-				mod, k = tokCollectModuleName(source, tokens, n, j)
-			}
-			if mod != "" {
-				resolved := mod
-				if !isSelf {
-					resolved = resolveAlias(mod)
-				}
-				transUses = append(transUses, resolved)
-				call := UseCall{Module: resolved}
-				nk := tokNextSig(tokens, n, k)
-				if nk < n && tokens[nk].Kind == parser.TokComma {
-					call.Opts = useCallOpts(source, tokens, n, nk+1, ob.quoteScope(fileAliases))
-					call.Which, call.WhichKey = tokCollectDispatchAtom(source, tokens, n, nk+1)
-					call.forwardEdits, call.forwardOpts, call.callerWins = forwardedOpts(source, tokens, n, nk+1, vars, ob.quoteScope(fileAliases))
-				}
-				transUseCalls = append(transUseCalls, call)
-			}
-
-		case parser.TokAlias:
-			j := parser.DirectiveArgStart(tokens, n, i)
-			if self, k, ok := unquotedSelfModule(source, tokens, j, definingModule); ok {
-				if asName, nextPos, ok := parser.ScanKeywordOptionValue(source, tokens, n, k, "as"); ok {
-					recordAlias(asName, self)
-					k = nextPos
-				} else {
-					recordAlias(parser.AliasShortName(self), self)
-				}
-				i = k - 1
-				continue
-			}
-			modName, k := tokCollectModuleName(source, tokens, n, j)
-			if modName == "" {
-				continue
-			}
-			// Multi-alias: alias Parent.{A, B}
-			if children, nextPos, ok := parser.ScanMultiAliasChildren(source, tokens, n, k, false); ok {
-				base := resolveAlias(modName)
-				for _, child := range children {
-					recordAlias(parser.AliasShortName(child), base+"."+child)
-				}
-				i = nextPos - 1
-				continue
-			}
-			// alias Module, as: Name
-			if asName, nextPos, ok := parser.ScanKeywordOptionValue(source, tokens, n, k, "as"); ok {
-				recordAlias(asName, resolveAlias(modName))
-				i = nextPos - 1
-				continue
-			}
-			// Simple alias
-			resolved := resolveAlias(modName)
-			recordAlias(parser.AliasShortName(resolved), resolved)
-			i = k - 1
-
-		case parser.TokRequire:
-			// require Module, as: Name — injects an alias just like `alias`.
-			j := parser.DirectiveArgStart(tokens, n, i)
-			modName, k := tokCollectModuleName(source, tokens, n, j)
-			if modName == "" {
-				continue
-			}
-			if asName, nextPos, ok := parser.ScanKeywordOptionValue(source, tokens, n, k, "as"); ok {
-				recordAlias(asName, resolveAlias(modName))
-				i = nextPos - 1
-				continue
-			}
-			i = k - 1
-
-		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
-			parser.TokDefguard, parser.TokDefguardp, parser.TokDefdelegate:
-			kind := string(source[tok.Start:tok.End])
-			defLine := tok.Line
-			funcName, j, ok := parser.StaticDeclarationName(source, tokens, n, i)
-			if !ok {
-				headEnd := parser.ScanFunctionHeadEnd(source, tokens, j)
-				_, end := parser.ScanDeclarationBody(source, tokens, headEnd)
-				i = end - 1
-				continue
-			}
-			j++
-			maxArity, defaultCount, paramNames, nextPos := parser.CollectDeclarationParams(source, tokens, n, j)
-			paramNames = parser.FixParamNames(paramNames)
-			minArity := maxArity - defaultCount
-			headEnd := parser.ScanFunctionHeadEnd(source, tokens, nextPos)
-			_, end := parser.ScanDeclarationBody(source, tokens, headEnd)
-			var delegateTo, delegateAs string
-			if kind == "defdelegate" {
-				delegateTo, delegateAs = delegateOptions(source, tokens, nextPos, end, resolveAlias)
-			}
-			for arity := minArity; arity <= maxArity; arity++ {
-				inlineDefs[funcName] = append(inlineDefs[funcName], inlineDef{
-					line:       defLine,
-					arity:      arity,
-					kind:       kind,
-					params:     parser.JoinParams(paramNames, arity),
-					delegateTo: delegateTo,
-					delegateAs: delegateAs,
-				})
-			}
-			i = end - 1
-
-		case parser.TokDefstruct, parser.TokDefexception:
-			addStructInlineDefs(inlineDefs, tok, source)
-
-		case parser.TokAttr:
-			if parser.TokenText(source, tok) == "@derive" {
-				for _, p := range parser.DeriveProtocols(source, tokens, n, i+1) {
-					derive := resolveAlias(p)
-					// Inside a block of the quote (an if, a case, a fn), or
-					// in an inline `if ..., do:`: the caller's options decide.
-					if depth > 1 || inBranchStatement(source, tokens, i) {
-						derive = conditionalDerivePrefix + derive
-					}
-					derives = append(derives, derive)
-				}
-			}
-
-		case parser.TokIdent:
-			if parser.TokenText(source, tok) != "unquote" {
-				continue
-			}
-			j := tokNextSig(tokens, n, i+1)
-			if j >= n || tokens[j].Kind != parser.TokOpenParen {
-				continue
-			}
-			j = tokNextSig(tokens, n, j+1)
-			if j >= n || tokens[j].Kind != parser.TokIdent {
-				continue
-			}
-			nestedName := parser.TokenText(source, tokens[j])
-			k := tokNextSig(tokens, n, j+1)
-			if k >= n || tokens[k].Kind != parser.TokOpenParen {
-				continue
-			}
-			nested := parseHelperQuoteBody(hs, nestedName, providerAliases, visited)
-			optUses = append(optUses, nested.optUses...)
-			for i := range nested.optBindings {
-				nested.optBindings[i].callsBefore += len(transUseCalls)
-			}
-			imported = appendHelperImports(imported, nested.imports, len(transUseCalls), len(optBindings))
-			aliasSteps = appendHelperAliases(aliasSteps, nested.aliasSteps, len(transUseCalls), len(optBindings))
-			derives = append(derives, nested.derives...)
-			for name, defs := range nested.inlineDefs {
-				inlineDefs[name] = append(inlineDefs[name], defs...)
-			}
-			transUses = append(transUses, nested.transUses...)
-			transUseCalls = append(transUseCalls, nested.transCalls...)
-			optBindings = append(optBindings, nested.optBindings...)
-			for short, full := range nested.aliases {
-				if aliases == nil {
-					aliases = make(map[string]string)
-				}
-				aliases[short] = full
-			}
-		}
-	}
-	return usingBody{
-		imports:     imported,
-		inlineDefs:  inlineDefs,
-		transUses:   transUses,
-		optUses:     optUses,
-		transCalls:  transUseCalls,
-		optBindings: optBindings,
-		aliases:     aliases,
-		aliasSteps:  aliasSteps,
-		derives:     derives,
-	}
+	return usingBody{}, false
 }
 
 // UseCall holds a `use Module` declaration with its keyword opts.
@@ -3044,28 +2756,8 @@ func addStructInlineDefs(inlineDefs map[string][]inlineDef, tok parser.Token, so
 // :name` selects. bothKinds, when not nil, is set when the module has a
 // clause of each kind, so that the caller parses the other one only then.
 func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (out usingBody) {
-	var (
-		imported    []usingImport
-		inlineDefs  map[string][]inlineDef
-		transUses   []string
-		transCalls  []UseCall
-		optBindings []optBinding
-		aliases     map[string]string
-		aliasSteps  []usingAlias
-		derives     []string
-		branchUses  []string
-		optUses     []string
-	)
 	source, tokens := hs.source, hs.tokens
 	n := len(tokens)
-
-	nextSig := func(from int) int {
-		return tokNextSig(tokens, n, from)
-	}
-
-	collectModuleName := func(i int) (string, int) {
-		return tokCollectModuleName(source, tokens, n, i)
-	}
 
 	// Select both kinds of __using__ clause in the same scope. The first
 	// list clause handles ordinary use, falling back to the first atom
@@ -3075,7 +2767,7 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 	for _, i := range hs.declarations {
 		switch tokens[i].Kind {
 		case parser.TokUse:
-			mod, _ := collectModuleName(parser.DirectiveArgStart(tokens, n, i))
+			mod, _ := tokCollectModuleName(source, tokens, n, parser.DirectiveArgStart(tokens, n, i))
 			usesCaseTemplate = usesCaseTemplate || mod == "ExUnit.CaseTemplate"
 		case parser.TokIdent: // ExUnit.CaseTemplate: using do / using opts do
 			if usesCaseTemplate && listHead < 0 && (i == 0 || tokens[i-1].Kind == parser.TokEOL) {
@@ -3114,22 +2806,49 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 	if usingHead < 0 {
 		return
 	}
-	usingBodyStart, usingBodyEnd := usingHead+1, n
-	if tokens[usingHead].Kind != parser.TokDo {
-		usingBodyStart, usingBodyEnd = parser.ScanDeclarationBody(source, tokens, usingHead)
-	}
+	usingBodyStart, usingBodyEnd := parser.ScanDeclarationBody(source, tokens, usingHead)
 	if usingBodyStart >= usingBodyEnd {
 		return
 	}
-	// unquote(__MODULE__) in the quote is the module that defines __using__:
-	// unquote evaluates it where the macro is defined.
+	out, _ = hs.parseUsingRange(usingBodyStart, usingBodyEnd, hs.providerAliases(), make(map[string]bool))
+	return out
+}
+
+// parseUsingRange walks one __using__, ExUnit.CaseTemplate using, or helper
+// function body, tracking nested quote and unquote frames in source order so
+// spliced quotes inside unquote(...), inline quote(do: ...), and helper
+// delegations share identical hygiene and option-binding semantics.
+func (hs *helperSource) parseUsingRange(usingBodyStart, usingBodyEnd int, fileAliases map[string]string, visited map[string]bool) (out usingBody, sawQuote bool) {
+	var (
+		imported    []usingImport
+		inlineDefs  map[string][]inlineDef
+		transUses   []string
+		transCalls  []UseCall
+		optBindings []optBinding
+		aliases     map[string]string
+		aliasSteps  []usingAlias
+		derives     []string
+		branchUses  []string
+		optUses     []string
+	)
+	source, tokens := hs.source, hs.tokens
+	n := len(tokens)
+
+	nextSig := func(from int) int {
+		return tokNextSig(tokens, n, from)
+	}
+
+	collectModuleName := func(i int) (string, int) {
+		return tokCollectModuleName(source, tokens, n, i)
+	}
+
+	// unquote(__MODULE__) in the quote is the module that defines __using__
+	// or the helper: unquote evaluates it where the code is defined.
 	definingModule := extractEnclosingModuleFromTokens(source, tokens, tokens[usingBodyStart].Line-1)
 
-	// Extract file-level aliases for resolution (reuse already-tokenized data).
-	// Aliases declared inside __using__ before `quote` stay in macroAliases:
+	// Aliases declared before `quote` (or inside unquote) stay in macroAliases:
 	// they expand module names inside the quote (Elixir quote hygiene) without
 	// being emitted as aliases into the consumer's scope.
-	fileAliases := hs.providerAliases()
 	macroAliases := fileAliases
 	hasMacroAliases := false
 	inEmittedQuote := false
@@ -3168,12 +2887,19 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 	ob := newOptBinder(source, tokens, definingModule, resolveAlias)
 	// vars are the edits of each options variable so far (see optVars).
 	vars := ob.vars
+	var branches []int
+
 	// mergeHelperQuote merges what the helper's quote injects. open is the
 	// helper call's open parenthesis: a variable passed as its first
 	// argument (`build(opts)`) brings its edits to the helper's uses that
 	// pass the options on.
-	mergeHelperQuote := func(helperName string, open int) {
-		helper := parseHelperQuoteBody(hs, helperName, fileAliases, make(map[string]bool))
+	mergeHelperQuote := func(helperName string, open int) bool {
+		// Local aliases declared in this body do not leak into a sibling helper.
+		helper, ok := hs.parseHelperQuote(helperName, fileAliases, visited)
+		if !ok {
+			return false
+		}
+		sawQuote = true
 		optUses = append(optUses, helper.optUses...)
 		// The argument: the body's options variable (`build(opts)`), or an
 		// edit of it (`build(Keyword.put_new(opts, :key, Mod))`).
@@ -3219,6 +2945,11 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			inlineDefs[name] = append(inlineDefs[name], defs...)
 		}
 		transUses = append(transUses, helper.transUses...)
+		if len(branches) > 0 {
+			branchUses = append(branchUses, helper.transUses...)
+		} else {
+			branchUses = append(branchUses, helper.branchUses...)
+		}
 		transCalls = append(transCalls, helper.transCalls...)
 		optBindings = append(optBindings, helper.optBindings...)
 		for short, full := range helper.aliases {
@@ -3227,36 +2958,38 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			}
 			aliases[short] = full
 		}
+		return true
 	}
 
-	// Walk tokens inside the __using__ body
+	type quoteFrame struct {
+		start        int
+		end          int
+		emitted      bool
+		allowUnquote bool
+	}
+	var quoteStack []quoteFrame
+
 	depth := 1
 	i := usingBodyStart
-	// branches holds the depth inside each open if/unless/case/cond/with
-	// block: what is inside one is injected only when the branch is taken,
-	// which depends on the caller's options.
-	var branches []int
-	// quoteStart..quoteEnd tracks the active `quote` body (block or inline):
-	// directives inside it emit into the caller, while code outside it (or
-	// inside an active unquote) runs in the macro itself.
-	quoteStart, quoteEnd := 0, 0
-	quoteAllowUnquote := false
-	unquoteEnd := 0
-	// clauses counts the clause boundaries (else, ->, rescue, ...) of each
-	// open branch statement, parallel to branches; branchIDs names it.
 	var clauses, branchIDs []int
 	nextBranchID := 0
-	// callClause is the branch statement and clause of each use call made
-	// in a branch, by its index in transCalls.
 	callClause := make(map[int][2]int)
 	for i < usingBodyEnd && depth > 0 {
-		if quoteEnd > 0 && i >= quoteEnd {
-			quoteStart, quoteEnd, quoteAllowUnquote = 0, 0, false
+		for len(quoteStack) > 0 && i >= quoteStack[len(quoteStack)-1].end {
+			quoteStack = quoteStack[:len(quoteStack)-1]
 		}
 		tok := tokens[i]
-		// This walk is already in source order. Track the active unquote
-		// instead of rescanning the quote prefix for every token.
-		inEmittedQuote = i >= quoteStart && i < quoteEnd && i >= unquoteEnd
+		inEmittedQuote = false
+		quoteAllowUnquote := false
+		quoteLimit := usingBodyEnd
+		if len(quoteStack) > 0 {
+			top := quoteStack[len(quoteStack)-1]
+			quoteLimit = top.end
+			if top.emitted && i >= top.start {
+				inEmittedQuote = true
+				quoteAllowUnquote = top.allowUnquote
+			}
+		}
 		ob.boundary(i)
 		if len(branches) > 0 && depth == branches[len(branches)-1] && isClauseBoundary(source, tokens, i) {
 			clauses[len(clauses)-1]++
@@ -3395,7 +3128,11 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			kind := string(source[tok.Start:tok.End])
 			defLine := tok.Line
 			funcName, j, ok := parser.StaticDeclarationName(source, tokens, n, i)
-			if !ok {
+			if !ok || !inEmittedQuote {
+				if ok {
+					j++
+					_, _, _, j = parser.CollectDeclarationParams(source, tokens, n, j)
+				}
 				headEnd := parser.ScanFunctionHeadEnd(source, tokens, j)
 				_, i = parser.ScanDeclarationBody(source, tokens, headEnd)
 				continue
@@ -3424,11 +3161,13 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			continue
 
 		case parser.TokDefstruct, parser.TokDefexception:
-			addStructInlineDefs(inlineDefs, tok, source)
+			if inEmittedQuote {
+				addStructInlineDefs(inlineDefs, tok, source)
+			}
 			i++
 
 		case parser.TokAttr:
-			if tok.End-tok.Start == 7 && string(source[tok.Start:tok.End]) == "@derive" {
+			if inEmittedQuote && tok.End-tok.Start == 7 && string(source[tok.Start:tok.End]) == "@derive" {
 				for _, p := range parser.DeriveProtocols(source, tokens, n, i+1) {
 					derive := resolveAlias(p)
 					if len(branches) > 0 || inBranchStatement(source, tokens, i) {
@@ -3479,39 +3218,39 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 				}
 			case "quote":
 				if !parser.FollowsDot(tokens, i) {
-					if qs, qe, qAllow := parser.ScanQuoteBodyWithOptions(source, tokens[:usingBodyEnd], i+1); qs < qe {
-						if inEmittedQuote {
-							// A nested quote produces AST, not consumer directives.
+					if qs, qe, qAllow := parser.ScanQuoteBodyWithOptions(source, tokens[:quoteLimit], i+1); qs < qe {
+						if inEmittedQuote || (len(quoteStack) > 0 && quoteStack[len(quoteStack)-1].emitted) {
+							// A nested quote inside an emitted quote produces AST, not consumer directives.
 							i = qe
 							continue
 						}
-						if quoteEnd == 0 {
-							quoteStart, quoteEnd, quoteAllowUnquote = qs, qe, qAllow
-						}
+						sawQuote = true
+						quoteStack = append(quoteStack, quoteFrame{start: qs, end: qe, emitted: true, allowUnquote: qAllow})
 					}
 				}
 			case "unquote", "unquote_splicing":
-				if inEmittedQuote && quoteAllowUnquote && !parser.FollowsDot(tokens, i) && i+1 < quoteEnd && tokens[i+1].Kind == parser.TokOpenParen {
-					unquoteEnd = matchingBracket(tokens, quoteEnd, i+1) + 1
+				if inEmittedQuote && quoteAllowUnquote && !parser.FollowsDot(tokens, i) && i+1 < quoteLimit && tokens[i+1].Kind == parser.TokOpenParen {
+					uqEnd := quoteLimit
+					if close := matchingBracket(tokens, quoteLimit, i+1); close >= 0 {
+						uqEnd = close + 1
+					}
+					if identName == "unquote" {
+						helper := nextSig(i + 2)
+						if helper < uqEnd && tokens[helper].Kind == parser.TokIdent && !parser.FollowsDot(tokens, helper) {
+							afterHelper := nextSig(helper + 1)
+							if afterHelper < uqEnd && tokens[afterHelper].Kind == parser.TokOpenParen {
+								if mergeHelperQuote(string(source[tokens[helper].Start:tokens[helper].End]), afterHelper) {
+									i = uqEnd
+									continue
+								}
+							}
+						}
+					}
+					quoteStack = append(quoteStack, quoteFrame{start: i + 1, end: uqEnd, emitted: false})
 				}
 			}
 			isStmtStart := i == usingBodyStart || tokens[i-1].Kind == parser.TokEOL || tokens[i-1].Kind == parser.TokComment
 			j := nextSig(i + 1)
-
-			// Phoenix-style __using__ bodies commonly inject a helper's quote with
-			// `unquote(prelude(opts))`. Follow that helper just as helper quote
-			// parsing follows nested unquotes.
-			if identName == "unquote" && inEmittedQuote && unquoteEnd > i {
-				helper := nextSig(j + 1)
-				if helper < n && tokens[helper].Kind == parser.TokIdent {
-					afterHelper := nextSig(helper + 1)
-					if afterHelper < n && tokens[afterHelper].Kind == parser.TokOpenParen {
-						mergeHelperQuote(string(source[tokens[helper].Start:tokens[helper].End]), afterHelper)
-						i = skipToEndOfStatement(tokens, n, i)
-						continue
-					}
-				}
-			}
 
 			// var = <an edit of the options, a read of one option, a module,
 			// or a value that Dexter cannot read>.
@@ -3528,9 +3267,10 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			// helper_name(opts) where helper_name is a def/defp in the same file.
 			// Only at statement start outside quote to avoid matching caller calls.
 			if isStmtStart && !inEmittedQuote && j < n && tokens[j].Kind == parser.TokOpenParen && !parser.IsElixirKeyword(identName) {
-				mergeHelperQuote(identName, j)
-				i = skipToEndOfStatement(tokens, n, i)
-				continue
+				if mergeHelperQuote(identName, j) {
+					i = skipToEndOfStatement(tokens, n, i)
+					continue
+				}
 			}
 			i++
 
@@ -3561,7 +3301,7 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 		aliasSteps:  aliasSteps,
 		derives:     derives,
 		branchUses:  branchUses,
-	}
+	}, sawQuote
 }
 
 // isClauseBoundary reports whether token i starts another clause of a

@@ -51,8 +51,9 @@ type NameLookupOptions struct {
 	// CallArity, when HasArity is set, is the arity of the call at the
 	// cursor: only the definitions of that arity are kept, unless none has
 	// it (an arity Dexter reads wrong must not lose the answer).
-	CallArity int
-	HasArity  bool
+	CallArity  int
+	HasArity   bool
+	publicOnly bool
 }
 
 type NameReferenceOptions struct {
@@ -104,11 +105,13 @@ func (s *Server) LookupName(module, function string, opts NameLookupOptions) ([]
 	if opts.External {
 		results = filterOutPrivate(results)
 	}
+	direct := results
 	results = filterArity(results, opts)
 	var also []store.LookupResult
 	var unknownUse store.LookupResult
 	var hasUnknown bool
-	if len(results) == 0 || opts.Kind == NameKindCallable && !hasDirectCallable(results, opts.CallArity, opts.HasArity) {
+	needCallableArity := opts.Kind == NameKindCallable && !hasDirectCallable(direct, opts.CallArity, opts.HasArity)
+	if len(results) == 0 || needCallableArity {
 		arity := -1
 		if opts.HasArity {
 			arity = opts.CallArity
@@ -117,16 +120,19 @@ func (s *Server) LookupName(module, function string, opts NameLookupOptions) ([]
 		unknownUse, hasUnknown = unknown, unknown.Line > 0 && s.unknownChainCanInject(function)
 		if len(injected) > 0 && opts.Kind != NameKindType {
 			results = injected
+			needCallableArity = false
 			if declared := s.declaredLineOfInjected(module, function); len(declared) > 0 {
 				results, also = declared, results
 			}
 		}
 	}
-	if len(results) == 0 && opts.Kind != NameKindType {
+	if (len(results) == 0 || needCallableArity) && opts.Kind != NameKindType {
 		if generated, found := s.generatedSymbol(module, "", function); found && len(generated) > 0 {
-			results, err = s.generatedNameResults(module, generated, opts)
-			if err != nil {
-				return nil, err
+			if len(results) == 0 || slices.ContainsFunc(generated, func(f beam.Function) bool { return f.Arity == opts.CallArity }) {
+				results, err = s.generatedNameResults(module, generated, opts)
+				if err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -276,6 +282,8 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 
 	var moduleRefs []store.ReferenceResult
 	var defs []store.LookupResult
+	var extraQuotedMod string
+	var extraQuotedRows []store.LookupResult
 	var err error
 	if function != "" && function != "__using__" {
 		// Share one provider lookup between arity selection, import
@@ -283,6 +291,25 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 		defs, err = s.store.LookupFunction(module, function)
 		if err != nil {
 			return nil, err
+		}
+		if opts.Kind != NameKindType && opts.GeneratedProvider == "" {
+			if opts.HasArity {
+				if !hasDirectCallable(defs, opts.Arity, true) {
+					if injMod, qRows := s.lookupQuotedThroughUseOf(module, function, opts.Arity); len(qRows) > 0 {
+						opts.quoted = qRows
+						return s.quotedReferences(ctx, injMod, function, opts)
+					}
+				}
+			} else if !hasDirectCallable(defs, -1, false) {
+				if injMod, qRows := s.lookupQuotedThroughUseOf(module, function, -1); len(qRows) > 0 {
+					opts.quoted = qRows
+					return s.quotedReferences(ctx, injMod, function, opts)
+				}
+			} else if len(s.usingProviders().unique) > 0 {
+				if injMod, qRows := s.lookupQuotedThroughUseOf(module, function, -1); hasUnoverriddenQuotedCallable(defs, qRows) {
+					extraQuotedMod, extraQuotedRows = injMod, qRows
+				}
+			}
 		}
 		moduleRefs, _ = s.store.LookupReferences(module, "")
 	}
@@ -443,7 +470,41 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 			refResults = append(refResults, delegated...)
 		}
 	}
-	return s.nameLocations(module, function, refResults, opts, defs)
+	locs, err := s.nameLocations(module, function, refResults, opts, defs)
+	if err != nil || len(extraQuotedRows) == 0 {
+		return locs, err
+	}
+	seen := make(map[nameLocationKey]struct{}, len(locs))
+	for _, loc := range locs {
+		seen[nameLocationKey{loc.FilePath, loc.Line}] = struct{}{}
+	}
+	type quoteKey struct {
+		path string
+		line int
+	}
+	doneQuotes := make(map[quoteKey]bool)
+	for _, q := range extraQuotedRows {
+		if !parser.IsFunctionKind(q.Kind) || hasDirectCallable(defs, q.Arity, true) {
+			continue
+		}
+		qk := quoteKey{q.FilePath, q.Line}
+		if doneQuotes[qk] {
+			continue
+		}
+		doneQuotes[qk] = true
+		qOpts := opts
+		qOpts.quoted = []store.LookupResult{q}
+		qOpts.Arity = q.Arity
+		qOpts.HasArity = true
+		qLocs, qErr := s.quotedReferences(ctx, extraQuotedMod, function, qOpts)
+		if qErr != nil {
+			return nil, qErr
+		}
+		for _, loc := range qLocs {
+			appendNameLocation(&locs, seen, loc)
+		}
+	}
+	return locs, nil
 }
 
 // delegateReferences returns the defdelegate lines that forward to
@@ -676,8 +737,9 @@ func (s *Server) nameLocations(module, function string, refResults []store.Refer
 // is one function. Unrestricted imports can still have other arities.
 func (s *Server) aritySet(module, function string, arity int) (set map[int]bool, whole bool) {
 	defs, err := s.store.LookupFunction(module, function)
-	if err != nil || len(defs) == 0 {
-		_, defs = s.lookupQuotedThroughUseOf(module, function, -1)
+	if err != nil || !hasDirectCallable(defs, arity, arity >= 0) {
+		_, injected := s.lookupQuotedThroughUseOf(module, function, -1)
+		defs = append(defs, injected...)
 	}
 	return declarationArities(defs, function, arity)
 }
