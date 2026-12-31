@@ -366,6 +366,107 @@ end
 	}
 }
 
+func checkIncomingCallSites(t *testing.T, s *Server, item protocol.CallHierarchyItem, want ...string) {
+	t.Helper()
+	in, err := s.IncomingCalls(context.Background(), &protocol.CallHierarchyIncomingCallsParams{Item: item})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, c := range in {
+		for _, r := range c.FromRanges {
+			got = append(got, c.From.Name+"@"+filepath.Base(c.From.URI.Filename())+":"+strconv.Itoa(int(r.Start.Line)+1))
+		}
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("incoming to %v = %v, want %v", item.Data, got, want)
+	}
+}
+
+func TestCallHierarchySharedQuotedAndDirect(t *testing.T) {
+	base := bbFile{"lib/base.ex", `defmodule SharedLib.Base do
+  def tag(x), do: {:export, x}
+  defmacro __using__(_) do
+    quote do
+      def tag(x, mode \\ :ok), do: {mode, x}
+    end
+  end
+end
+`}
+	worker := bbFile{"lib/worker.ex", `defmodule MyApp.Worker do
+  use SharedLib.Base
+  def tag(x, y, z), do: {x, y, z}
+  def local(), do: tag(1); def exported(), do: SharedLib.Base.tag(2)
+end
+`}
+	caller := bbFile{"lib/caller.ex", `defmodule MyApp.Caller do
+  alias MyApp.Worker
+  def one(), do: Worker.tag(1); def two(), do: Worker.tag(2, :custom); def direct(), do: Worker.tag(1, 2, 3); def exported(), do: SharedLib.Base.tag(4)
+end
+`}
+	s, cleanup := bbServer(t, base, worker, caller)
+	defer cleanup()
+	for _, tc := range []struct {
+		fn, file, quoted string
+		line, arity      int
+	}{
+		{"one", "base.ex", "SharedLib.Base", 5, 1},
+		{"two", "base.ex", "SharedLib.Base", 5, 2},
+		{"direct", "worker.ex", "", 3, 3},
+	} {
+		out, err := s.CalleesOf("MyApp.Caller", tc.fn)
+		if err != nil || len(out) != 1 || out[0].Module != "MyApp.Worker" || out[0].Function != "tag" ||
+			out[0].Arity != tc.arity || filepath.Base(out[0].FilePath) != tc.file || out[0].Line != tc.line ||
+			out[0].quotedBy != tc.quoted || !slices.Equal(out[0].Calls, []int{3}) {
+			t.Errorf("%s outgoing = %+v, %v, want Worker.tag/%d at %s:%d", tc.fn, out, err, tc.arity, tc.file, tc.line)
+		}
+	}
+	checkIncomingCallSites(t, s, protocol.CallHierarchyItem{
+		URI: protocol.DocumentURI(bbOpen(t, s, base)), Range: lineRange(4),
+		Data: map[string]string{"module": "SharedLib.Base", "function": "tag", "arity": "1", "quoted": "true"},
+	}, "MyApp.Caller.one/0@caller.ex:3", "MyApp.Caller.two/0@caller.ex:3", "MyApp.Worker.local/0@worker.ex:4")
+	checkIncomingCallSites(t, s, protocol.CallHierarchyItem{
+		Data: map[string]string{"module": "SharedLib.Base", "function": "tag", "arity": "1"},
+	}, "MyApp.Caller.exported/0@caller.ex:3", "MyApp.Worker.exported/0@worker.ex:4")
+}
+
+func TestCallHierarchySharedRenamedDelegate(t *testing.T) {
+	f := bbFile{"lib/all.ex", `defmodule SharedLib.Impl do
+  def target(x), do: x
+  def target(x, opts), do: {x, opts}
+end
+defmodule SharedLib.Facade do
+  defdelegate run(x, opts \\ []), to: SharedLib.Impl, as: :target
+  def run(x, y, z), do: {x, y, z}
+  defdelegate fetch(x), to: SharedLib.Impl, as: :target; defdelegate take(x), to: SharedLib.Impl, as: :target; def local(), do: fetch(3)
+end
+defmodule MyApp.Caller do
+  import SharedLib.Facade, only: [run: 1]
+  alias SharedLib.Facade, as: API
+  def first(), do: run(1); def second(), do: API.run(2, []); def third(), do: API.run(1, 2, 3)
+  def other(), do: SharedLib.Impl.target(4); def again(), do: API.take(4)
+end
+`}
+	s, cleanup := bbServer(t, f)
+	defer cleanup()
+	checkIncomingCallSites(t, s, protocol.CallHierarchyItem{
+		Data: map[string]string{"module": "SharedLib.Impl", "function": "target", "arity": "2"},
+	}, "SharedLib.Facade.run/2@all.ex:6", "MyApp.Caller.first/0@all.ex:13", "MyApp.Caller.second/0@all.ex:13")
+	checkIncomingCallSites(t, s, protocol.CallHierarchyItem{
+		Data: map[string]string{"module": "SharedLib.Impl", "function": "target", "arity": "1"},
+	}, "SharedLib.Facade.fetch/1@all.ex:8", "SharedLib.Facade.take/1@all.ex:8", "SharedLib.Facade.local/0@all.ex:8",
+		"MyApp.Caller.other/0@all.ex:14", "MyApp.Caller.again/0@all.ex:14")
+	for fn, arity := range map[string]int{"first": 1, "second": 2} {
+		out, err := s.CalleesOf("MyApp.Caller", fn)
+		if err != nil || len(out) != 1 || out[0].Module != "SharedLib.Facade" || out[0].Function != "run" ||
+			out[0].Arity != arity || out[0].Line != 6 || !slices.Equal(out[0].Calls, []int{13}) {
+			t.Errorf("%s outgoing = %+v, %v, want Facade.run/%d at line 6", fn, out, err, arity)
+		}
+	}
+}
+
 func TestInlineCallerSpanBeforeCapture(t *testing.T) {
 	spans := scanCallerSpans([]byte("defmodule MyApp.Worker do\n  def run(), do: :ok\n  &MyApp.Other.work/1\nend"))
 	if len(spans.defs) != 1 || spans.defs[0].end != 2 {

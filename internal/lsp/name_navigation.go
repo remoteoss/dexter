@@ -108,11 +108,15 @@ func (s *Server) LookupName(module, function string, opts NameLookupOptions) ([]
 	var also []store.LookupResult
 	var unknownUse store.LookupResult
 	var hasUnknown bool
-	if len(results) == 0 {
-		var injected []store.LookupResult
-		injected, unknownUse, hasUnknown = s.lookupThroughUseOfDetailed(module, function, opts.FollowDelegates)
-		results = filterArity(filterLookupKind(injected, opts.Kind), opts)
-		if len(results) > 0 && opts.Kind != NameKindType {
+	if len(results) == 0 || opts.Kind == NameKindCallable && !hasDirectCallable(results, opts.CallArity, opts.HasArity) {
+		arity := -1
+		if opts.HasArity {
+			arity = opts.CallArity
+		}
+		_, injected, unknown := s.lookupUseDefinition(module, function, arity, opts)
+		unknownUse, hasUnknown = unknown, unknown.Line > 0 && s.unknownChainCanInject(function)
+		if len(injected) > 0 && opts.Kind != NameKindType {
+			results = injected
 			if declared := s.declaredLineOfInjected(module, function); len(declared) > 0 {
 				results, also = declared, results
 			}
@@ -541,7 +545,7 @@ func (s *Server) delegateReferences(ctx context.Context, module, function string
 	return out, nil
 }
 
-// delegateHead is one defdelegate line, with the arities that its head
+// delegateHead is one defdelegate declaration, with the arities that its head
 // defines; Arity is the full one.
 type delegateHead struct {
 	store.DelegateEntry
@@ -549,16 +553,16 @@ type delegateHead struct {
 }
 
 // delegateHeads groups the entries of a defdelegate with default arguments,
-// one for each arity, into one head.
+// one for each arity, into one head. Distinct facades can share a line.
 func delegateHeads(entries []store.DelegateEntry) []delegateHead {
 	type key struct {
-		path string
-		line int
+		path, module, function string
+		line                   int
 	}
 	index := make(map[key]int, len(entries))
 	var heads []delegateHead
 	for _, e := range entries {
-		k := key{e.FilePath, e.Line}
+		k := key{e.FilePath, e.Module, e.Function, e.Line}
 		i, ok := index[k]
 		if !ok {
 			index[k] = len(heads)
@@ -673,7 +677,7 @@ func (s *Server) nameLocations(module, function string, refResults []store.Refer
 func (s *Server) aritySet(module, function string, arity int) (set map[int]bool, whole bool) {
 	defs, err := s.store.LookupFunction(module, function)
 	if err != nil || len(defs) == 0 {
-		defs = s.lookupThroughUseOfWithFollow(module, function, false)
+		_, defs = s.lookupQuotedThroughUseOf(module, function, -1)
 	}
 	return declarationArities(defs, function, arity)
 }

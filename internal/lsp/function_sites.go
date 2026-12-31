@@ -303,6 +303,7 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 	if err != nil {
 		return fmt.Errorf("cannot rename %s.%s: the index query failed (%v). Rename again", module, functionName, err)
 	}
+	refResults = s.filterOverriddenDirectCallRefs(module, functionName, refResults)
 	for _, r := range s.withInjectedAliasReferences(module, functionName, importRefs, refResults) {
 		if _, imported := parser.ImportFilterForRef(r.Kind); imported || r.Kind == parser.RefCallUsing || r.Kind == "alias" || r.Kind == "use" {
 			continue

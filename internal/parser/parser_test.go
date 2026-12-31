@@ -4828,6 +4828,32 @@ func TestUnfinishedInlineQuote(t *testing.T) {
 	}
 }
 
+func TestQuoteUnquoteProviderCalls(t *testing.T) {
+	const src = `defmodule MyApp.Provider do
+  def a, do: quote(bind_quoted: [x: 1], unquote: true, do: unquote(__MODULE__.handle()))
+  def b, do: quote(unquote: true, bind_quoted: [x: 1], do: "#{unquote(__MODULE__.handle())}")
+  def c, do: quote([{:bind_quoted, [x: 1]}, {:unquote, true}], do: unquote(__MODULE__.handle()))
+  def d, do: quote(do: unquote(__MODULE__.handle()), unquote: false)
+  def e, do: quote(do: "#{quote(do: "#{unquote(__MODULE__.handle())}")}")
+  def f, do: quote(do: unquote(quote(do: "#{unquote(__MODULE__.handle())}")))
+  def g, do: quote(do: unquote("#{quote(do: __MODULE__.handle())}"))
+  def h, do: quote(bind_quoted: [x: [unquote: true]], do: unquote(__MODULE__.handle()))
+end`
+	_, refs, err := ParseText("provider.ex", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []int
+	for _, r := range refs {
+		if r.Module == "MyApp.Provider" && r.Function == "handle" {
+			lines = append(lines, r.Line)
+		}
+	}
+	if want := []int{2, 3, 4, 7}; !reflect.DeepEqual(lines, want) {
+		t.Errorf("provider handle calls = %v, want %v", lines, want)
+	}
+}
+
 func TestInlineQuoteHeredocSelfCall(t *testing.T) {
 	const src = `defmodule MyApp.Provider do
   defmacro build do

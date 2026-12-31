@@ -3130,13 +3130,16 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 	// they expand module names inside the quote (Elixir quote hygiene) without
 	// being emitted as aliases into the consumer's scope.
 	fileAliases := hs.providerAliases()
-	macroAliases := maps.Clone(fileAliases)
+	macroAliases := fileAliases
+	hasMacroAliases := false
 	inEmittedQuote := false
 
 	recordAlias := func(short, full string) {
 		if !inEmittedQuote {
-			if macroAliases == nil {
-				macroAliases = make(map[string]string)
+			if !hasMacroAliases {
+				macroAliases = make(map[string]string, len(fileAliases)+1)
+				maps.Copy(macroAliases, fileAliases)
+				hasMacroAliases = true
 			}
 			macroAliases[short] = full
 			return
@@ -3238,6 +3241,7 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 	// inside an active unquote) runs in the macro itself.
 	quoteStart, quoteEnd := 0, 0
 	quoteAllowUnquote := false
+	unquoteEnd := 0
 	// clauses counts the clause boundaries (else, ->, rescue, ...) of each
 	// open branch statement, parallel to branches; branchIDs names it.
 	var clauses, branchIDs []int
@@ -3250,8 +3254,9 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			quoteStart, quoteEnd, quoteAllowUnquote = 0, 0, false
 		}
 		tok := tokens[i]
-		inEmittedQuote = quoteEnd > 0 && i >= quoteStart && i < quoteEnd &&
-			(!quoteAllowUnquote || !parser.InsideUnquoteRange(source, tokens, nil, quoteStart, quoteEnd, tok.Start))
+		// This walk is already in source order. Track the active unquote
+		// instead of rescanning the quote prefix for every token.
+		inEmittedQuote = i >= quoteStart && i < quoteEnd && i >= unquoteEnd
 		ob.boundary(i)
 		if len(branches) > 0 && depth == branches[len(branches)-1] && isClauseBoundary(source, tokens, i) {
 			clauses[len(clauses)-1]++
@@ -3473,10 +3478,21 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 					branchIDs = append(branchIDs, nextBranchID)
 				}
 			case "quote":
-				if quoteEnd == 0 && !parser.FollowsDot(tokens, i) {
+				if !parser.FollowsDot(tokens, i) {
 					if qs, qe, qAllow := parser.ScanQuoteBodyWithOptions(source, tokens[:usingBodyEnd], i+1); qs < qe {
-						quoteStart, quoteEnd, quoteAllowUnquote = qs, qe, qAllow
+						if inEmittedQuote {
+							// A nested quote produces AST, not consumer directives.
+							i = qe
+							continue
+						}
+						if quoteEnd == 0 {
+							quoteStart, quoteEnd, quoteAllowUnquote = qs, qe, qAllow
+						}
 					}
+				}
+			case "unquote", "unquote_splicing":
+				if inEmittedQuote && quoteAllowUnquote && !parser.FollowsDot(tokens, i) && i+1 < quoteEnd && tokens[i+1].Kind == parser.TokOpenParen {
+					unquoteEnd = matchingBracket(tokens, quoteEnd, i+1) + 1
 				}
 			}
 			isStmtStart := i == usingBodyStart || tokens[i-1].Kind == parser.TokEOL || tokens[i-1].Kind == parser.TokComment
@@ -3485,7 +3501,7 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			// Phoenix-style __using__ bodies commonly inject a helper's quote with
 			// `unquote(prelude(opts))`. Follow that helper just as helper quote
 			// parsing follows nested unquotes.
-			if identName == "unquote" && j < n && tokens[j].Kind == parser.TokOpenParen {
+			if identName == "unquote" && inEmittedQuote && unquoteEnd > i {
 				helper := nextSig(j + 1)
 				if helper < n && tokens[helper].Kind == parser.TokIdent {
 					afterHelper := nextSig(helper + 1)

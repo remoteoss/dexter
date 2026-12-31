@@ -400,7 +400,9 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 		}
 	}
 	var arities map[int]bool
+	selectedArity := opts.quoted[0].Arity
 	if opts.HasArity {
+		selectedArity = opts.Arity
 		allDefs := s.quotedDeclaration(module, name, opts.quoted[0].FilePath, opts.quoted[0].Line, -1)
 		if len(allDefs) == 0 {
 			allDefs = opts.quoted
@@ -471,7 +473,7 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 					continue
 				}
 				seenConsumers[owner] = true
-				_, qRows := s.lookupQuotedThroughUseCalls(byOwner[owner], name)
+				_, qRows, _ := s.lookupUseCalls(byOwner[owner], name, selectedArity, NameLookupOptions{Kind: NameKindCallable})
 				if len(qRows) == 0 || qRows[0].FilePath != opts.quoted[0].FilePath || qRows[0].Line != opts.quoted[0].Line {
 					continue
 				}

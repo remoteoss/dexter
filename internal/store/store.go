@@ -1992,6 +1992,53 @@ func (s *Store) UseLines(filePath string) (map[int]bool, error) {
 	return lines, rows.Err()
 }
 
+// AliasUseLines returns the earliest potentially shadowing use in each file
+// calling modules.function. Start from the covering module/function index,
+// then probe only the matching files via idx_refs_file_id.
+func (s *Store) AliasUseLines(modules []string, function string, providers []string) (map[string]int, error) {
+	var lines map[string]int
+	const chunk = 500
+	for i := 0; i < len(modules); i += chunk {
+		mods := modules[i:min(i+chunk, len(modules))]
+		for j := 0; j < len(providers); j += chunk {
+			uses := providers[j:min(j+chunk, len(providers))]
+			args := make([]any, 0, len(mods)+len(uses)+1)
+			for _, m := range mods {
+				args = append(args, m)
+			}
+			args = append(args, function)
+			for _, m := range uses {
+				args = append(args, m)
+			}
+			rows, err := s.db.Query(
+				"SELECT f.path, min(u.line) FROM refs r JOIN files f ON f.id=r.file_id CROSS JOIN refs u ON u.file_id=r.file_id "+
+					"WHERE r.module IN (?"+strings.Repeat(",?", len(mods)-1)+") AND r.function=? AND r.kind='call' "+
+					"AND u.kind='use' AND u.line<=r.line AND u.module IN (?"+strings.Repeat(",?", len(uses)-1)+") GROUP BY r.file_id", args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var path string
+				var line int
+				if err := rows.Scan(&path, &line); err != nil {
+					_ = rows.Close()
+					return nil, err
+				}
+				if lines == nil {
+					lines = make(map[string]int)
+				}
+				if prev := lines[path]; prev == 0 || line < prev {
+					lines[path] = line
+				}
+			}
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return lines, nil
+}
+
 // LookupUseSites returns the `use Module` lines and the module that each is
 // in. It is LookupBehaviourImplementors without @behaviour, and with the line.
 func (s *Store) LookupUseSites(module string) ([]DeriveResult, error) {

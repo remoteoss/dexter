@@ -138,7 +138,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		if do < 0 {
 			return
 		}
-		bodyStart, bodyEnd, allow := ScanQuoteBodyWithOptions(source, tokens, at+1)
+		bodyStart, bodyEnd, allow := scanQuoteBodyAt(source, tokens, at+1, do)
 		if bodyStart >= bodyEnd {
 			return
 		}
@@ -2298,99 +2298,67 @@ func InsideUnquoteRange(source []byte, tokens []Token, interpSpans []Span, from,
 	if from < 0 || from >= limit || limit > len(tokens) {
 		return false
 	}
-	if active, blocked := insideUnquoteTokens(source, tokens, from, limit, offset); active || blocked {
+	active, blocked := unquoteStateAt(source, tokens[from:limit], offset, false)
+	if blocked || len(interpSpans) == 0 {
 		return active
 	}
-	quoteStart := tokens[from].Start
-	if tokIdx := TokenAtOffset(tokens[:limit], offset); tokIdx >= from && tokens[tokIdx].Start < offset {
-		for _, sp := range interpSpans {
-			if sp.Start >= quoteStart && sp.Start <= offset && offset < sp.End {
-				frag := source[sp.Start:sp.End]
-				fragToks := Tokenize(frag)
-				active, _ := insideUnquoteTokens(frag, fragToks, 0, len(fragToks), offset-sp.Start)
-				if active {
-					return true
-				}
+	if i := TokenAtOffset(tokens[:limit], offset); i < from || tokens[i].Start >= offset {
+		return active
+	}
+	// Interpolations are recorded innermost first. Carry the surrounding
+	// quote state into each fragment, never bypassing a disabled quote.
+	for i := len(interpSpans) - 1; i >= 0; i-- {
+		sp := interpSpans[i]
+		if sp.Start >= tokens[from].Start && sp.Start <= offset && offset < sp.End {
+			frag := source[sp.Start:sp.End]
+			active, blocked = unquoteStateAt(frag, Tokenize(frag), offset-sp.Start, active)
+			if blocked {
+				return false
 			}
 		}
 	}
-	return false
+	return active
 }
 
-// insideUnquoteTokens reports (active, blocked), where blocked means offset
-// lies inside a nested quote's body (which suppresses outer unquoting even
-// inside a #{} string interpolation).
-func insideUnquoteTokens(source []byte, tokens []Token, from, limit, offset int) (active, blocked bool) {
-	if from < 0 || from >= limit {
-		return false, false
-	}
-	w := NewTokenWalker(source, tokens[:limit])
-	w.SetPos(from)
-	for w.More() && w.Current().Start < offset {
-		pos := w.Pos()
-		if w.CurrentKind() == TokIdent && !FollowsDotAt(source, tokens, pos) {
-			switch w.CurrentText() {
-			case "quote":
-				innerStart, innerEnd, _ := ScanQuoteBodyWithOptions(source, tokens[:limit], pos+1)
-				if innerStart < innerEnd {
-					if offset >= tokens[innerStart].Start && offset < tokens[innerEnd-1].End {
-						return false, true
-					}
-					if offset >= tokens[innerEnd-1].End {
-						w.AdvanceTo(innerEnd)
-						continue
-					}
-				}
-			case "unquote", "unquote_splicing":
-				w.Advance()
-				if !w.More() || w.CurrentKind() != TokOpenParen {
-					continue
-				}
-				if end := matchingClose(tokens[:limit], w.Pos()); end >= 0 {
-					if tokens[end].End > offset {
-						if inCallerQuoteTokens(source, tokens, w.Pos()+1, end, offset) {
-							return false, true
-						}
-						return true, false
-					}
-					w.AdvanceTo(end + 1)
-				}
+// active means we are evaluating code in the provider, blocked means a
+// nested quote prevents even an interpolated unquote from reaching it.
+func unquoteStateAt(source []byte, tokens []Token, offset int, active bool) (bool, bool) {
+	for pos := 0; pos < len(tokens) && tokens[pos].Start < offset; pos++ {
+		if tokens[pos].Kind != TokIdent || FollowsDotAt(source, tokens, pos) {
+			continue
+		}
+		switch TokenText(source, tokens[pos]) {
+		case "quote":
+			start, end, allow := ScanQuoteBodyWithOptions(source, tokens, pos+1)
+			if start >= end || offset < tokens[start].Start {
 				continue
 			}
-		}
-		w.Advance()
-	}
-	return false, false
-}
-
-func inCallerQuoteTokens(source []byte, tokens []Token, from, limit, offset int) bool {
-	if from >= limit {
-		return false
-	}
-	w := NewTokenWalker(source, tokens[:limit])
-	w.SetPos(from)
-	for w.More() && w.Current().Start <= offset {
-		pos := w.Pos()
-		w.Advance()
-		if tokens[pos].Kind != TokIdent || FollowsDotAt(source, tokens, pos) || TokenText(source, tokens[pos]) != "quote" {
-			continue
-		}
-		qStart, qEnd, allow := ScanQuoteBodyWithOptions(source, tokens[:limit], pos+1)
-		if qStart >= qEnd {
-			continue
-		}
-		if offset >= tokens[qStart].Start && offset < tokens[qEnd-1].End {
-			if !allow {
-				return true
+			if offset >= tokens[end-1].End {
+				pos = end - 1
+				continue
 			}
-			active, _ := insideUnquoteTokens(source, tokens, qStart, qEnd, offset)
-			return !active
-		}
-		if offset >= tokens[qEnd-1].End {
-			w.AdvanceTo(qEnd)
+			if !active || !allow {
+				return false, true
+			}
+			active = false
+			tokens = tokens[:end]
+			pos = start - 1
+		case "unquote", "unquote_splicing":
+			if active || pos+1 >= len(tokens) || tokens[pos+1].Kind != TokOpenParen {
+				continue
+			}
+			if end := matchingClose(tokens, pos+1); end >= 0 {
+				if tokens[end].End <= offset {
+					pos = end
+					continue
+				}
+				active = true
+				tokens = tokens[:end]
+				pos++
+			}
 		}
 	}
-	return false
+	return active, false
 }
 
 // remoteFunctionToken accepts a line break on either side of the dot.

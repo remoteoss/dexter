@@ -45,8 +45,10 @@ func (c Caller) Name() string {
 // CallerResolver finds the caller of reference lines. It reads and tokenizes
 // each file at most once, so one resolver serves one request.
 type CallerResolver struct {
-	s     *Server
-	files map[string]*fileCallers
+	s      *Server
+	files  map[string]*fileCallers
+	quoted []store.LookupResult // selected injected declaration, not the injector's own export
+	shared *sharedCallTarget
 }
 
 type lineSpan struct {
@@ -78,31 +80,38 @@ func (r *CallerResolver) CallersOf(filePath string, line int, module, name strin
 	if fc != nil && len(fc.shared[line]) > 0 {
 		tf := fc.sharedFile
 		enclosing := extractEnclosingModuleFromTokens(tf.source, tf.tokens, line-1)
-		var family map[int]bool
-		if known {
-			family, _ = r.s.aritySet(module, name, arity)
+		if !known {
+			arity = -1
 		}
+		target := r.sharedTarget(callTarget{module, name, arity})
 		var callers []Caller
+		// A defdelegate is itself a caller, even when a neighboring
+		// declaration calls the same target on the same line.
+		for _, d := range target.delegates {
+			if d.Line == line && d.FilePath == filePath {
+				callers = append(callers, Caller{Module: d.Module, Function: d.Function, Arity: d.Arity, Line: line})
+			}
+		}
+		var quotes quoteSpans
 		for _, clause := range fc.shared[line] {
 			for _, call := range clause.calls {
-				target := call.callTarget
-				// Both an imported and a qualified call can refer to the
-				// same function on this line. Resolve each independently,
-				// including qualified calls to a consumer of a quoted def
-				// or a defdelegate facade forwarding to (module, name).
-				var mod string
+				same := call.function == name && (!known || call.arity < 0 || target.family[call.arity])
+				if !same && !target.hasDelegate("", call.callTarget) {
+					continue
+				}
+				// Resolve the written name, even for an imported facade
+				// whose `as:` option renames the forwarded function.
+				var origin bindingMatch
 				if call.written != "" {
 					aliases := r.s.aliasesAt(tf, line-1, call.offset-tf.lineStarts[line-1])
-					mod = parser.ResolveModuleRef(call.written, aliases, enclosing)
-				} else if target.function == name {
-					mod, _ = r.s.resolveBareFunctionModuleWithOrigin(filePath, tf, line-1, call.offset, name, target.arity)
-					if mod == "" {
-						mod = enclosing
-					}
+					origin.module = parser.ResolveModuleRef(call.written, aliases, enclosing)
 				} else {
-					mod = enclosing
+					origin.module, origin.rows, origin.quoted = r.s.resolveBareFunctionInScope(filePath, tf, &quotes, enclosing, nil, line-1, call.offset, call.function, call.arity)
+					if origin.module == "" {
+						origin.module = enclosing
+					}
 				}
-				if r.sharedCallMatchesTarget(mod, target.function, target.arity, module, name, family, known) {
+				if r.sharedCallMatchesTarget(origin, call, same) {
 					caller := clause.caller
 					caller.Module = enclosing
 					if !slices.Contains(callers, caller) {
@@ -119,44 +128,69 @@ func (r *CallerResolver) CallersOf(filePath string, line int, module, name strin
 	return []Caller{r.callerAt(fc, filePath, line)}
 }
 
-func (r *CallerResolver) sharedCallMatchesTarget(mod, fn string, callArity int, targetMod, targetName string, family map[int]bool, known bool) bool {
-	if mod == "" {
-		return false
+type sharedCallTarget struct {
+	callTarget
+	family    map[int]bool
+	delegates []delegateHead
+}
+
+// Share the same arity and forwarding rules as the reference search. Look
+// up the target once, not every unrelated name on every shared line.
+func (r *CallerResolver) sharedTarget(k callTarget) *sharedCallTarget {
+	if r.shared != nil && r.shared.callTarget == k {
+		return r.shared
 	}
-	sameName := fn == targetName && (!known || callArity < 0 || family[callArity])
-	if sameName && mod == targetMod {
-		return true
-	}
-	if sameName && mod != targetMod {
-		direct, _ := r.s.store.LookupFunction(mod, targetName)
-		if !hasDirectCallable(direct, callArity, callArity >= 0) {
-			if injMod, qRows := r.s.lookupQuotedThroughUseOf(mod, targetName); injMod == targetMod && hasDirectCallable(qRows, callArity, callArity >= 0) {
-				return true
-			}
+	t := &sharedCallTarget{callTarget: k}
+	if k.arity >= 0 {
+		if len(r.quoted) > 0 {
+			q := r.quoted[0]
+			defs := r.s.quotedDeclaration(k.module, k.function, q.FilePath, q.Line, -1)
+			t.family, _ = declarationArities(defs, k.function, k.arity)
+		} else {
+			t.family, _ = r.s.aritySet(k.module, k.function, k.arity)
 		}
 	}
-	if r.s.followDelegates {
-		defs, _ := r.s.store.LookupFunction(mod, fn)
-		for _, d := range defs {
-			if d.Kind != "defdelegate" || d.DelegateTo == "" || (callArity >= 0 && d.Arity != callArity) {
-				continue
-			}
-			forwarded := fn
-			if d.DelegateAs != "" {
-				forwarded = d.DelegateAs
-			}
-			maxArity := d.Arity
-			for _, sibling := range defs {
-				if sibling.Kind == "defdelegate" && sibling.Line == d.Line && sibling.Arity > maxArity {
-					maxArity = sibling.Arity
-				}
-			}
-			if d.DelegateTo == targetMod && forwarded == targetName && (!known || family[maxArity]) {
-				return true
-			}
+	if r.s.followDelegates && len(r.quoted) == 0 {
+		entries, _ := r.s.store.LookupDelegatesTo(k.module, k.function)
+		t.delegates = slices.DeleteFunc(delegateHeads(entries), func(d delegateHead) bool {
+			return t.family != nil && !t.family[d.Arity]
+		})
+	}
+	r.shared = t
+	return t
+}
+
+// Before resolving a bare call, an empty module checks just the name and arity.
+func (t *sharedCallTarget) hasDelegate(module string, call callTarget) bool {
+	for _, d := range t.delegates {
+		if d.Function == call.function && (call.arity < 0 || d.arities[call.arity]) && (module == "" || d.Module == module) {
+			return true
 		}
 	}
 	return false
+}
+
+func (r *CallerResolver) sharedCallMatchesTarget(origin bindingMatch, call clauseCall, same bool) bool {
+	if origin.module == "" {
+		return false
+	}
+	if len(r.quoted) > 0 {
+		// A consumer's injected function and the injector's own export
+		// can have the same name and arity. Match the selected quote.
+		if !origin.quoted {
+			if call.written == "" {
+				return false
+			}
+			direct, _ := r.s.store.LookupFunction(origin.module, call.function)
+			if hasDirectCallable(direct, call.arity, call.arity >= 0) {
+				return false
+			}
+			origin.module, origin.rows = r.s.lookupQuotedThroughUseOf(origin.module, call.function, call.arity)
+		}
+		q := r.quoted[0]
+		return origin.module == r.shared.module && len(origin.rows) > 0 && origin.rows[0].FilePath == q.FilePath && origin.rows[0].Line == q.Line
+	}
+	return !origin.quoted && (same && origin.module == r.shared.module || r.shared.hasDelegate(origin.module, call.callTarget))
 }
 
 func (r *CallerResolver) callerAt(fc *fileCallers, filePath string, line int) Caller {
@@ -367,7 +401,7 @@ func scanCallerSpans(source []byte) *fileCallers {
 	for i := 0; i < n; i++ {
 		tok := tokens[i]
 		switch tok.Kind {
-		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop, parser.TokDefguard, parser.TokDefguardp:
+		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop, parser.TokDefguard, parser.TokDefguardp, parser.TokDefdelegate:
 			headEnd := parser.ScanFunctionHeadEnd(source, tokens, i+1)
 			_, end := parser.ScanDeclarationBody(source, tokens, headEnd)
 			if prevStart >= 0 && lastLine(prevEnd) == tok.Line {
@@ -447,7 +481,7 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 	defs = filterLookupKind(defs, NameKindCallable)
 	if !hasDirectCallable(defs, arity, arity >= 0) {
 		// A function that a `use` injects: its def in the quote.
-		_, qRows := s.lookupQuotedThroughUseOf(module, function)
+		_, qRows := s.lookupQuotedThroughUseOf(module, function, arity)
 		qRows = filterLookupKind(qRows, NameKindCallable)
 		if arity >= 0 {
 			defs = qRows
@@ -693,12 +727,14 @@ func (s *Server) resolveQualifiedCallee(k callTarget, opts NameLookupOptions) (l
 	if err != nil {
 		return nil, ""
 	}
-	results = filterArity(filterLookupKind(results, opts.Kind), opts)
-	if len(results) > 0 {
+	// A different direct arity is not a match: it must not hide an
+	// injected function with the requested arity.
+	if hasDirectCallable(results, opts.CallArity, opts.HasArity) {
+		results = filterArity(filterLookupKind(results, opts.Kind), opts)
 		return s.lookupLocations(results, opts.ExcludeStdlib), ""
 	}
-	if injMod, qRows := s.lookupQuotedThroughUseOf(k.module, k.function); len(qRows) > 0 {
-		qRows = filterArity(filterLookupKind(qRows, opts.Kind), opts)
+	if injMod, qRows := s.lookupQuotedThroughUseOf(k.module, k.function, k.arity); len(qRows) > 0 {
+		qRows = filterLookupKind(qRows, opts.Kind)
 		if len(qRows) > 0 {
 			return s.lookupLocations(qRows, opts.ExcludeStdlib), injMod
 		}

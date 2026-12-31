@@ -1142,6 +1142,112 @@ end
 	checkElixir(t, renamedOther+checks)
 }
 
+func TestImportBindingQualifiedExports(t *testing.T) {
+	base := bbFile{"lib/base.ex", `defmodule SharedLib.Tools do
+  @doc "Only imported, not exported"
+  def hidden(x), do: x
+end
+defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      import SharedLib.Tools
+      def work(), do: :empty
+      def work(injected), do: injected
+    end
+  end
+end
+`}
+	worker := bbFile{"lib/worker.ex", `defmodule MyApp.Worker do
+  use SharedLib.Base
+  def work(left, right), do: {left, right}
+  def local(), do: {work(1), hidden(2)}
+end
+`}
+	caller := bbFile{"lib/caller.ex", `defmodule MyApp.Caller do
+  def bad(), do: MyApp.Worker.hidden(1)
+  def good(), do: MyApp.Worker.work(1)
+end
+`}
+	s, cleanup := bbServer(t, base, worker, caller)
+	defer cleanup()
+	doc := bbOpen(t, s, caller)
+	ctx := context.Background()
+	for _, tc := range []struct{ marker, name, location string }{
+		{"MyApp.Worker.hidden(1)", "hidden", "lib/worker.ex:1"},
+		{"MyApp.Worker.work(1)", "work", "lib/base.ex:10"},
+	} {
+		l, c := position(t, caller.src, tc.marker, tc.name)
+		if got := bbLines(definitionAt(t, s, doc, l, c), s.projectRoot); !slices.Equal(got, []string{tc.location}) {
+			t.Errorf("%s definition = %v, want %s", tc.marker, got, tc.location)
+		}
+		pos := protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(doc)},
+			Position:     protocol.Position{Line: l, Character: c},
+		}
+		hover := hoverAt(t, s, doc, l, c)
+		if tc.name == "hidden" {
+			if hover != nil && strings.Contains(hover.Contents.Value, "Only imported") {
+				t.Errorf("import leaked into qualified hover: %v", hover)
+			}
+			if got, err := s.PrepareCallHierarchy(ctx, &protocol.CallHierarchyPrepareParams{TextDocumentPositionParams: pos}); err != nil || len(got) != 0 {
+				t.Errorf("import leaked into qualified hierarchy: %v, %v", got, err)
+			}
+		} else {
+			if hover == nil || !strings.Contains(hover.Contents.Value, "work(injected)") {
+				t.Errorf("wrong hover: %v", hover)
+			}
+			pos.Position.Character += uint32(len("work("))
+			sig, err := s.SignatureHelp(ctx, &protocol.SignatureHelpParams{TextDocumentPositionParams: pos})
+			if err != nil || sig == nil || len(sig.Signatures) == 0 || sig.Signatures[0].Label != "work(injected)" {
+				t.Errorf("wrong signature: %v, %v", sig, err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		f      bbFile
+		marker string
+	}{{base, "work(injected)"}, {worker, "work(1)"}, {caller, "work(1)"}} {
+		f := tc.f
+		doc := bbOpen(t, s, f)
+		l, c := position(t, f.src, tc.marker, "work")
+		refs := bbLines(referencesAt(t, s, doc, l, c), s.projectRoot)
+		slices.Sort(refs)
+		if !slices.Equal(refs, []string{"lib/caller.ex:3", "lib/worker.ex:4"}) {
+			t.Errorf("%s work/1 refs = %v", f.rel, refs)
+		}
+	}
+}
+
+func TestImportBindingShadowedSplitCalls(t *testing.T) {
+	const src = `defmodule SharedLib.Tools do
+  def work(x), do: {:first, x}
+end
+defmodule SharedLib.Two do
+  def work(x), do: {:second, x}
+end
+defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      alias SharedLib.Two, as: Tools
+    end
+  end
+end
+defmodule MyApp.Worker do
+  alias SharedLib.Tools
+  def before_use(), do: Tools.work(1)
+  use SharedLib.Base
+  def after_use(), do: Tools.work(2)
+  def split(), do: Tools.
+    work(3)
+end
+`
+	const assertions = "{:first, 1} = MyApp.Worker.before_use()\n{:second, 2} = MyApp.Worker.after_use()\n{:second, 3} = MyApp.Worker.split()\n"
+	for _, sites := range [][]int{{2, 16}, {5, 18, 20}} {
+		t.Run(fmt.Sprint(sites[0]), func(t *testing.T) { checkElixir(t, checkNavigation(t, src, "work", sites)+assertions) })
+	}
+	checkHierarchyAgainstElixir(t, src, assertions, nil, "SharedLib.Tools.work/1", "SharedLib.Two.work/1")
+}
+
 func TestImportBindingQualifiedQuotedCallsUnified(t *testing.T) {
 	fBase := bbFile{"lib/base.ex", `defmodule SharedLib.SubBase do
   defmacro __using__(_) do

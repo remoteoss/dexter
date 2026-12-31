@@ -3679,55 +3679,62 @@ func definesOnlyModule(text, moduleName string) bool {
 	return m != nil && strings.TrimPrefix(m[1], "Elixir.") == moduleName
 }
 
-// lookupThroughUseOf looks up functionName through the `use` declarations in
-// fullModule's source file. This handles qualified calls like M.func() where
-// func is not defined directly in M but is injected by a macro M uses.
-func (s *Server) lookupThroughUseOf(fullModule, functionName string) []store.LookupResult {
-	return s.lookupThroughUseOfWithFollow(fullModule, functionName, s.followDelegates)
+// Only declarations, not imports in a use chain, belong to the consumer.
+// Pass -1 for a name-wide lookup (notably rename safety).
+func (s *Server) lookupQuotedThroughUseOf(module, name string, arity int) (string, []store.LookupResult) {
+	injector, rows, _ := s.lookupUseDefinition(module, name, arity, NameLookupOptions{Kind: NameKindCallable})
+	return injector, rows
 }
 
-func (s *Server) lookupThroughUseOfWithFollow(fullModule, functionName string, followDelegates bool) []store.LookupResult {
-	modResults, err := s.store.LookupModule(fullModule)
-	if err != nil || len(modResults) == 0 {
-		return nil
+func (s *Server) lookupUseDefinition(module, name string, arity int, opts NameLookupOptions) (string, []store.LookupResult, store.LookupResult) {
+	mods, err := s.store.LookupModule(module)
+	if err != nil || len(mods) == 0 {
+		return "", nil, store.LookupResult{}
 	}
-	fileText, _, ok := s.readFileText(modResults[0].FilePath)
+	text, _, ok := s.readFileText(mods[0].FilePath)
 	if !ok {
-		return nil
+		return "", nil, store.LookupResult{}
 	}
-	// Only the module's own uses: one in a __using__ quote injects into the
-	// caller, not into this module, and another module of the file has its
-	// own.
-	return s.lookupThroughUseCalls(s.moduleUseCalls(fileText, fullModule), functionName, followDelegates)
+	injector, rows, unknownLine := s.lookupUseCalls(s.moduleUseCalls(text, module), name, arity, opts)
+	var unknown store.LookupResult
+	if len(rows) == 0 && unknownLine > 0 {
+		unknown = store.LookupResult{FilePath: mods[0].FilePath, Line: unknownLine, Kind: "use"}
+	}
+	return injector, rows, unknown
 }
 
-// lookupQuotedThroughUseOf resolves functionName through fullModule's use
-// chain only when a quote block injects a declaration of functionName onto
-// fullModule (excluding imports inside __using__, which fullModule never exports).
-func (s *Server) lookupQuotedThroughUseOf(fullModule, functionName string) (injector string, rows []store.LookupResult) {
-	modResults, err := s.store.LookupModule(fullModule)
-	if err != nil || len(modResults) == 0 {
-		return "", nil
-	}
-	fileText, _, ok := s.readFileText(modResults[0].FilePath)
-	if !ok {
-		return "", nil
-	}
-	return s.lookupQuotedThroughUseCalls(s.moduleUseCalls(fileText, fullModule), functionName)
-}
-
-func (s *Server) lookupQuotedThroughUseCalls(calls []UseCall, functionName string) (injector string, rows []store.LookupResult) {
+func (s *Server) lookupUseCalls(calls []UseCall, name string, arity int, opts NameLookupOptions) (injector string, rows []store.LookupResult, unknownLine int) {
 	visited := make(map[string]bool)
-	for i := len(calls) - 1; i >= 0; i-- {
-		match := s.lookupUsing(calls[i].Module, functionName, calls[i].dispatchAtom(), calls[i].Opts, visited, -1, false)
-		if match.module != "" {
-			if match.quoted && len(match.rows) > 0 {
-				return match.module, match.rows
+	for _, call := range slices.Backward(calls) {
+		var expansion useExpansion
+		expansion.expand(s, scopedImport{}, call.Module, call.dispatchAtom(), call.Opts, visited)
+		// Name-only search also describes imported helpers behind generated
+		// declarations. A qualified call must resolve to an actual declaration.
+		if opts.Kind == NameKindAny && !opts.External {
+			applyImportFilters(expansion.imports)
+			if match := expansion.activeAt(0).lookup(s, name, arity, opts.FollowDelegates); len(match.rows) > 0 {
+				return match.module, match.rows, 0
 			}
-			continue
+		}
+		for _, q := range slices.Backward(expansion.inline) {
+			matches := q.lookup(name, arity)
+			if len(matches) == 0 {
+				continue
+			}
+			if arity >= 0 {
+				return q.module, matches, 0
+			}
+			if len(rows) == 0 {
+				injector, rows = q.module, matches
+			} else {
+				rows = append(rows, matches...)
+			}
+		}
+		if unknownLine == 0 && visited[unknownChainKey] {
+			unknownLine = call.line
 		}
 	}
-	return "", nil
+	return injector, rows, unknownLine
 }
 
 func hasDirectCallable(defs []store.LookupResult, arity int, hasArity bool) bool {
@@ -3760,17 +3767,6 @@ func hasUnoverriddenQuotedCallable(direct, quoted []store.LookupResult) bool {
 		}
 	}
 	return false
-}
-
-func (s *Server) lookupThroughUseCalls(useCalls []UseCall, functionName string, followDelegates bool) []store.LookupResult {
-	visited := make(map[string]bool)
-
-	for i := len(useCalls) - 1; i >= 0; i-- {
-		if result := s.lookupUsing(useCalls[i].Module, functionName, useCalls[i].dispatchAtom(), useCalls[i].Opts, visited, -1, followDelegates).rows; len(result) > 0 {
-			return result
-		}
-	}
-	return nil
 }
 
 // bodyFor picks the injected body for a `use` call. An ordinary __using__ has a
@@ -3811,8 +3807,8 @@ func (s *Server) unknownUseLocation(tf *TokenizedFile, lineNum int, functionName
 	if enclosing == "" {
 		return nil, false
 	}
-	_, use, ok := s.lookupThroughUseOfDetailed(enclosing, functionName, s.followDelegates)
-	if !ok {
+	_, _, use := s.lookupUseDefinition(enclosing, functionName, -1, NameLookupOptions{Kind: NameKindCallable})
+	if use.Line == 0 || !s.unknownChainCanInject(functionName) {
 		return nil, false
 	}
 	return []protocol.Location{{URI: pathToURI(use.FilePath), Range: lineRange(use.Line - 1)}}, true
@@ -3821,38 +3817,6 @@ func (s *Server) unknownUseLocation(tf *TokenizedFile, lineNum int, functionName
 // unknownChainKey marks, in the visited set of a use-chain lookup, that the
 // lookup met an option whose value it cannot read (see unknownOpt).
 const unknownChainKey = "\x00unknown-option"
-
-// lookupThroughUseOfDetailed is lookupThroughUseOfWithFollow that also
-// returns, when the lookup finds nothing because a use chain reads an option
-// that Dexter cannot know, the `use` line of the module that starts that
-// chain: a correct answer for the definition, where a default can be wrong.
-// Only the module's own uses count, not those of another module in its file.
-func (s *Server) lookupThroughUseOfDetailed(fullModule, functionName string, followDelegates bool) (results []store.LookupResult, unknownUse store.LookupResult, hasUnknown bool) {
-	modResults, err := s.store.LookupModule(fullModule)
-	if err != nil || len(modResults) == 0 {
-		return nil, store.LookupResult{}, false
-	}
-	fileText, _, ok := s.readFileText(modResults[0].FilePath)
-	if !ok {
-		return nil, store.LookupResult{}, false
-	}
-	calls := s.moduleUseCalls(fileText, fullModule)
-	visited := make(map[string]bool)
-	for i := len(calls) - 1; i >= 0; i-- {
-		if result := s.lookupUsing(calls[i].Module, functionName, calls[i].dispatchAtom(), calls[i].Opts, visited, -1, followDelegates).rows; len(result) > 0 {
-			return result, store.LookupResult{}, false
-		}
-		if visited[unknownChainKey] && !hasUnknown && calls[i].line > 0 {
-			unknownUse, hasUnknown = store.LookupResult{FilePath: modResults[0].FilePath, Line: calls[i].line, Kind: "use"}, true
-		}
-	}
-	if hasUnknown && !s.unknownChainCanInject(functionName) {
-		// A name that no chain can inject, such as a typo, is not the
-		// use's.
-		return nil, store.LookupResult{}, false
-	}
-	return nil, unknownUse, hasUnknown
-}
 
 // unknownChainCanInject reports whether a use chain whose module Dexter cannot
 // read can inject name: a __using__ body of the workspace defines it, or a
@@ -4424,8 +4388,9 @@ type optionInjectors struct {
 	// openUsers maps a file to the open wrappers that it uses: in such a
 	// file, a reference to a module (`use Wrapper, base: Injector`) can
 	// select that module.
-	openUsers map[string][]string
-	users     map[string][]string
+	openUsers      map[string][]string
+	users          map[string][]string
+	aliasProviders []string // modules that can introduce an alias, directly or via another use
 }
 
 type optionInjectorCache struct {
@@ -4458,8 +4423,12 @@ func (s *Server) buildOptionInjectorGraph() optionInjectors {
 	g := optionInjectors{users: make(map[string][]string), openUsers: make(map[string][]string)}
 	entries := s.loadUsingEntries()
 	open := make(map[string]bool)
+	aliases := make(map[string]bool)
 	for _, e := range entries {
 		for _, body := range e.entry.bodies() {
+			if len(body.aliasSteps) != 0 {
+				aliases[e.module] = true
+			}
 			for _, m := range body.optUses {
 				g.users[m] = append(g.users[m], e.module)
 			}
@@ -4473,6 +4442,7 @@ func (s *Server) buildOptionInjectorGraph() optionInjectors {
 					continue
 				}
 				open[e.module] = true
+				aliases[e.module] = true // dynamic use can select an alias provider
 				if b.defaultMod != "" && b.defaultMod != unknownOpt {
 					g.users[b.defaultMod] = append(g.users[b.defaultMod], e.module)
 				}
@@ -4483,18 +4453,27 @@ func (s *Server) buildOptionInjectorGraph() optionInjectors {
 	for changed := true; changed; {
 		changed = false
 		for _, e := range entries {
-			if open[e.module] {
+			if open[e.module] && aliases[e.module] {
 				continue
 			}
 			for _, body := range e.entry.bodies() {
+				if !aliases[e.module] {
+					for _, mod := range body.transUses {
+						if aliases[mod] {
+							aliases[e.module], changed = true, true
+							break
+						}
+					}
+				}
 				for _, c := range body.transCalls {
-					if c.forwardOpts && open[c.Module] {
+					if !open[e.module] && c.forwardOpts && open[c.Module] {
 						open[e.module], changed = true, true
 					}
 				}
 			}
 		}
 	}
+	g.aliasProviders = slices.Collect(maps.Keys(aliases))
 	if len(open) == 0 {
 		return g
 	}
@@ -4538,16 +4517,6 @@ func (s *Server) buildOptionInjectorGraph() optionInjectors {
 	return g
 }
 
-// injectedAliasRefs returns indexed references that name targetModule, or a
-// module under it, through an alias injected by a __using__ block. The files
-// holding them declare no alias of their own, so the index has them under the
-// bare short name and a lookup for the target's full name cannot see them.
-//
-// Only files that actually `use` an injector are kept: the same short name
-// written in a file with no such `use` is a different module.
-// A functionName narrows the result to calls of that function through the
-// injected alias (`Repo.all(...)` for MyApp.Repo.all); empty matches the
-// module itself and every module under it.
 // filterOverriddenDirectCallRefs drops indexed qualified call rows where an
 // earlier local alias was overridden before the call by a `use`-injected alias.
 // Files with no preceding `use` line are kept without reading or tokenizing.
@@ -4556,57 +4525,38 @@ func (s *Server) filterOverriddenDirectCallRefs(module, function string, refs []
 }
 
 func (s *Server) filterOverriddenDirectCallRefsInModules(modules []string, function string, refs []store.ReferenceResult) []store.ReferenceResult {
-	if function == "" || len(refs) == 0 || len(modules) == 0 {
+	if function == "" || !slices.ContainsFunc(refs, func(r store.ReferenceResult) bool { return r.Kind == "call" }) {
 		return refs
 	}
-	var useLinesByFile map[string]map[int]bool
-	var tfByFile map[string]*TokenizedFile
-	var quotesByFile map[string]*quoteSpans
+	// The first injected alias must come from a use the index can resolve.
+	// Only that use and later calls in its file can require source inspection.
+	lines, err := s.store.AliasUseLines(modules, function, s.optionInjectorGraph().aliasProviders)
+	if err == nil && len(lines) == 0 {
+		return refs
+	}
+	var path string
+	var tf *TokenizedFile
+	var quotes quoteSpans
 	kept := refs[:0]
 	for _, r := range refs {
-		if r.Kind != "call" {
+		if first := lines[r.FilePath]; r.Kind != "call" || err == nil && (first == 0 || first > r.Line) {
 			kept = append(kept, r)
 			continue
 		}
-		if useLinesByFile == nil {
-			useLinesByFile = make(map[string]map[int]bool)
-		}
-		useLines, ok := useLinesByFile[r.FilePath]
-		if !ok {
-			useLines, _ = s.store.UseLines(r.FilePath)
-			useLinesByFile[r.FilePath] = useLines
-		}
-		hasPrecedingUse := false
-		for ul := range useLines {
-			if ul <= r.Line {
-				hasPrecedingUse = true
-				break
-			}
-		}
-		if !hasPrecedingUse {
-			kept = append(kept, r)
-			continue
-		}
-		if tfByFile == nil {
-			tfByFile = make(map[string]*TokenizedFile)
-			quotesByFile = make(map[string]*quoteSpans)
-		}
-		tf, loaded := tfByFile[r.FilePath]
-		if !loaded {
-			if text, _, found := s.readFileText(r.FilePath); found {
+		if path != r.FilePath {
+			path, tf, quotes = r.FilePath, nil, nil
+			if text, _, found := s.readFileText(path); found {
 				tf = NewTokenizedFile(text)
 			}
-			tfByFile[r.FilePath] = tf
-			quotesByFile[r.FilePath] = &quoteSpans{}
 		}
-		if tf == nil || s.lineHasQualifiedCallToModules(tf, quotesByFile[r.FilePath], r.Line, modules, function) {
+		if tf == nil || s.lineHasQualifiedCallToModules(tf, &quotes, r.Line, modules, function, r.Arity) {
 			kept = append(kept, r)
 		}
 	}
 	return kept
 }
 
-func (s *Server) lineHasQualifiedCallToModules(tf *TokenizedFile, quotes *quoteSpans, line int, modules []string, function string) bool {
+func (s *Server) lineHasQualifiedCallToModules(tf *TokenizedFile, quotes *quoteSpans, line int, modules []string, function string, arity int) bool {
 	enclosing := extractEnclosingModuleFromTokens(tf.source, tf.tokens, line-1)
 	checkStream := func(toks []parser.Token, isInterp bool) bool {
 		n := len(toks)
@@ -4635,6 +4585,12 @@ func (s *Server) lineHasQualifiedCallToModules(tf *TokenizedFile, quotes *quoteS
 				resolved = parser.ResolveModuleRef(q, s.aliasesAt(tf, line-1, col), enclosing)
 			}
 			if slices.Contains(modules, resolved) {
+				if arity >= 0 {
+					actual := qualifiedCallArity(tf, toks, i, isInterp)
+					if actual >= 0 && actual != arity {
+						continue
+					}
+				}
 				return true
 			}
 		}
@@ -4643,6 +4599,15 @@ func (s *Server) lineHasQualifiedCallToModules(tf *TokenizedFile, quotes *quoteS
 	return checkStream(tf.tokens, false) || len(tf.interp) > 0 && checkStream(tf.interp, true)
 }
 
+func qualifiedCallArity(tf *TokenizedFile, tokens []parser.Token, pos int, interp bool) int {
+	if interp {
+		return parser.InterpCallArity(tf.source, tf.interpSpans, tokens[pos])
+	}
+	return parser.CallArity(tf.source, tokens, pos)
+}
+
+// injectedAliasRefs finds references written through an alias injected by
+// use. Only files with candidate rows need their lexical bindings checked.
 func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs []store.ModuleReferenceResult, moduleSitesOnly bool) ([]injectedAliasReference, map[string]*importScanFile) {
 	return s.injectedAliasRefsVisited(targetModule, functionName, targetRefs, moduleSitesOnly, map[string]bool{targetModule: true})
 }
@@ -4654,11 +4619,6 @@ func (s *Server) injectedAliasRefsVisited(targetModule, functionName string, tar
 	}
 
 	var out []injectedAliasReference
-	type useSite struct {
-		filePath string
-		scope    scopedImport
-	}
-	useSiteCache := make(map[string][]useSite)
 	directivesCache := make(map[string][]scopedImport)
 	tokenizedFiles := make(map[string]*TokenizedFile)
 	missingFiles := make(map[string]bool)
@@ -4671,6 +4631,7 @@ func (s *Server) injectedAliasRefsVisited(targetModule, functionName string, tar
 	type refOccurrence struct {
 		offset int
 		column int
+		arity  int
 	}
 	refCache := make(map[refKey][]refOccurrence)
 	var importsByPath map[string]*importScanFile
@@ -4712,15 +4673,26 @@ func (s *Server) injectedAliasRefsVisited(targetModule, functionName string, tar
 			if tokens[i].Line > line {
 				break
 			}
-			if tokens[i].Line != line || tokens[i].Kind != parser.TokModule {
-				continue
-			}
-			modName, next := tokCollectModuleName(tf.source, tokens, n, i)
-			if modName != module {
-				continue
-			}
-			if function != "" && (next+1 >= n || tokens[next].Kind != parser.TokDot || tokens[next+1].Kind != parser.TokIdent || parser.TokenText(tf.source, tokens[next+1]) != function) {
-				continue
+			next, arity := i+1, -1
+			if function != "" {
+				// The indexed line belongs to the function, not necessarily
+				// to its receiver. Recover split receivers from the dot.
+				if tokens[i].Kind != parser.TokIdent || parser.TokenText(tf.source, tokens[i]) != function {
+					continue
+				}
+				if q, ok := splitCallQualifier(tf.source, tokens, i); !ok || q != module {
+					continue
+				}
+				arity = qualifiedCallArity(tf, tokens, i, interp)
+			} else {
+				if tokens[i].Kind != parser.TokModule {
+					continue
+				}
+				modName, end := tokCollectModuleName(tf.source, tokens, n, i)
+				if modName != module {
+					continue
+				}
+				next = end
 			}
 			column := tokens[i].Start - tf.lineStarts[line-1]
 			if interp {
@@ -4731,6 +4703,7 @@ func (s *Server) injectedAliasRefsVisited(targetModule, functionName string, tar
 			occurrences = append(occurrences, refOccurrence{
 				offset: tokens[i].Start,
 				column: column,
+				arity:  arity,
 			})
 			i = next - 1
 		}
@@ -4880,41 +4853,39 @@ func (s *Server) injectedAliasRefsVisited(targetModule, functionName string, tar
 			continue
 		}
 
-		// Exact lexical module scopes whose `use` brings this alias in. Keeping
-		// the line also prevents an earlier bare name in the same module from
-		// being mistaken for an alias that is introduced later. Sites are read
-		// only in candidate files, which depend on nothing but the short name
-		// within one call, so the cache key stays sound.
-		consumers := make(map[string][]useSite)
+		// Scope belongs to the individual directive. Whether it injects
+		// this alias depends only on the provider, dispatch and options.
+		consumers := make(map[string][]*scopedImport)
+		matches := make(map[string]bool)
 		for _, inj := range ia.injectors {
-			cacheKey := inj + "\x00" + ia.shortName + "\x00" + ia.module
-			sites, ok := useSiteCache[cacheKey]
-			if !ok {
-				refs, err := s.store.LookupReferences(inj, "")
-				if err == nil || len(aliasedUseRefs[inj]) > 0 {
-					refs = append(refs, aliasedUseRefs[inj]...)
-					for _, r := range refs {
-						if r.Kind != "use" || !candidateFiles[r.FilePath] {
-							continue
-						}
-						for _, d := range directivesAt(r.FilePath) {
-							if d.use == nil || d.line != r.Line || d.module != inj || !s.usingInjectsAlias(inj, d.use.dispatchAtom(), d.use.Opts, targetModule, ia.shortName, ia.module, make(map[string]bool)) {
-								continue
-							}
-							sites = append(sites, useSite{r.FilePath, d})
-						}
+			refs, _ := s.store.LookupReferences(inj, "")
+			for _, r := range append(refs, aliasedUseRefs[inj]...) {
+				if r.Kind != "use" || !candidateFiles[r.FilePath] {
+					continue
+				}
+				dirs := directivesAt(r.FilePath)
+				for i := range dirs {
+					d := &dirs[i]
+					if d.use == nil || d.line != r.Line || d.module != inj {
+						continue
+					}
+					which := d.use.dispatchAtom()
+					key := usingVisitKey(inj, which, d.use.Opts)
+					match, known := matches[key]
+					if !known {
+						match = s.usingInjectsAlias(inj, which, d.use.Opts, targetModule, ia.shortName, ia.module, make(map[string]bool))
+						matches[key] = match
+					}
+					if match {
+						consumers[r.FilePath] = append(consumers[r.FilePath], d)
 					}
 				}
-				useSiteCache[cacheKey] = sites
-			}
-			for _, site := range sites {
-				consumers[site.filePath] = append(consumers[site.filePath], site)
 			}
 		}
 		if len(consumers) == 0 {
 			continue
 		}
-		consumerColumns := func(filePath string, line int, module, function string) []int {
+		consumerColumns := func(filePath string, line int, module, function string, arity int) []int {
 			useSites := consumers[filePath]
 			if len(useSites) == 0 {
 				return nil
@@ -4926,11 +4897,14 @@ func (s *Server) injectedAliasRefsVisited(targetModule, functionName string, tar
 			tf, _ := tokenizedAt(filePath)
 			var columns []int
 			for _, site := range useSites {
-				if site.scope.line > line {
+				if site.line > line {
 					continue
 				}
 				for _, occurrence := range occurrences {
-					if !site.scope.inScope(occurrence.offset) || slices.Contains(columns, occurrence.column) {
+					if arity >= 0 && occurrence.arity >= 0 && occurrence.arity != arity {
+						continue
+					}
+					if !site.inScope(occurrence.offset) || slices.Contains(columns, occurrence.column) {
 						continue
 					}
 					if tf != nil {
@@ -4953,7 +4927,7 @@ func (s *Server) injectedAliasRefsVisited(targetModule, functionName string, tar
 				}
 			}
 			for _, r := range shortImports {
-				if len(consumers[r.FilePath]) != 0 && len(consumerColumns(r.FilePath, r.Line, ia.shortName, "")) > 0 {
+				if len(consumers[r.FilePath]) != 0 && len(consumerColumns(r.FilePath, r.Line, ia.shortName, "", -1)) > 0 {
 					importsAt(r.FilePath)
 				}
 			}
@@ -5000,7 +4974,7 @@ func (s *Server) injectedAliasRefsVisited(targetModule, functionName string, tar
 						continue
 					}
 				}
-				columns := consumerColumns(r.FilePath, line, ia.shortName, fn)
+				columns := consumerColumns(r.FilePath, line, ia.shortName, fn, r.Arity)
 				if len(columns) == 0 {
 					continue
 				}
@@ -5020,7 +4994,7 @@ func (s *Server) injectedAliasRefsVisited(targetModule, functionName string, tar
 		}
 
 		for _, r := range prefixRefs {
-			columns := consumerColumns(r.FilePath, r.Line, r.Module, "")
+			columns := consumerColumns(r.FilePath, r.Line, r.Module, "", -1)
 			if len(columns) == 0 {
 				continue
 			}
@@ -5269,7 +5243,7 @@ func (s *Server) resolveBareFunctionInScope(filePath string, tf *TokenizedFile, 
 		if !imp.filter.Allows(functionName, arity) {
 			continue
 		}
-		if results := s.lookupThroughUseOf(imp.module, functionName); hasCallable(results, arity, &imp.filter) {
+		if _, results := s.lookupQuotedThroughUseOf(imp.module, functionName, arity); hasCallable(results, arity, &imp.filter) {
 			return imp.module, nil, false
 		}
 	}
@@ -6791,11 +6765,13 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 				}
 			}
 		}
-		if err == nil && len(results) == 0 {
-			// A function that a use chain injects, as Definition finds it.
-			// A function that only the compiled module has goes to
-			// hoverFromGenerated below.
-			results = filterOutTypes(s.lookupThroughUseOfWithFollow(fullModule, functionName, s.followDelegates))
+		if err == nil && !tf.InTypespecAt(lineNum, col) {
+			arity := tf.bareArity(lineNum, col, functionName)
+			if !hasCallable(results, arity, nil) {
+				if _, injected := s.lookupQuotedThroughUseOf(fullModule, functionName, arity); len(injected) > 0 {
+					results = injected
+				}
+			}
 		}
 		if err == nil && len(results) > 0 {
 			hit := byArityAt(tf, lineNum, col, functionName, byKindForContext(tf, lineNum, col, results))[0]
@@ -7025,7 +7001,7 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 			var defPaths []string
 			if functionName != "" {
 				direct, err := s.store.LookupFunction(fullModule, functionName)
-				if _, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName); hasUnoverriddenQuotedCallable(direct, qRows) {
+				if _, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName, -1); hasUnoverriddenQuotedCallable(direct, qRows) {
 					return nil, nil
 				}
 				if err == nil {
@@ -7033,11 +7009,6 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 						if parser.IsFunctionKind(r.Kind) {
 							defPaths = append(defPaths, r.FilePath)
 						}
-					}
-				}
-				if len(defPaths) == 0 {
-					for _, r := range s.lookupThroughUseOf(fullModule, functionName) {
-						defPaths = append(defPaths, r.FilePath)
 					}
 				}
 			} else {
@@ -7226,9 +7197,9 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 		} else {
 			fullModule = s.resolveCursorModule(tf, moduleRef, docPath, lineNum, col, true)
 			if fullModule != "" && functionName != "" && !tf.InTypespecAt(lineNum, col) {
-				curArity, _, curHasArity := tf.arityRangeAt(lineNum, col, functionName)
-				if direct, _ := s.store.LookupFunction(fullModule, functionName); !hasDirectCallable(direct, curArity, curHasArity) {
-					if injMod, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName); hasDirectCallable(qRows, curArity, curHasArity) {
+				curArity := tf.bareArity(lineNum, col, functionName)
+				if direct, _ := s.store.LookupFunction(fullModule, functionName); !hasCallable(direct, curArity, nil) {
+					if injMod, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName, curArity); len(qRows) > 0 {
 						fullModule, quoted = injMod, qRows
 					}
 				}
@@ -7427,7 +7398,7 @@ func (s *Server) renameEdit(ctx context.Context, params *protocol.RenameParams) 
 			}
 			if fullModule != "" {
 				direct, _ := s.store.LookupFunction(fullModule, functionName)
-				if _, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName); hasUnoverriddenQuotedCallable(direct, qRows) {
+				if _, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName, -1); hasUnoverriddenQuotedCallable(direct, qRows) {
 					return nil, fmt.Errorf("cannot safely rename %s inside a use quote", functionName)
 				}
 				if !isValidFunctionName(params.NewName) {
@@ -10026,7 +9997,8 @@ func (s *Server) findBareCallRefs(module, functionName string, withArity bool, d
 		// A function that a `use` injects has its def in a quote of another
 		// module; the module's own files hold its bare calls. The index
 		// records them as calls of the module that the `use` names.
-		for _, r := range s.lookupThroughUseOfWithFollow(module, functionName, false) {
+		_, injected := s.lookupQuotedThroughUseOf(module, functionName, -1)
+		for _, r := range injected {
 			own[r.Arity] = true
 		}
 		if len(own) == 0 {
@@ -10069,10 +10041,14 @@ func (s *Server) findBareCallRefs(module, functionName string, withArity bool, d
 			if !withArity {
 				a = -1
 			}
-			if n := len(refs); n > 0 && refs[n-1].FilePath == filePath && refs[n-1].Line == tok.Line && refs[n-1].Arity == a {
+			kind := siteCall
+			if p.inTypespecAt(tok.Start) {
+				kind = siteTypespec
+			}
+			if n := len(refs); n > 0 && refs[n-1].FilePath == filePath && refs[n-1].Line == tok.Line && refs[n-1].Arity == a && refs[n-1].Kind == kind {
 				return
 			}
-			refs = append(refs, store.ReferenceResult{FilePath: filePath, Line: tok.Line, Kind: kindAt(p, tok.Line), Arity: a})
+			refs = append(refs, store.ReferenceResult{FilePath: filePath, Line: tok.Line, Kind: kind, Arity: a})
 		})
 	}
 	return refs
@@ -10114,10 +10090,14 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 	var generatedFunctions []beam.Function
 	if moduleRef != "" {
 		fullModule := s.resolveCursorModule(tf, moduleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, true)
-		if results, err := s.store.LookupFunction(fullModule, functionName); err == nil && len(results) > 0 {
-			result = &results[0]
-		} else if _, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName); len(qRows) > 0 {
-			result = &qRows[0]
+		results, _ := s.store.LookupFunction(fullModule, functionName)
+		if !hasCallable(results, arity, nil) {
+			if _, injected := s.lookupQuotedThroughUseOf(fullModule, functionName, arity); len(injected) > 0 {
+				results = injected
+			}
+		}
+		if len(results) > 0 {
+			result = &filterArity(results, NameLookupOptions{CallArity: arity, HasArity: arity >= 0})[0]
 		} else if functions, found := s.generatedSymbol(fullModule, "", functionName); found {
 			generatedModule, generatedFunctions = fullModule, functions
 		}
@@ -10416,10 +10396,11 @@ func (s *Server) PrepareCallHierarchy(ctx context.Context, params *protocol.Call
 		defResults = filterLookupKind(defResults, NameKindCallable)
 	}
 	if err == nil && !quoted && !hasDirectCallable(defResults, arity, hasArity) && len(generatedFunctions) == 0 {
-		if injMod, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName); hasDirectCallable(qRows, arity, hasArity) {
-			dataModule, defResults, quoted = injMod, filterLookupKind(qRows, NameKindCallable), true
-		} else if len(defResults) == 0 {
-			defResults = filterLookupKind(s.lookupThroughUseOfWithFollow(fullModule, functionName, false), NameKindCallable)
+		if !hasArity {
+			arity = -1
+		}
+		if injMod, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName, arity); len(qRows) > 0 {
+			dataModule, defResults, quoted = injMod, qRows, true
 		}
 	}
 	if err != nil || len(defResults) == 0 {
@@ -10537,6 +10518,7 @@ func (s *Server) IncomingCalls(ctx context.Context, params *protocol.CallHierarc
 	index := make(map[callerKey]int)
 	var calls []protocol.CallHierarchyIncomingCall
 	resolver := s.NewCallerResolver()
+	resolver.quoted = quoted
 	for _, r := range refs {
 		if r.Kind == "import_only" {
 			// A key of an import's only: list names the function; it is

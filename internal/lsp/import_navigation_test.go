@@ -1358,6 +1358,12 @@ end
 		if len(cdefs) != 1 || cdefs[0].Range.Start.Line != 3 {
 			t.Errorf("Definition(def body status) = %+v, want line 4 (def)", cdefs)
 		}
+		for _, name := range []string{"status", "helper"} {
+			l, c := position(t, workerSrc, name+"(), do:", name)
+			if got := bbLines(referencesAt(t, s, workerDoc, l, c), s.projectRoot); !slices.Equal(got, []string{"lib/worker.ex:5"}) {
+				t.Errorf("%s/0 references = %v, want the call after the spec", name, got)
+			}
+		}
 		hl, hc := position(t, helperSrc, "def ext_fn()", "ext_fn")
 		edit := renameAt(t, s, helperDoc, hl, hc, "renamed_ext")
 		gotWorker := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, fWorker.rel), workerSrc)

@@ -512,26 +512,62 @@ func ScanQuoteBody(source []byte, tokens []Token, from int) (start, end int) {
 }
 
 // ScanQuoteBodyWithOptions returns the half-open token range of a quote body
-// and whether unquote(...) is active inside it (`unquote: false` and
-// `bind_quoted:` both disable unquoting in the body while evaluating options
-// before `do` in the outer scope; see elixir_quote.erl).
+// and whether unquote(...) is active inside it. bind_quoted: disables
+// unquoting by default, but an explicit unquote: option takes precedence.
 func ScanQuoteBodyWithOptions(source []byte, tokens []Token, from int) (start, end int, allowUnquote bool) {
 	do := ScanQuoteHead(source, tokens, from)
 	if do < 0 {
 		return from, from, false
 	}
-	allow := !quoteDisablesUnquote(source, tokens, from, do)
-	if tokens[do].Kind == TokDo {
-		return do + 1, ScanBlockEnd(tokens, do), allow
-	}
-	return do + 2, inlineQuoteEnd(source, tokens, do), allow
+	return scanQuoteBodyAt(source, tokens, from, do)
 }
 
-func quoteDisablesUnquote(source []byte, tokens []Token, from, do int) bool {
-	if from >= do {
-		return false
+func scanQuoteBodyAt(source []byte, tokens []Token, from, do int) (start, end int, allowUnquote bool) {
+	var opts quoteOptions
+	opts.scan(source, tokens, from, do)
+	if tokens[do].Kind == TokDo {
+		return do + 1, ScanBlockEnd(tokens, do), opts.allowUnquote()
 	}
-	w := NewTokenWalker(source, tokens[:do])
+	start, end = do+2, inlineQuoteEnd(source, tokens, do)
+	// In an inline keyword list, do: need not be the last option.
+	if end > start {
+		body := source[tokens[start].Start:tokens[end-1].End]
+		if bytes.Contains(body, []byte("unquote:")) || bytes.Contains(body, []byte("bind_quoted:")) {
+			w := NewTokenWalker(source, tokens[:end])
+			w.SetPos(start)
+			for ; w.More(); w.Advance() {
+				if w.CurrentKind() != TokComma || !w.AtBalancedPoint() {
+					continue
+				}
+				key := NextSigToken(tokens, end, w.Pos()+1)
+				if key+1 < end && tokens[key+1].Kind == TokColon {
+					switch TokenText(source, tokens[key]) {
+					case "unquote", "bind_quoted":
+						opts.scan(source, tokens, key, end)
+						end = w.Pos()
+						return start, end, opts.allowUnquote()
+					}
+				}
+			}
+		}
+	}
+	return start, end, opts.allowUnquote()
+}
+
+type quoteOptions struct {
+	bindQuoted bool
+	unquote    string
+}
+
+func (o quoteOptions) allowUnquote() bool {
+	return o.unquote == "true" || o.unquote == "" && !o.bindQuoted
+}
+
+func (o *quoteOptions) scan(source []byte, tokens []Token, from, limit int) {
+	if from >= limit || o.unquote != "" {
+		return
+	}
+	w := NewTokenWalker(source, tokens[:limit])
 	w.SetPos(from)
 	last := TokEOF
 	argDepth := 0
@@ -550,34 +586,34 @@ func quoteDisablesUnquote(source []byte, tokens []Token, from, do int) bool {
 			if w.Depth() == argDepth+1 {
 				optionDepth = argDepth
 			}
-		case TokIdent:
-			if w.Depth() == optionDepth && w.BlockDepth() == 0 && w.PeekKind(1) == TokColon {
-				switch w.CurrentText() {
-				case "bind_quoted":
-					return true
-				case "unquote":
-					val := NextSigToken(tokens, do, w.Pos()+2)
-					if val < do && tokens[val].Kind == TokIdent && TokenText(source, tokens[val]) == "false" {
-						return true
-					}
+		case TokIdent, TokOpenBrace:
+			if w.Depth() != optionDepth || w.BlockDepth() != 0 {
+				break
+			}
+			var key string
+			var value int
+			if kind == TokIdent && w.PeekKind(1) == TokColon {
+				key, value = w.CurrentText(), w.Pos()+2
+			} else if kind == TokOpenBrace {
+				k := NextSigToken(tokens, limit, w.Pos()+1)
+				comma := NextSigToken(tokens, limit, k+1)
+				if comma < limit && tokens[k].Kind == TokAtom && tokens[comma].Kind == TokComma {
+					key, value = TokenText(source, tokens[k])[1:], comma+1
 				}
 			}
-		case TokOpenBrace:
-			if w.Depth() == optionDepth && w.BlockDepth() == 0 {
-				k := NextSigToken(tokens, do, w.Pos()+1)
-				if k < do && tokens[k].Kind == TokAtom {
-					atom := TokenText(source, tokens[k])
-					comma := NextSigToken(tokens, do, k+1)
-					if comma < do && tokens[comma].Kind == TokComma {
-						if atom == ":bind_quoted" {
-							return true
-						}
-						if atom == ":unquote" {
-							val := NextSigToken(tokens, do, comma+1)
-							if val < do && tokens[val].Kind == TokIdent && TokenText(source, tokens[val]) == "false" {
-								return true
-							}
-						}
+			switch key {
+			case "bind_quoted":
+				o.bindQuoted = true
+			case "unquote":
+				val := NextSigToken(tokens, limit, value)
+				for val < limit && tokens[val].Kind == TokOpenParen {
+					val = NextSigToken(tokens, limit, val+1)
+				}
+				if val < limit && tokens[val].Kind == TokIdent {
+					switch text := TokenText(source, tokens[val]); text {
+					case "true", "false":
+						o.unquote = text
+						return
 					}
 				}
 			}
@@ -586,7 +622,6 @@ func quoteDisablesUnquote(source []byte, tokens []Token, from, do int) bool {
 		}
 		last = kind
 	}
-	return false
 }
 
 func inlineQuoteEnd(source []byte, tokens []Token, do int) int {
