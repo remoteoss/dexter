@@ -304,6 +304,7 @@ func (sf *siteFile) ensureTokens() {
 	src := []byte(strings.Join(sf.lines, "\n"))
 	res := parser.TokenizeFull(src)
 	sf.tf = NewTokenizedFileFromCache(res.Tokens, src, res.LineStarts, res.Interp)
+	sf.tf.interpSpans = res.InterpSpans
 	sf.lineStarts = res.LineStarts
 	sf.code = make(map[int]bool)
 	sf.call = make(map[int]bool)
@@ -335,7 +336,7 @@ func (sf *siteFile) ensureTokens() {
 				sf.code[t.Start] = true
 				if k == 0 {
 					sf.tokenIndex[t.Start] = i
-					if _, call := parser.BareCall(src, toks, i, false); call || parser.IsHeadName(toks, i) {
+					if _, call := parser.BareCall(src, toks, i, false); !sf.typeName[t.Start] && (call || parser.IsHeadName(toks, i)) {
 						sf.call[t.Start] = true
 					}
 				} else if a := interp.Arity(t); a >= 0 {
@@ -491,15 +492,9 @@ func tokenArity(src []byte, toks []parser.Token, i int) (lo, hi int, known bool)
 		}
 		return j
 	}
-	prev := i - 1
-	head := false
-	if prev >= 0 {
-		switch toks[prev].Kind {
-		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
-			parser.TokDefguard, parser.TokDefguardp, parser.TokDefdelegate,
-			parser.TokAttrSpec, parser.TokAttrCallback:
-			head = true
-		}
+	headKind, head := parser.HeadKeywordToken(toks, i)
+	if headKind == parser.TokAttrType {
+		head = false
 	}
 	// A capture (`&f/2`, `&Mod.f/2`, `&(Mod.f/2)`) is read with the calls,
 	// by parser.CallArity.
@@ -523,7 +518,7 @@ func tokenArity(src []byte, toks []parser.Token, i int) (lo, hi int, known bool)
 		}
 		return 0, 0, false
 	}
-	if toks[prev].Kind == parser.TokAttrSpec || toks[prev].Kind == parser.TokAttrCallback {
+	if headKind == parser.TokAttrSpec || headKind == parser.TokAttrCallback {
 		n, defaults, _, _ := parser.CollectParams(src, toks, len(toks), j)
 		return n - defaults, n, true
 	}
@@ -646,33 +641,26 @@ func qualifierEndingAt(line string, end int) (q string, qualified bool) {
 }
 
 // qualifierModule returns the member module that the module expression q on
-// line (1-based) names, or "". A member's name, or the only member whose
-// name ends in q, needs no alias resolution.
+// line (1-based) names, or "".
 func (s *Server) qualifierModule(sf *siteFile, line, col int, q string) string {
-	match := ""
-	for _, m := range sf.modules {
-		if m == q {
-			return m
-		}
-		if strings.HasSuffix(m, "."+q) {
-			if match != "" {
-				match = ""
-				break
-			}
-			match = m
-		}
-	}
-	if match != "" {
-		return match
+	if slices.Contains(sf.modules, q) {
+		return q
 	}
 	sf.ensureTokens()
 	var resolved string
 	if rest, ok := strings.CutPrefix(q, "__MODULE__"); ok {
-		resolved = extractEnclosingModuleFromTokens(sf.tf.source, sf.tf.tokens, line-1) + rest
+		// Another call on this line may have added the site. Check the
+		// exact occurrence before binding __MODULE__ to the provider.
+		if sf.quotes.inCallerQuote(sf.tf.source, sf.tf.tokens, sf.tf.interpSpans, sf.lineStarts[line-1]+col) {
+			return ""
+		}
+		enclosing := extractEnclosingModuleFromTokens(sf.tf.source, sf.tf.tokens, line-1)
+		if enclosing == "" {
+			return ""
+		}
+		resolved = enclosing + rest
 	} else {
-		aliases := sf.tf.aliasesAt(line-1, col)
-		s.mergeAliasesFromUseTokenized(sf.tf, aliases)
-		resolved = resolveModule(q, aliases)
+		resolved = resolveModule(q, s.aliasesAt(sf.tf, line-1, col))
 	}
 	if slices.Contains(sf.modules, resolved) {
 		return resolved
@@ -681,25 +669,9 @@ func (s *Server) qualifierModule(sf *siteFile, line, col int, q string) string {
 }
 
 // qualifierIs reports whether the module expression q on line (1-based) of
-// the file names sf.module.
+// the file names one of sf.modules.
 func (s *Server) qualifierIs(sf *siteFile, line, col int, q string) bool {
-	in := func(m string) bool { return slices.Contains(sf.modules, m) }
-	if in(q) {
-		return true
-	}
-	sf.ensureTokens()
-	if rest, ok := strings.CutPrefix(q, "__MODULE__"); ok {
-		// Another call on this line may have added the site. Check the
-		// exact occurrence before binding __MODULE__ to the provider.
-		if sf.quotes.contains(sf.tf.source, sf.tf.tokens, sf.lineStarts[line-1]+col) {
-			return false
-		}
-		enclosing := extractEnclosingModuleFromTokens(sf.tf.source, sf.tf.tokens, line-1)
-		return enclosing != "" && in(enclosing+rest)
-	}
-	aliases := sf.tf.aliasesAt(line-1, col)
-	s.mergeAliasesFromUseTokenized(sf.tf, aliases)
-	return in(resolveModule(q, aliases))
+	return s.qualifierModule(sf, line, col, q) != ""
 }
 
 // parsedSource is a file's text and tokens, read once for a rename plan.
@@ -785,8 +757,10 @@ func selfCallLines(p *parsedSource, name string) []int {
 		for i := 0; i+2 < len(toks); i++ {
 			if (toks[i].Kind == parser.TokModule || toks[i].Kind == parser.TokIdent) && parser.TokenText(p.src, toks[i]) == "__MODULE__" &&
 				toks[i+1].Kind == parser.TokDot && toks[i+2].Kind == parser.TokIdent &&
+				parser.OnlyTriviaBetween(p.src, toks[i].End, toks[i+1].Start) &&
+				parser.OnlyTriviaBetween(p.src, toks[i+1].End, toks[i+2].Start) &&
 				parser.TokenText(p.src, toks[i+2]) == name {
-				if !quotes.contains(p.src, p.tokens, toks[i+2].Start) {
+				if !quotes.inCallerQuote(p.src, p.tokens, p.interpSpans, toks[i+2].Start) {
 					lines = append(lines, toks[i+2].Line)
 				}
 			}
@@ -800,9 +774,9 @@ func selfCallLines(p *parsedSource, name string) []int {
 // shared with code outside the quote.
 type quoteSpans []parser.Span
 
-func (q *quoteSpans) contains(src []byte, tokens []parser.Token, offset int) bool {
-	_, ok := q.at(src, tokens, offset)
-	return ok
+func (q *quoteSpans) inCallerQuote(src []byte, tokens []parser.Token, interpSpans []parser.Span, offset int) bool {
+	span, ok := q.at(src, tokens, offset)
+	return ok && !parser.InsideUnquote(src, tokens, interpSpans, span.Start, offset)
 }
 
 func (q *quoteSpans) at(src []byte, tokens []parser.Token, offset int) (parser.Span, bool) {

@@ -288,6 +288,7 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 	imported := function != "" && opts.Kind != NameKindType && slices.ContainsFunc(moduleRefs, func(r store.ReferenceResult) bool {
 		return r.Kind == "import"
 	})
+	filterDirectArity := opts.HasArity
 	if opts.HasArity && function != "" {
 		var whole bool
 		if len(defs) > 0 {
@@ -296,7 +297,7 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 			opts.arities, whole = s.aritySet(module, function, opts.Arity)
 		}
 		if whole && !imported {
-			opts.HasArity, opts.arities = false, nil
+			filterDirectArity = false
 		}
 	}
 	lookupRefs := s.referenceLookup(opts)
@@ -311,16 +312,13 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 			}
 		}
 		refResults, err = s.store.LookupReferencesWithArity(module, function, arities)
+	} else if !filterDirectArity {
+		refResults, err = s.store.LookupReferences(module, function)
 	} else {
 		refResults, err = lookupRefs(module, function)
 	}
 	if err != nil {
 		return nil, err
-	}
-	// A bare use candidate is not a qualified reference to the
-	// injector. Check it once below, including a self-import.
-	if len(defs) > 0 && opts.GeneratedProvider == "" {
-		refResults = slices.DeleteFunc(refResults, func(r store.ReferenceResult) bool { return r.Kind == parser.RefCallUsing })
 	}
 	if function == "__using__" {
 		moduleRefs, lookupErr := s.store.LookupReferences(module, "")
@@ -337,7 +335,13 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 		if function == "" {
 			moduleRefs = refResults
 		}
-		refResults = s.withInjectedAliasReferences(module, function, moduleRefs, refResults)
+		var aliasBindings map[string]*importScanFile
+		refResults, aliasBindings = s.withInjectedAliasBindings(module, function, moduleRefs, refResults)
+		// A bare use candidate is not a call of the injector's export,
+		// even when the use was written through an injected alias.
+		if len(defs) > 0 && opts.GeneratedProvider == "" {
+			refResults = slices.DeleteFunc(refResults, func(r store.ReferenceResult) bool { return r.Kind == parser.RefCallUsing })
+		}
 
 		if injectorCh != nil {
 			select {
@@ -346,12 +350,37 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 				return nil, ctx.Err()
 			}
 		}
-		matcher := usingMatcher{s: s, module: module, name: function, defs: defs, multiple: len(injectors) > 1}
-		if len(injectors) > 0 && imported {
+		matcher := usingMatcher{s: s, module: module, name: function, defs: defs, files: aliasBindings}
+		if len(injectors) > 0 && (imported || len(aliasBindings) > 0) {
 			matcher.direct = make(map[string]bool)
 			for _, ref := range moduleRefs {
 				if ref.Kind == "import" {
 					matcher.direct[ref.FilePath] = true
+				}
+			}
+			for path := range aliasBindings {
+				matcher.direct[path] = true
+			}
+		}
+		injRefsByMod := make([][]store.ReferenceResult, len(injectors))
+		if len(injectors) > 1 {
+			seenUseFile := make(map[string]string)
+			for idx, injector := range injectors {
+				injRefs, _ := s.store.LookupReferences(injector, "")
+				injRefs = s.withInjectedAliasReferences(injector, "", injRefs, injRefs)
+				injRefsByMod[idx] = injRefs
+				for _, r := range injRefs {
+					if r.Kind != "use" {
+						continue
+					}
+					if prev, ok := seenUseFile[r.FilePath]; ok && prev != injector {
+						if matcher.multi == nil {
+							matcher.multi = make(map[string]bool)
+						}
+						matcher.multi[r.FilePath] = true
+					} else {
+						seenUseFile[r.FilePath] = injector
+					}
 				}
 			}
 		}
@@ -366,13 +395,20 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 				return s.store.LookupReferencesWithArity(mod, name, arities)
 			}
 		}
-		for _, injector := range injectors {
+		for idx, injector := range injectors {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			transitive, lookupErr := lookupRefs(injector, function)
 			if lookupErr != nil {
 				continue
+			}
+			injRefs := injRefsByMod[idx]
+			if injRefs == nil {
+				injRefs, _ = s.store.LookupReferences(injector, "")
+			}
+			if len(injRefs) > 0 {
+				transitive = s.withInjectedAliasReferences(injector, function, injRefs, transitive)
 			}
 			if opts.GeneratedProvider != "" {
 				transitive = s.filterGeneratedProviderReferences(opts.GeneratedProvider, function, transitive)
@@ -424,27 +460,18 @@ func (s *Server) delegateReferences(ctx context.Context, module, function string
 	// head is a reference when its full arity is requested, and then the
 	// calls of all its arities are.
 	forwards := func(h delegateHead) bool { return !filtered || opts.arities[h.Arity] }
-	setOf := func(h delegateHead) map[int]bool {
-		if !filtered {
-			return nil
-		}
-		return h.arities
-	}
 	var out []store.ReferenceResult
 	// The facade modules of each facade function and arity set: one query for
 	// each group, so that a module's calls are filtered by its own head's
 	// arities, not by those of another facade of the same name.
 	type facadeKey struct{ fn, arities string }
 	facades := make(map[facadeKey][]string)
-	facadeArities := make(map[facadeKey]map[int]bool) // nil: all
+	facadeArities := make(map[facadeKey]map[int]bool)
 	addFacade := func(fn string, set map[int]bool, mods ...string) {
 		if len(mods) == 0 {
 			return
 		}
-		k := facadeKey{fn, "*"}
-		if set != nil {
-			k.arities = fmt.Sprint(slices.Sorted(maps.Keys(set)))
-		}
+		k := facadeKey{fn, fmt.Sprint(slices.Sorted(maps.Keys(set)))}
 		facades[k] = append(facades[k], mods...)
 		facadeArities[k] = set
 	}
@@ -458,7 +485,7 @@ func (s *Server) delegateReferences(ctx context.Context, module, function string
 			continue
 		}
 		out = append(out, store.ReferenceResult{FilePath: d.FilePath, Line: d.Line, Kind: siteDelegate, Arity: -1})
-		out = append(out, s.facadeReferences(d.Module, d.Function, setOf(d))...)
+		out = append(out, s.facadeReferences(d.Module, d.Function, d.arities)...)
 		var users []string
 		refs, _ := s.store.LookupReferences(d.Module, "")
 		for _, u := range refs {
@@ -469,7 +496,7 @@ func (s *Server) delegateReferences(ctx context.Context, module, function string
 				users = append(users, user)
 			}
 		}
-		addFacade(d.Function, setOf(d), users...)
+		addFacade(d.Function, d.arities, users...)
 	}
 	for _, d := range heads {
 		if err := ctx.Err(); err != nil {
@@ -480,16 +507,18 @@ func (s *Server) delegateReferences(ctx context.Context, module, function string
 		}
 		out = append(out, store.ReferenceResult{FilePath: d.FilePath, Line: d.Line, Kind: siteDelegate, Arity: -1})
 		if d.Module != module {
-			addFacade(d.Function, setOf(d), d.Module)
+			addFacade(d.Function, d.arities, d.Module)
 			defs, err := s.store.LookupFunction(d.Module, d.Function)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, withAritiesIn(s.findBareCallRefs(d.Module, d.Function, filtered, defs), setOf(d))...)
+			// Even an all-arities target query only follows the facade's
+			// delegated heads, not other local functions with the same name.
+			out = append(out, withAritiesIn(s.findBareCallRefs(d.Module, d.Function, true, defs), d.arities)...)
 			continue
 		}
 		if d.Function != function {
-			out = append(out, s.facadeReferences(module, d.Function, setOf(d))...)
+			out = append(out, s.facadeReferences(module, d.Function, d.arities)...)
 		}
 		var users []string
 		for _, u := range moduleRefs {
@@ -500,7 +529,7 @@ func (s *Server) delegateReferences(ctx context.Context, module, function string
 				users = append(users, user)
 			}
 		}
-		addFacade(d.Function, setOf(d), users...)
+		addFacade(d.Function, d.arities, users...)
 	}
 	for k, mods := range facades {
 		if refs, err := s.store.LookupReferencesInModules(mods, k.fn); err == nil {
@@ -542,16 +571,9 @@ func delegateHeads(entries []store.DelegateEntry) []delegateHead {
 	return heads
 }
 
-// facadeReferences are the calls of a facade function with an arity of set
-// (all calls when set is nil).
+// facadeReferences are the calls of a facade function with an arity of set.
 func (s *Server) facadeReferences(module, function string, set map[int]bool) []store.ReferenceResult {
-	var refs []store.ReferenceResult
-	var err error
-	if set == nil {
-		refs, err = s.store.LookupReferences(module, function)
-	} else {
-		refs, err = s.store.LookupReferencesWithArity(module, function, slices.Collect(maps.Keys(set)))
-	}
+	refs, err := s.store.LookupReferencesWithArity(module, function, slices.Collect(maps.Keys(set)))
 	if err != nil {
 		return nil
 	}
@@ -559,12 +581,12 @@ func (s *Server) facadeReferences(module, function string, set map[int]bool) []s
 }
 
 // withAritiesIn keeps the references with an arity of set or an unknown one
-// (all of them when set is nil), and marks each as unknown: a facade call is
+// and marks each as unknown: a facade call is
 // a call of the target with the head's full arity, whatever its own.
 func withAritiesIn(refs []store.ReferenceResult, set map[int]bool) []store.ReferenceResult {
 	out := refs[:0]
 	for _, r := range refs {
-		if set != nil && r.Arity >= 0 && !set[r.Arity] {
+		if r.Arity >= 0 && !set[r.Arity] {
 			continue
 		}
 		r.Arity = -1

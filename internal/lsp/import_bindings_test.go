@@ -422,6 +422,133 @@ func TestCallHierarchyImportReuse(t *testing.T) {
 	}
 }
 
+func TestGroupedCaseClausesRestoreBindings(t *testing.T) {
+	const src = `defmodule SharedLib.One do
+  def decorate(x), do: {:one, x}
+end
+defmodule SharedLib.Two do
+  def decorate(x), do: {:two, x}
+end
+defmodule MyApp.Worker do
+  import SharedLib.One
+  def run(x), do:
+    case(x, do: (
+      :a ->
+        import SharedLib.One, only: []
+        import SharedLib.Two
+        decorate(1)
+      :b ->
+        decorate(2)
+    ))
+end
+`
+	const checks = "\n{:two, 1} = MyApp.Worker.run(:a)\n{:one, 2} = MyApp.Worker.run(:b)\n"
+	one := checkNavigation(t, src, "decorate", []int{2, 16})
+	two := checkNavigation(t, src, "decorate", []int{5, 14})
+	t.Run("Elixir", func(t *testing.T) {
+		checkElixir(t, src+checks)
+		checkElixir(t, one+checks)
+		checkElixir(t, two+checks)
+	})
+	t.Run("hierarchy", func(t *testing.T) {
+		checkHierarchyAgainstElixir(t, src, checks, nil, "SharedLib.One.decorate/1", "SharedLib.Two.decorate/1")
+	})
+}
+
+func TestCallHierarchyDistinctImportReuse(t *testing.T) {
+	const n = 50
+	var tools, preamble, body strings.Builder
+	tools.WriteString("defmodule SharedLib.Tools do\n")
+	for i := range n {
+		fmt.Fprintf(&tools, "  def decorate_%d(x), do: x\n", i)
+		fmt.Fprintf(&preamble, "  alias SharedLib.Mod%d\n", i)
+		fmt.Fprintf(&body, "    decorate_%d(x)\n", i)
+	}
+	tools.WriteString("end\n")
+	const base = "defmodule SharedLib.Base do\n  defmacro __using__(_) do\n    quote do\n      import SharedLib.Tools\n    end\n  end\nend\n"
+
+	runFor := func(workerSrc string) float64 {
+		s, cleanup := setupTestServer(t)
+		defer cleanup()
+		indexFile(t, s.store, s.projectRoot, "lib/tools.ex", tools.String())
+		indexFile(t, s.store, s.projectRoot, "lib/base.ex", base)
+		indexFile(t, s.store, s.projectRoot, "lib/worker.ex", workerSrc)
+		return testing.AllocsPerRun(3, func() {
+			out, err := s.CalleesOf("MyApp.Worker", "run")
+			if err != nil || len(out) != n {
+				t.Fatal(len(out), err)
+			}
+		})
+	}
+
+	minimal := runFor("defmodule MyApp.Worker do\n  import SharedLib.Tools\n  def run(x) do\n" + body.String() + "  end\nend\n")
+	heavy := runFor("defmodule MyApp.Worker do\n  use SharedLib.Base\n" + preamble.String() + "  def run(x) do\n" + body.String() + "  end\nend\n\ndefmodule MyApp.Later do\n  use SharedLib.Base\nend\n")
+	// Reusing visibleImports across the clause keeps preamble aliases, use
+	// expansion, and trailing uses O(1) per scope instead of O(calls).
+	if heavy > minimal+250 {
+		t.Errorf("50 distinct calls in heavy scope allocated %.0f objects vs %.0f in minimal scope", heavy, minimal)
+	}
+}
+
+func TestParenthesizedDirectivesInGroupedCaseRestoreBindings(t *testing.T) {
+	const src = `defmodule SharedLib.One do
+  def decorate(x), do: {:one, x}
+end
+defmodule SharedLib.Two do
+  def decorate(x), do: {:two, x}
+end
+defmodule MyApp.Worker do
+  import(SharedLib.One)
+  def run(x), do:
+    case(x, do: (
+      :a ->
+        import(SharedLib.One, only: [])
+        import(SharedLib.Two)
+        decorate(1)
+      :b ->
+        decorate(2)
+    ))
+end
+`
+	const checks = "\n{:two, 1} = MyApp.Worker.run(:a)\n{:one, 2} = MyApp.Worker.run(:b)\n"
+	one := checkNavigation(t, src, "decorate", []int{2, 16})
+	two := checkNavigation(t, src, "decorate", []int{5, 14})
+	checkElixir(t, src+checks)
+	checkElixir(t, one+checks)
+	checkElixir(t, two+checks)
+	checkHierarchyAgainstElixir(t, src, checks, nil, "SharedLib.One.decorate/1", "SharedLib.Two.decorate/1")
+}
+
+func TestUseOptsStopAtStatementAndBracketBoundaries(t *testing.T) {
+	const src = `defmodule SharedLib.One do
+  def decorate(x), do: {:one, x}
+end
+defmodule SharedLib.Two do
+  def decorate(x), do: {:two, x}
+end
+defmodule SharedLib.OptBase do
+  defmacro __using__(opts) do
+    mod = Keyword.get(opts, :mod, SharedLib.One)
+    quote do
+      import unquote(mod)
+    end
+  end
+end
+defmodule MyApp.Worker do
+  def noop(_), do: :ok
+  use(SharedLib.OptBase, extra: is_list(mod: SharedLib.Two)); is_list(mod: SharedLib.Two)
+  def run(), do: decorate(1)
+  def other(), do: SharedLib.Two.decorate(2)
+end
+`
+	const checks = "\n{:one, 1} = MyApp.Worker.run()\n{:two, 2} = MyApp.Worker.other()\n"
+	one := checkNavigation(t, src, "decorate", []int{2, 18})
+	two := checkNavigation(t, src, "decorate", []int{5, 19})
+	checkElixir(t, src+checks)
+	checkElixir(t, one+checks)
+	checkElixir(t, two+checks)
+}
+
 func BenchmarkCalleesOfImports(b *testing.B) {
 	for _, n := range []int{50, 1000} {
 		for _, local := range []bool{false, true} {

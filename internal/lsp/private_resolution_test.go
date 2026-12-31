@@ -96,10 +96,10 @@ end
 end
 `)
 
-	if results := server.lookupInUsingEntry("SharedLib.Injector", "secret", nil, map[string]bool{}); len(results) != 0 {
+	if results := server.lookupUsing("SharedLib.Injector", "secret", "", nil, map[string]bool{}, -1, server.followDelegates).rows; len(results) != 0 {
 		t.Errorf("a private function imported by __using__ is not in scope, got %+v", results)
 	}
-	if results := server.lookupInUsingEntry("SharedLib.Injector", "open", nil, map[string]bool{}); len(results) != 1 {
+	if results := server.lookupUsing("SharedLib.Injector", "open", "", nil, map[string]bool{}, -1, server.followDelegates).rows; len(results) != 1 {
 		t.Errorf("expected the public function imported by __using__, got %+v", results)
 	}
 }

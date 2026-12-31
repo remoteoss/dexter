@@ -12,10 +12,9 @@ import (
 // A nested module inherits its parent's imports, a sibling does not.
 type scopedImport struct {
 	module, written string
-	line, end       int                // line-only index rows
-	start, limit    int                // byte interval [start, limit), zero limit means still open
-	targets         parser.PipeTargets // pipe targets resolved in the outer scope
-	pos             int
+	line, end       int                  // line-only index rows
+	start, limit    int                  // byte interval [start, limit), zero limit means still open
+	targets         parser.PipeTargets   // pipe targets resolved in the outer scope
 	use             *UseCall             // recorded in the same lexical frame as an import
 	opts            parser.ImportOptions // written options and positions, for edits
 	filter          parser.ImportOptions // effective selection, including earlier imports
@@ -26,13 +25,12 @@ func (imp *scopedImport) inScope(offset int) bool {
 }
 
 // A zero limit reads the whole file. A cursor query only needs its prefix.
-func scopedImports(src []byte, tokens []parser.Token, limit int) []scopedImport {
-	// Most files have no imports. Skip the binding walk in that case.
+func scopedImports(src []byte, tokens []parser.Token, limit int, server *Server) []scopedImport {
 	if !bytes.Contains(src, []byte("import")) && !bytes.Contains(src, []byte("use")) {
 		return nil
 	}
 	var imports []scopedImport
-	readBindings(src, tokens, limit-1, -1, false, &imports)
+	readBindings(src, tokens, limit-1, -1, false, &imports, server)
 	return imports
 }
 
@@ -46,15 +44,10 @@ func (q quotedDefs) visible(d inlineDef) bool {
 	return !q.later || d.kind == "def" || d.kind == "defp" || d.kind == "defdelegate"
 }
 
-func (s *Server) boundImports(tf *TokenizedFile, limit int, aliases map[string]string) []scopedImport {
-	return s.bindings(tf, limit, -1, aliases).imports
-}
-
 // bindings expands each use at its directive. The expansion inherits the
 // same lifetime as a written import, including pipe targets and siblings.
 // A negative offset asks for all the intervals, for references and rename.
-func (s *Server) bindings(tf *TokenizedFile, limit, offset int, aliases map[string]string) useExpansion {
-	directives := scopedImports(tf.source, tf.tokens, limit)
+func (s *Server) bindings(directives []scopedImport, offset int) useExpansion {
 	var expansion useExpansion
 	for i, imp := range directives {
 		if imp.use != nil {
@@ -68,20 +61,6 @@ func (s *Server) bindings(tf *TokenizedFile, limit, offset int, aliases map[stri
 			uc := imp.use
 			expansion.expand(s, imp, uc.Module, uc.dispatchAtom(), uc.Opts, map[string]bool{})
 			continue
-		}
-		if imp.module == imp.written && (aliases == nil || resolveModule(imp.written, aliases) != imp.written) && expansion.imports != nil {
-			// Only an earlier, visible use can supply an alias for this name.
-			var uses []UseCall
-			for _, d := range directives[:i] {
-				if d.use != nil && d.inScope(imp.start) {
-					uses = append(uses, *d.use)
-				}
-			}
-			if len(uses) > 0 {
-				atImport := extractAliasesFromTokens(tf.source, tf.tokens[:imp.pos], imp.line-1)
-				s.mergeAliasesFromUseCalls(uses, atImport)
-				imp.module = resolveModule(imp.written, atImport)
-			}
 		}
 		imp.filter = imp.opts
 		if expansion.imports == nil {
@@ -133,23 +112,40 @@ func (tf *TokenizedFile) hasLaterUse(offset int) bool {
 	return false
 }
 
-func (s *Server) visibleImports(tf *TokenizedFile, line, offset int, aliases map[string]string) useExpansion {
-	e := s.bindings(tf, line+1, offset, aliases)
-	// A function defined by use belongs to the entire consumer module.
-	// Its imports and macros only become visible at the use itself.
+func (s *Server) visibleImports(tf *TokenizedFile, line, offset int) useExpansion {
+	limit := line + 1
 	if tf.hasLaterUse(offset) {
+		limit = 0
+	}
+	// Resolve each use and its options with the aliases at that directive,
+	// and retain the active aliases at offset from the same binding pass.
+	var directives []scopedImport
+	var aliases map[string]string
+	if bytes.Contains(tf.source, []byte("import")) || bytes.Contains(tf.source, []byte("use")) || bytes.Contains(tf.source, []byte("alias")) || bytes.Contains(tf.source, []byte("require")) || bytes.Contains(tf.source, []byte("defmodule")) {
+		aliases = readBindings(tf.source, tf.tokens, limit-1, offset, false, &directives, s)
+	}
+	end := sort.Search(len(directives), func(i int) bool { return directives[i].start > offset })
+	e := s.bindings(directives[:end], offset)
+	e.aliases = aliases
+	if limit == 0 {
+		// A later module-level use supplies functions to the whole module,
+		// but its imports and macros are not yet visible.
 		var later useExpansion
-		var module string
-		for _, call := range tf.moduleUses() {
-			if tf.tokens[call.token].Start <= offset {
+		owners := newModuleWalker(tf.source, tf.tokens)
+		module := owners.atLine(line + 1)
+		bodies := bodySpansBefore(tf.source, tf.tokens, len(tf.tokens))
+		for _, d := range directives[end:] {
+			call := d.use
+			if call == nil || module == "" || owners.atLine(call.line) != module {
 				continue
 			}
-			if module == "" {
-				module = extractEnclosingModuleFromTokens(tf.source, tf.tokens, line)
+			for len(bodies) > 0 && bodies[0][1] <= call.token {
+				bodies = bodies[1:]
 			}
-			if module != "" && extractEnclosingModuleFromTokens(tf.source, tf.tokens, call.line-1) == module {
-				later.expand(s, scopedImport{}, call.Module, call.dispatchAtom(), call.Opts, map[string]bool{})
+			if len(bodies) > 0 && call.token > bodies[0][0] {
+				continue
 			}
+			later.expand(s, scopedImport{}, call.Module, call.dispatchAtom(), call.Opts, map[string]bool{})
 		}
 		for _, q := range later.inline {
 			q.later = true
@@ -180,11 +176,6 @@ func (e useExpansion) activeAt(offset int) useExpansion {
 	return e
 }
 
-func (s *Server) importsFor(tf *TokenizedFile, name string, arity, line, offset int, aliases map[string]string) []scopedImport {
-	imports := s.visibleImports(tf, line, offset, aliases).imports
-	return slices.DeleteFunc(imports, func(imp scopedImport) bool { return !imp.filter.Allows(name, arity) })
-}
-
 func hasKernelImport(imports []scopedImport) bool {
 	return slices.ContainsFunc(imports, func(imp scopedImport) bool { return imp.module == "Kernel" })
 }
@@ -199,9 +190,18 @@ type bareCallHit struct {
 // importScanFile is what the site collector needs from a file that imports
 // a module: the options of its import lines, and its bare calls by name.
 type importScanFile struct {
-	p       *parsedSource
-	imports []scopedImport
-	calls   map[string][]bareCallHit
+	p          *parsedSource
+	directives []scopedImport
+	imports    []scopedImport
+	calls      map[string][]bareCallHit
+}
+
+func (s *Server) scanImports(p *parsedSource) *importScanFile {
+	directives := scopedImports(p.src, p.tokens, 0, s)
+	return &importScanFile{
+		p: p, directives: directives, imports: s.bindings(directives, -1).imports,
+		calls: make(map[string][]bareCallHit),
+	}
 }
 
 func (f *importScanFile) callsOf(name string) []bareCallHit {
@@ -262,8 +262,7 @@ func (c *siteCollector) importFile(path, name string) (f *importScanFile, readab
 	if f, ok := c.files[path]; ok && f != nil {
 		return f, true
 	}
-	tf := NewTokenizedFileFromCache(p.tokens, p.src, p.lineStarts, p.interp)
-	f = &importScanFile{p: p, imports: c.s.boundImports(tf, 0, nil), calls: make(map[string][]bareCallHit)}
+	f = c.s.scanImports(p)
 	c.files[path] = f
 	return f, true
 }

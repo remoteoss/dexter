@@ -114,7 +114,7 @@ func (s *Server) derivesThroughUse(protocol string, derived map[string]bool) []P
 	if len(direct) == 0 {
 		return nil
 	}
-	chain := closeOverUsingChain(entries, direct, seen)
+	chain := s.closeOverUsingChain(entries, direct, seen)
 	inChain := make(map[string]bool, len(chain))
 	for _, m := range chain {
 		inChain[m] = true

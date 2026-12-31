@@ -113,7 +113,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		aliases, injectors = b.aliases, b.injectors
 		scopes = scopes[:len(scopes)-1]
 	}
-	quoteDepth, quoteLine, quoteEnd := 0, 0, 0
+	quoteDepth, quoteLine, quoteEnd, quoteStart := 0, 0, 0, 0
 	// quoteInMacro is whether the open quote is in a macro's body.
 	quoteInMacro := false
 	// An inline body can start with a quote on a separate line from its head.
@@ -143,6 +143,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		} else if len(macroBodies) > 0 {
 			quoteInMacro = macroBodies[len(macroBodies)-1].macro
 		}
+		quoteStart = tokens[do].Start
 		if tokens[do].Kind == TokDo {
 			// The do is counted when the walk reaches it.
 			quoteDepth = depth + 1
@@ -151,7 +152,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		}
 	}
 	leaveQuote := func() {
-		quoteDepth, quoteEnd = 0, 0
+		quoteDepth, quoteEnd, quoteStart = 0, 0, 0
 		if quoteAliases != nil {
 			aliases, quoteAliases = quoteAliases, nil
 		}
@@ -220,11 +221,11 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		}
 		return ""
 	}
-	// selfModuleAt is the module that `__MODULE__` names at line: the current
-	// module, or none in a quote, where it is the module that calls the
-	// macro.
-	selfModuleAt := func(line int) string {
-		if inQuote(line) {
+	// selfModuleAt is the module that `__MODULE__` names at offset: the
+	// current module, or none in a quote outside unquote(...), where it is
+	// the module that calls the macro.
+	selfModuleAt := func(line, offset int) string {
+		if inQuote(line) && !InsideUnquote(source, tokens[:n], interpSpans, quoteStart, offset) {
 			return ""
 		}
 		return currentModule()
@@ -461,7 +462,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	// extractModuleRefs emits call/struct refs for module references in a token range.
 	// Only processes TokModule tokens that start with ASCII uppercase (matching old regex behavior).
 	extractModuleRefs := func(lineStart, lineEnd int) {
-		refs = collectModuleRefs(source, path, tokens, lineStart, lineEnd, aliases, currentModule(), selfModuleAt(tokens[lineStart].Line), callKind, nil, refs)
+		refs = collectModuleRefs(source, path, tokens, lineStart, lineEnd, aliases, currentModule(), selfModuleAt, callKind, nil, refs)
 	}
 
 	// flushInterpRefs emits the refs written inside a #{} interpolation. The
@@ -480,13 +481,13 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				w := NewTokenWalker(source, interp[:interpPos])
 				w.SetPos(start)
 				for w.NextIdentifier("") {
-					if !FollowsDot(interp, w.Pos()) {
+					if !FollowsDotAt(source, interp, w.Pos()) {
 						emitCall(w.CurrentText(), w.Pos(), true)
 					}
 					w.Advance()
 				}
 			}
-			refs = collectModuleRefs(source, path, interp, start, interpPos, aliases, currentModule(), selfModuleAt(interp[start].Line), callRefKind, interpSpans, refs)
+			refs = collectModuleRefs(source, path, interp, start, interpPos, aliases, currentModule(), selfModuleAt, callRefKind, interpSpans, refs)
 		}
 	}
 
@@ -980,7 +981,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			// `__MODULE__.fun()` and `__MODULE__.Sub.fun()` call a function of
 			// the module (or of a nested one), which the walk knows.
 			if tokenText(tok) == "__MODULE__" {
-				if ref, k, ok := selfModuleCall(source, tokens, n, i, selfModuleAt(tok.Line)); ok {
+				if ref, k, ok := selfModuleCall(source, tokens, n, i, selfModuleAt(tok.Line, tok.Start)); ok {
 					ref.FilePath, ref.Kind = path, callKind(i)
 					refs = appendCallRefs(refs, tok.Line, ref)
 					i = k
@@ -1006,7 +1007,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 			}
 
 			// Module.function call
-			if fn := remoteFunctionToken(tokens, n, k); fn >= 0 {
+			if fn := remoteFunctionToken(source, tokens, n, k); fn >= 0 {
 				funcName := tokenText(tokens[fn])
 				if !elixirKeyword[funcName] {
 					resolved := ResolveModuleRef(modName, aliases, cm)
@@ -1070,18 +1071,19 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 
 			extractModuleRefs(lineStart, lineEnd)
 
-			// The outer walk skips these tokens. A declaration can hold
-			// calls in its defaults, guards and body. Other special lines
-			// (such as attributes) can include a pipe target.
+			// The outer walk skips these tokens. Declarations, module
+			// attributes and defstruct defaults can all hold bare calls;
+			// typespecs and behaviour attributes name types or modules.
 			if len(injectors) > 0 {
-				decl := isDefinitionToken(tokens[lineStart].Kind)
-				w := NewTokenWalker(source, tokens[:lineEnd])
-				w.SetPos(lineStart + 1)
-				for w.NextIdentifier("") {
-					if decl || tokens[w.Pos()-1].Kind == TokPipe {
+				switch tokens[lineStart].Kind {
+				case TokAttrType, TokAttrSpec, TokAttrCallback, TokAttrBehaviour:
+				default:
+					w := NewTokenWalker(source, tokens[:lineEnd])
+					w.SetPos(lineStart + 1)
+					for w.NextIdentifier("") {
 						emitCall(w.CurrentText(), w.Pos(), false)
+						w.Advance()
 					}
-					w.Advance()
 				}
 			}
 
@@ -1153,7 +1155,7 @@ func callRefKind(int) string { return "call" }
 // a typespec reference is told apart from a call.
 // interpSpans is set for the #{} stream, which holds no brackets: a call's
 // arity there is read from its interpolation (see InterpCallArity).
-func collectModuleRefs(source []byte, path string, toks []Token, from, to int, aliases map[string]string, cm, selfModule string, kindAt func(int) string, interpSpans []Span, refs []Reference) []Reference {
+func collectModuleRefs(source []byte, path string, toks []Token, from, to int, aliases map[string]string, cm string, selfModuleAt func(int, int) string, kindAt func(int) string, interpSpans []Span, refs []Reference) []Reference {
 	tn := len(toks)
 	interpArities := InterpArities{Source: source, Spans: interpSpans}
 	arityAt := func(pos int) int {
@@ -1164,7 +1166,7 @@ func collectModuleRefs(source []byte, path string, toks []Token, from, to int, a
 	}
 	for j := from; j < to; j++ {
 		tok := toks[j]
-		if tok.Kind == TokModule && FollowsDot(toks, j) {
+		if tok.Kind == TokModule && FollowsDotAt(source, toks, j) {
 			continue
 		}
 
@@ -1181,7 +1183,7 @@ func collectModuleRefs(source []byte, path string, toks []Token, from, to int, a
 		}
 
 		if tok.Kind == TokModule && TokenText(source, tok) == "__MODULE__" {
-			if ref, k, ok := selfModuleCall(source, toks, tn, j, selfModule); ok && (interpSpans == nil || k <= to) {
+			if ref, k, ok := selfModuleCall(source, toks, tn, j, selfModuleAt(tok.Line, tok.Start)); ok && (interpSpans == nil || k <= to) {
 				ref.FilePath, ref.Kind = path, kindAt(j)
 				if interpSpans != nil {
 					ref.Arity = -1
@@ -1216,7 +1218,7 @@ func collectModuleRefs(source []byte, path string, toks []Token, from, to int, a
 		if interpSpans != nil {
 			limit = to
 		}
-		if fn := remoteFunctionToken(toks, limit, k); fn >= 0 {
+		if fn := remoteFunctionToken(source, toks, limit, k); fn >= 0 {
 			funcName := TokenText(source, toks[fn])
 			if !elixirKeyword[funcName] {
 				if resolved := ResolveModuleRef(modName, aliases, cm); resolved != "" {
@@ -1352,6 +1354,9 @@ func CollectModuleName(source []byte, tokens []Token, n, i int) (string, int) {
 		}
 		next := NextSigToken(tokens, n, dot+1)
 		if next >= n || tokens[next].Kind != TokModule {
+			break
+		}
+		if !OnlyTriviaBetween(source, tokens[i].End, tokens[dot].Start) || !OnlyTriviaBetween(source, tokens[dot].End, tokens[next].Start) {
 			break
 		}
 		if tokens[i].End != tokens[dot].Start || tokens[dot].End != tokens[next].Start {
@@ -1612,14 +1617,25 @@ func pipeReceiverEnd(tokens []Token, n, pos, groups int) int {
 	return -1
 }
 
-// IsHeadName reports whether an identifier names a declaration, including
-// the parenthesized form def(run(x), do: x).
+// IsHeadName reports whether an identifier names a declaration or type head,
+// including parenthesized def(run(x), do: x) and multiline heads.
 func IsHeadName(tokens []Token, pos int) bool {
+	_, ok := HeadKeywordToken(tokens, pos)
+	return ok
+}
+
+// HeadKeywordToken returns the declaration or typespec attribute token
+// introducing the head name at pos.
+func HeadKeywordToken(tokens []Token, pos int) (TokenKind, bool) {
 	prev := prevSigToken(tokens, pos-1)
 	if prev >= 0 && tokens[prev].Kind == TokOpenParen {
 		prev = prevSigToken(tokens, prev-1)
 	}
-	return prev >= 0 && (isDefinitionToken(tokens[prev].Kind) || tokens[prev].Kind == TokAttrSpec || tokens[prev].Kind == TokAttrCallback)
+	if prev < 0 {
+		return 0, false
+	}
+	k := tokens[prev].Kind
+	return k, isDefinitionToken(k) || k == TokAttrSpec || k == TokAttrCallback || k == TokAttrType
 }
 
 // BareCall identifies an unqualified call or capture at an identifier.
@@ -2218,6 +2234,29 @@ func keywordArity(source []byte, toks []Token, n, key int) int {
 	return -1
 }
 
+// OnlyTriviaBetween reports whether source[from:to] contains only whitespace
+// and Elixir line comments. In the reduced #{} interpolation token stream,
+// omitted brackets and operators sit between adjacent stream tokens.
+func OnlyTriviaBetween(source []byte, from, to int) bool {
+	if from == to {
+		return true
+	}
+	if from < 0 || to > len(source) || from > to {
+		return false
+	}
+	for i := from; i < to; i++ {
+		switch source[i] {
+		case ' ', '\t', '\r', '\n':
+		case '#':
+			for i++; i < to && source[i] != '\n'; i++ {
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // FollowsDot reports whether a name is qualified, including across comments
 // and line breaks between the dot and the name.
 func FollowsDot(tokens []Token, pos int) bool {
@@ -2225,12 +2264,62 @@ func FollowsDot(tokens []Token, pos int) bool {
 	return prev >= 0 && tokens[prev].Kind == TokDot
 }
 
+// FollowsDotAt is FollowsDot that also rejects omitted punctuation in the
+// reduced #{} interpolation token stream.
+func FollowsDotAt(source []byte, tokens []Token, pos int) bool {
+	prev := prevSigToken(tokens, pos-1)
+	return prev >= 0 && tokens[prev].Kind == TokDot && OnlyTriviaBetween(source, tokens[prev].End, tokens[pos].Start)
+}
+
+// InsideUnquote reports whether offset lies inside an unquote(...) or
+// unquote_splicing(...) expression after quoteStart, including inside a #{}
+// string interpolation within the quote.
+func InsideUnquote(source []byte, tokens []Token, interpSpans []Span, quoteStart, offset int) bool {
+	if insideUnquoteTokens(source, tokens, TokenAtOffset(tokens, quoteStart), offset) {
+		return true
+	}
+	if tokIdx := TokenAtOffset(tokens, offset); tokIdx >= 0 && tokens[tokIdx].Start < offset {
+		for _, sp := range interpSpans {
+			if sp.Start >= quoteStart && sp.Start <= offset && offset < sp.End {
+				frag := source[sp.Start:sp.End]
+				if insideUnquoteTokens(frag, Tokenize(frag), 0, offset-sp.Start) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func insideUnquoteTokens(source []byte, tokens []Token, from, offset int) bool {
+	if from < 0 {
+		return false
+	}
+	w := NewTokenWalker(source, tokens)
+	w.SetPos(from)
+	for w.More() && w.Current().Start < offset {
+		pos := w.Pos()
+		unquote := w.CurrentKind() == TokIdent && !FollowsDotAt(source, tokens, pos) && (w.CurrentText() == "unquote" || w.CurrentText() == "unquote_splicing")
+		w.Advance()
+		if !unquote || !w.More() || w.CurrentKind() != TokOpenParen {
+			continue
+		}
+		if end := matchingClose(tokens, w.Pos()); end >= 0 {
+			if tokens[end].End > offset {
+				return true
+			}
+			w.AdvanceTo(end + 1)
+		}
+	}
+	return false
+}
+
 // remoteFunctionToken accepts a line break on either side of the dot.
-func remoteFunctionToken(tokens []Token, n, afterModule int) int {
+func remoteFunctionToken(source []byte, tokens []Token, n, afterModule int) int {
 	dot := NextSigToken(tokens, n, afterModule)
-	if dot < n && tokens[dot].Kind == TokDot {
+	if dot < n && tokens[dot].Kind == TokDot && (afterModule == 0 || OnlyTriviaBetween(source, tokens[afterModule-1].End, tokens[dot].Start)) {
 		fn := NextSigToken(tokens, n, dot+1)
-		if fn < n && tokens[fn].Kind == TokIdent {
+		if fn < n && tokens[fn].Kind == TokIdent && OnlyTriviaBetween(source, tokens[dot].End, tokens[fn].Start) {
 			return fn
 		}
 	}
@@ -2246,7 +2335,7 @@ func selfModuleCall(source []byte, toks []Token, n, i int, cm string) (ref Refer
 		return Reference{}, i, false
 	}
 	modName, k := CollectModuleName(source, toks, n, i)
-	fn := remoteFunctionToken(toks, n, k)
+	fn := remoteFunctionToken(source, toks, n, k)
 	if fn < 0 {
 		return Reference{}, i, false
 	}

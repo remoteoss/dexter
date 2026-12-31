@@ -303,7 +303,7 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 	if err != nil {
 		return fmt.Errorf("cannot rename %s.%s: the index query failed (%v). Rename again", module, functionName, err)
 	}
-	for _, r := range refResults {
+	for _, r := range s.withInjectedAliasReferences(module, functionName, importRefs, refResults) {
 		if _, imported := parser.ImportFilterForRef(r.Kind); imported || r.Kind == parser.RefCallUsing || r.Kind == "alias" || r.Kind == "use" {
 			continue
 		}
@@ -322,6 +322,7 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		if err != nil {
 			return fmt.Errorf("cannot check imports through %s: %w", mod, err)
 		}
+		users = s.withInjectedAliasReferences(mod, "", users, users)
 		for _, r := range users {
 			if r.Kind == "use" {
 				importFiles[r.FilePath] = r.Line
@@ -542,7 +543,7 @@ func (c *siteCollector) sharedImportKey(injector, module string, imp usingImport
 		if p == nil {
 			continue
 		}
-		for _, d := range scopedImports(p.src, p.tokens, 0) {
+		for _, d := range scopedImports(p.src, p.tokens, 0, c.s) {
 			if d.use != nil && d.use.Module == injector {
 				mod, _ := bindingModule(*imp.binding, d.use.Opts)
 				record(mod)

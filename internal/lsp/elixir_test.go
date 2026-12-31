@@ -57,6 +57,18 @@ func TestExtractModuleAndFunction(t *testing.T) {
 			expectedMod:  "",
 			expectedFunc: "",
 		},
+		{
+			name:         "__MODULE__ alone",
+			expr:         "__MODULE__",
+			expectedMod:  "__MODULE__",
+			expectedFunc: "",
+		},
+		{
+			name:         "__MODULE__ with submodule and function",
+			expr:         "__MODULE__.Sub.helper",
+			expectedMod:  "__MODULE__.Sub",
+			expectedFunc: "helper",
+		},
 	}
 
 	for _, tt := range tests {
@@ -505,6 +517,10 @@ func TestCursorContext_Expr(t *testing.T) {
 }
 
 func TestExtractAliasBlockParent(t *testing.T) {
+	aliasBlockParent := func(text string, targetLine int) (string, bool) {
+		return NewTokenizedFile(text).ExtractAliasBlockParent(targetLine)
+	}
+
 	t.Run("cursor inside multi-line block", func(t *testing.T) {
 		text := `defmodule MyApp.Web do
   alias MyApp.Services.{
@@ -512,7 +528,7 @@ func TestExtractAliasBlockParent(t *testing.T) {
 
   }
 end`
-		parent, ok := ExtractAliasBlockParent(strings.Split(text, "\n"), 3)
+		parent, ok := aliasBlockParent(text, 3)
 		if !ok {
 			t.Fatal("expected to be inside alias block")
 		}
@@ -527,7 +543,7 @@ end`
     Accounts,
   }
 end`
-		parent, ok := ExtractAliasBlockParent(strings.Split(text, "\n"), 2)
+		parent, ok := aliasBlockParent(text, 2)
 		if !ok {
 			t.Fatal("expected to be inside alias block")
 		}
@@ -543,7 +559,7 @@ end`
   }
 
 end`
-		_, ok := ExtractAliasBlockParent(strings.Split(text, "\n"), 4)
+		_, ok := aliasBlockParent(text, 4)
 		if ok {
 			t.Error("should not be inside alias block after closing brace")
 		}
@@ -554,7 +570,7 @@ end`
   alias MyApp.Repo
 
 end`
-		_, ok := ExtractAliasBlockParent(strings.Split(text, "\n"), 2)
+		_, ok := aliasBlockParent(text, 2)
 		if ok {
 			t.Error("should not be inside alias block on a normal line")
 		}
@@ -564,7 +580,7 @@ end`
 		text := `defmodule MyApp.Web do
   alias MyApp.Handlers.{
 end`
-		parent, ok := ExtractAliasBlockParent(strings.Split(text, "\n"), 1)
+		parent, ok := aliasBlockParent(text, 1)
 		if !ok {
 			t.Fatal("expected to be inside alias block")
 		}
@@ -580,7 +596,7 @@ end`
 
   }
 end`
-		parent, ok := ExtractAliasBlockParent(strings.Split(text, "\n"), 3)
+		parent, ok := aliasBlockParent(text, 3)
 		if !ok {
 			t.Fatal("expected to be inside alias block")
 		}
@@ -594,7 +610,7 @@ end`
   alias MyApp.{Accounts, Users}
 
 end`
-		_, ok := ExtractAliasBlockParent(strings.Split(text, "\n"), 1)
+		_, ok := aliasBlockParent(text, 1)
 		if ok {
 			t.Error("should not be inside alias block when braces close on same line")
 		}
@@ -605,7 +621,7 @@ end`
   alias MyApp.Billing.{
     Services.MakePayment }
 end`
-		parent, ok := ExtractAliasBlockParent(strings.Split(text, "\n"), 2)
+		parent, ok := aliasBlockParent(text, 2)
 		if !ok {
 			t.Fatal("expected to be inside alias block when } follows module content")
 		}
@@ -622,7 +638,7 @@ end`
 
   }
 end`
-		parent, ok := ExtractAliasBlockParent(strings.Split(text, "\n"), 4)
+		parent, ok := aliasBlockParent(text, 4)
 		if !ok {
 			t.Fatal("expected to be inside alias block")
 		}
@@ -639,18 +655,16 @@ end`
     # missing close brace
   end
 end`
-		lines := strings.Split(text, "\n")
 		// Unclosed `{`: user is still typing. We still want the parent for completion/hover
 		// on lines inside the block, and the forward scan must not walk the whole file
-		// looking for a `}` on the same line as `{` (regression guard for the line-bound
-		// scan in ExtractAliasBlockParent).
+		// looking for a `}` on the same line as `{`.
 		for _, line := range []int{2, 3} {
-			parent, ok := ExtractAliasBlockParent(lines, line)
+			parent, ok := aliasBlockParent(text, line)
 			if !ok || parent != "MyApp.Services" {
 				t.Errorf("line %d: expected in block parent MyApp.Services, got %q, ok=%v", line, parent, ok)
 			}
 		}
-		parent, ok := ExtractAliasBlockParent(lines, 0)
+		parent, ok := aliasBlockParent(text, 0)
 		if ok {
 			t.Errorf("line 0 (defmodule): expected not in alias block, got parent %q", parent)
 		}
@@ -1087,28 +1101,47 @@ end`
 	})
 }
 
-func TestExtractImports(t *testing.T) {
-	t.Run("parses imports", func(t *testing.T) {
-		text := "  import MyApp.Helpers.Formatting\n  import Ecto.Query"
-		imports := ExtractImports(text)
-		if len(imports) != 2 {
-			t.Fatalf("expected 2 imports, got %d", len(imports))
+func importNames(imports []usingImport, bindings []optBinding) ([]string, []optBinding) {
+	var names []string
+	for _, imp := range imports {
+		if imp.binding != nil {
+			bindings = append(bindings, *imp.binding)
+		} else {
+			names = append(names, imp.module)
 		}
-		if imports[0] != "MyApp.Helpers.Formatting" {
-			t.Errorf("imports[0]: got %q", imports[0])
-		}
-		if imports[1] != "Ecto.Query" {
-			t.Errorf("imports[1]: got %q", imports[1])
-		}
-	})
+	}
+	return names, bindings
+}
 
-	t.Run("ignores non-import lines", func(t *testing.T) {
-		text := "defmodule Foo do\n  import Ecto.Query\n  alias MyApp.Repo"
-		imports := ExtractImports(text)
-		if len(imports) != 1 {
-			t.Errorf("expected 1 import, got %d", len(imports))
-		}
-	})
+func parseHelperQuoteBlock(lines []string, helperName string, fileAliases map[string]string) (imported []string, inlineDefs map[string][]inlineDef, transUses []string, optBindings []optBinding, aliases map[string]string) {
+	b := parseHelperQuoteBody(newHelperSource(strings.Join(lines, "\n")), helperName, fileAliases, make(map[string]bool))
+	imported, optBindings = importNames(b.imports, b.optBindings)
+	return imported, b.inlineDefs, b.transUses, optBindings, b.aliases
+}
+
+func parseUsingBody(text string) (imported []string, inlineDefs map[string][]inlineDef, transUses []string, optBindings []optBinding, aliases map[string]string) {
+	var imports []usingImport
+	imports, inlineDefs, transUses, _, optBindings, aliases, _, _, _ = parseUsingBodyDetailed(text)
+	imported, optBindings = importNames(imports, optBindings)
+	return
+}
+
+func parseUsingBodyDetailed(text string) (imported []usingImport, inlineDefs map[string][]inlineDef, transUses []string, transCalls []UseCall, optBindings []optBinding, aliases map[string]string, derives []string, branchUses []string, optUses []string) {
+	b := newHelperSource(text).parseUsingBodyClause(false, nil)
+	return b.imports, b.inlineDefs, b.transUses, b.transCalls, b.optBindings, b.aliases, b.derives, b.branchUses, b.optUses
+}
+
+func ExtractAliases(text string) map[string]string {
+	return NewTokenizedFile(text).ExtractAliases()
+}
+
+func ExtractAliasesInScope(text string, targetLine int) map[string]string {
+	return NewTokenizedFile(text).ExtractAliasesInScope(targetLine)
+}
+
+func (s *Server) importsFor(tf *TokenizedFile, name string, arity, line, offset int) []scopedImport {
+	imports := s.visibleImports(tf, line, offset).imports
+	return slices.DeleteFunc(imports, func(imp scopedImport) bool { return !imp.filter.Allows(name, arity) })
 }
 
 func TestFindFunctionDefinition(t *testing.T) {
@@ -1146,7 +1179,7 @@ end`
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			line, found := tf.FindFunctionDefinition(tt.functionName)
+			line, found := tf.findDefinitionInModule(tt.functionName, "", false)
 			if found != tt.expectedFound {
 				t.Errorf("found: got %v, want %v", found, tt.expectedFound)
 			}
@@ -1171,18 +1204,18 @@ end`
 
 	tf := NewTokenizedFile(text)
 	for _, name := range []string{"unquote", "unquote_splicing"} {
-		if line, found := tf.FindFunctionDefinition(name); found {
-			t.Errorf("FindFunctionDefinition(%q) returned generated name at line %d", name, line)
+		if line, found := tf.findDefinitionInModule(name, "", false); found {
+			t.Errorf("findDefinitionInModule(%q) returned generated name at line %d", name, line)
 		}
-		if line, found := tf.FindTypeDefinition(name); found {
-			t.Errorf("FindTypeDefinition(%q) returned generated name at line %d", name, line)
+		if line, found := tf.findDefinitionInModule(name, "", true); found {
+			t.Errorf("findDefinitionInModule(%q, preferType) returned generated name at line %d", name, line)
 		}
 	}
 
-	functions := tf.FindBufferFunctions()
+	functions := findBufferFunctionsFromTokens(tf.source, tf.tokens, "")
 	for _, function := range functions {
 		if function.Name == "unquote" || function.Name == "unquote_splicing" {
-			t.Errorf("FindBufferFunctions returned generated declaration: %+v", function)
+			t.Errorf("findBufferFunctionsFromTokens returned generated declaration: %+v", function)
 		}
 	}
 }
@@ -1194,12 +1227,12 @@ func TestFindFunctionDefinition_Guards(t *testing.T) {
 end`
 
 	tf := NewTokenizedFile(text)
-	line, found := tf.FindFunctionDefinition("is_admin")
+	line, found := tf.findDefinitionInModule("is_admin", "", false)
 	if !found || line != 2 {
 		t.Errorf("is_admin: got line %d found %v", line, found)
 	}
 
-	line, found = tf.FindFunctionDefinition("is_active")
+	line, found = tf.findDefinitionInModule("is_active", "", false)
 	if !found || line != 3 {
 		t.Errorf("is_active: got line %d found %v", line, found)
 	}
@@ -1211,7 +1244,7 @@ func TestFindFunctionDefinition_Delegate(t *testing.T) {
 end`
 
 	tf := NewTokenizedFile(text)
-	line, found := tf.FindFunctionDefinition("fetch")
+	line, found := tf.findDefinitionInModule("fetch", "", false)
 	if !found || line != 2 {
 		t.Errorf("fetch: got line %d found %v", line, found)
 	}
@@ -1224,11 +1257,11 @@ func TestFindFunctionDefinition_InlineDo(t *testing.T) {
 end`
 
 	tf := NewTokenizedFile(text)
-	line, found := tf.FindFunctionDefinition("add")
+	line, found := tf.findDefinitionInModule("add", "", false)
 	if !found || line != 2 {
 		t.Errorf("add: got line %d found %v", line, found)
 	}
-	line, found = tf.FindFunctionDefinition("secret")
+	line, found = tf.findDefinitionInModule("secret", "", false)
 	if !found || line != 3 {
 		t.Errorf("secret: got line %d found %v", line, found)
 	}
@@ -1478,49 +1511,15 @@ func TestExtractCompletionContext(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			prefix, afterDot, _ := ExtractCompletionContext(tt.line, tt.col)
-			if prefix != tt.wantPrefix {
-				t.Errorf("prefix: got %q, want %q", prefix, tt.wantPrefix)
+			ctx := NewTokenizedFile(tt.line).CompletionContextAtCursor(0, tt.col)
+			if ctx.Prefix != tt.wantPrefix {
+				t.Errorf("prefix: got %q, want %q", ctx.Prefix, tt.wantPrefix)
 			}
-			if afterDot != tt.wantAfterDot {
-				t.Errorf("afterDot: got %v, want %v", afterDot, tt.wantAfterDot)
+			if ctx.AfterDot != tt.wantAfterDot {
+				t.Errorf("afterDot: got %v, want %v", ctx.AfterDot, tt.wantAfterDot)
 			}
 		})
 	}
-}
-
-func TestExtractUses(t *testing.T) {
-	t.Run("extracts use declarations", func(t *testing.T) {
-		text := "defmodule Foo do\n  use Ecto.Schema\n  use Remote.Ecto.Schema\n  use GenServer\nend"
-		uses := ExtractUses(text)
-		if len(uses) != 3 {
-			t.Fatalf("expected 3 uses, got %d: %v", len(uses), uses)
-		}
-		if uses[0] != "Ecto.Schema" {
-			t.Errorf("uses[0]: got %q, want Ecto.Schema", uses[0])
-		}
-		if uses[1] != "Remote.Ecto.Schema" {
-			t.Errorf("uses[1]: got %q, want Remote.Ecto.Schema", uses[1])
-		}
-		if uses[2] != "GenServer" {
-			t.Errorf("uses[2]: got %q, want GenServer", uses[2])
-		}
-	})
-
-	t.Run("ignores non-use lines", func(t *testing.T) {
-		text := "defmodule Foo do\n  alias MyApp.Repo\n  import Ecto.Query\nend"
-		uses := ExtractUses(text)
-		if len(uses) != 0 {
-			t.Errorf("expected 0 uses, got %d: %v", len(uses), uses)
-		}
-	})
-
-	t.Run("empty text", func(t *testing.T) {
-		uses := ExtractUses("")
-		if len(uses) != 0 {
-			t.Errorf("expected 0 uses, got %d", len(uses))
-		}
-	})
 }
 
 func TestExtractUsingImports(t *testing.T) {
@@ -2484,9 +2483,13 @@ func mapKeys[V any](m map[string][]V) []string {
 }
 
 func TestExtractUsesWithOpts(t *testing.T) {
+	parseUses := func(text string) []UseCall {
+		return (*Server)(nil).moduleLevelUses(NewTokenizedFile(text))
+	}
+
 	t.Run("no opts", func(t *testing.T) {
 		text := "defmodule Foo do\n  use Remote.Mox\nend"
-		calls := ExtractUsesWithOpts(text, nil)
+		calls := parseUses(text)
 		if len(calls) != 1 || calls[0].Module != "Remote.Mox" {
 			t.Errorf("expected [Remote.Mox], got %v", calls)
 		}
@@ -2497,7 +2500,7 @@ func TestExtractUsesWithOpts(t *testing.T) {
 
 	t.Run("with module opt", func(t *testing.T) {
 		text := "defmodule Foo do\n  use Remote.Mox, mod: Hammox\nend"
-		calls := ExtractUsesWithOpts(text, nil)
+		calls := parseUses(text)
 		if len(calls) != 1 {
 			t.Fatalf("expected 1 use call, got %d", len(calls))
 		}
@@ -2508,7 +2511,7 @@ func TestExtractUsesWithOpts(t *testing.T) {
 
 	t.Run("multiple opts", func(t *testing.T) {
 		text := "defmodule Foo do\n  use MyLib, mod: Hammox, repo: MyRepo\nend"
-		calls := ExtractUsesWithOpts(text, nil)
+		calls := parseUses(text)
 		if len(calls) != 1 {
 			t.Fatalf("expected 1 use call, got %d", len(calls))
 		}
@@ -2521,9 +2524,8 @@ func TestExtractUsesWithOpts(t *testing.T) {
 	})
 
 	t.Run("aliases resolved for module opts", func(t *testing.T) {
-		aliases := map[string]string{"Hammox": "MyApp.Hammox"}
-		text := "defmodule Foo do\n  use Remote.Mox, mod: Hammox\nend"
-		calls := ExtractUsesWithOpts(text, aliases)
+		text := "defmodule Foo do\n  alias MyApp.Hammox\n  use Remote.Mox, mod: Hammox\nend"
+		calls := parseUses(text)
 		if calls[0].Opts["mod"] != "MyApp.Hammox" {
 			t.Errorf("alias not resolved: got %q", calls[0].Opts["mod"])
 		}
@@ -2531,7 +2533,7 @@ func TestExtractUsesWithOpts(t *testing.T) {
 
 	t.Run("multiline opts", func(t *testing.T) {
 		text := "defmodule Foo do\n  use Tool,\n    name: \"mock\",\n    controller: CompanyController,\n    action: :show\nend"
-		calls := ExtractUsesWithOpts(text, nil)
+		calls := parseUses(text)
 		if len(calls) != 1 {
 			t.Fatalf("expected 1 use call, got %d", len(calls))
 		}
@@ -2545,7 +2547,7 @@ func TestExtractUsesWithOpts(t *testing.T) {
 
 	t.Run("multiline opts with module values", func(t *testing.T) {
 		text := "defmodule Foo do\n  use Remote.Mox,\n    mod: Hammox,\n    repo: MyRepo\nend"
-		calls := ExtractUsesWithOpts(text, nil)
+		calls := parseUses(text)
 		if len(calls) != 1 {
 			t.Fatalf("expected 1 use call, got %d", len(calls))
 		}
@@ -2567,7 +2569,7 @@ func TestExtractUsesWithOpts(t *testing.T) {
 		{name: "tuple dispatch atom", use: "{:controller, []}", want: "controller"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			calls := ExtractUsesWithOpts("defmodule Foo do\n  use MyAppWeb, "+tt.use+"\nend", nil)
+			calls := parseUses("defmodule Foo do\n  use MyAppWeb, " + tt.use + "\nend")
 			if len(calls) != 1 || calls[0].dispatchAtom() != tt.want {
 				t.Fatalf("dispatch atom: want %q, got %#v", tt.want, calls)
 			}
@@ -2602,7 +2604,8 @@ func TestFindBufferFunctions(t *testing.T) {
   end
 end`
 
-	results := FindBufferFunctions(text)
+	tf := NewTokenizedFile(text)
+	results := findBufferFunctionsFromTokens(tf.source, tf.tokens, "")
 
 	t.Run("deduplicates same name and arity", func(t *testing.T) {
 		// public_one/1 and public_one/2 are different, so both should appear
@@ -2635,7 +2638,7 @@ end`
 	})
 
 	t.Run("empty buffer", func(t *testing.T) {
-		results := FindBufferFunctions("")
+		results := findBufferFunctionsFromTokens(nil, nil, "")
 		if len(results) != 0 {
 			t.Errorf("expected 0 results for empty buffer, got %d", len(results))
 		}
@@ -3364,7 +3367,7 @@ func TestExtractUsesWithOpts_StringContent(t *testing.T) {
     y = "name: mock"
   end
 end`
-	calls := ExtractUsesWithOpts(text, nil)
+	calls := (*Server)(nil).moduleLevelUses(NewTokenizedFile(text))
 	for _, c := range calls {
 		if c.Module == "Tool" {
 			t.Error("should not extract use from string content")
@@ -3373,14 +3376,14 @@ end`
 }
 
 func TestExtractAliasBlockParent_NotConfusedByMapBraces(t *testing.T) {
-	lines := strings.Split(`defmodule MyApp.Foo do
+	text := `defmodule MyApp.Foo do
   def bar do
     map = %{
       key: "value"
     }
   end
-end`, "\n")
-	_, inBlock := ExtractAliasBlockParent(lines, 3)
+end`
+	_, inBlock := NewTokenizedFile(text).ExtractAliasBlockParent(3)
 	if inBlock {
 		t.Error("map literal brace should not be detected as alias block")
 	}
@@ -3664,7 +3667,7 @@ end`
 				t.Errorf("line %d got %q, want %q", line+1, got, want)
 			}
 		}
-		imports := (&Server{}).importsFor(tf, "decorate", 1, 12, tf.lineStarts[12], tf.ExtractAliasesInScope(12))
+		imports := (&Server{}).importsFor(tf, "decorate", 1, 12, tf.lineStarts[12])
 		if len(imports) != 1 || imports[0].module != "SharedLib.One" {
 			t.Errorf("imports %v", imports)
 		}
@@ -3688,7 +3691,7 @@ end`
 			if line == 7 {
 				offset = strings.Index(src, "valid(n)")
 			}
-			got := (&Server{}).importsFor(tf, "valid", 1, line, offset, nil)
+			got := (&Server{}).importsFor(tf, "valid", 1, line, offset)
 			if line == 6 && len(got) != 0 || line != 6 && (len(got) != 1 || got[0].module != "SharedLib.Tools") {
 				t.Errorf("line %d: %v", line+1, got)
 			}
@@ -3712,7 +3715,7 @@ end`
 			{6, 1, []string{"SharedLib.Base"}}, {6, 2, nil},
 		} {
 			var got []string
-			for _, imp := range (&Server{}).importsFor(tf, "valid", tc.arity, tc.line, tf.lineStarts[tc.line], nil) {
+			for _, imp := range (&Server{}).importsFor(tf, "valid", tc.arity, tc.line, tf.lineStarts[tc.line]) {
 				got = append(got, imp.module)
 			}
 			if !slices.Equal(got, tc.want) {
@@ -3987,7 +3990,7 @@ func TestDepthTrackingConsistency(t *testing.T) {
 				t.Errorf("rename scope = %q, want %q", got, want)
 			}
 
-			_ = scopedImports(source, tokens, 0)
+			_ = scopedImports(source, tokens, 0, nil)
 
 			// ExtractAliasesInScope
 			_ = ExtractAliasesInScope(tc.text, tc.line)

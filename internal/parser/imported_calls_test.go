@@ -455,3 +455,102 @@ end
 		t.Fatalf("tuple import sites: %v", got)
 	}
 }
+
+func TestImportedCallsInAttributesAndStructs(t *testing.T) {
+	const src = `defmodule MyApp.Worker do
+  import SharedLib.Config
+  @type default_limit() :: integer()
+  @spec check(default_limit()) :: default_limit()
+  @limit default_limit(5)
+  defstruct limit: default_limit(2)
+  def check(x), do: x + @limit
+end
+`
+	_, refs, err := ParseText("worker.ex", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range refs {
+		if r.Function == "default_limit" {
+			got = append(got, fmt.Sprintf("%s/%d@%d:%s", r.Module, r.Arity, r.Line, r.Kind))
+		}
+	}
+	if fmt.Sprint(got) != "[SharedLib.Config/1@5:bare SharedLib.Config/1@6:bare]" {
+		t.Fatalf("attr/struct imported calls = %v", got)
+	}
+}
+
+func TestIsHeadNameTypeDeclarations(t *testing.T) {
+	const src = `defmodule MyApp.Worker do
+  @type status() :: :ok
+  @typep internal() :: :ok
+  @opaque token() :: binary()
+end
+`
+	raw := []byte(src)
+	toks := TokenizeFull(raw).Tokens
+	for _, name := range []string{"status", "internal", "token"} {
+		found := false
+		for i, tok := range toks {
+			if tok.Kind == TokIdent && TokenText(raw, tok) == name {
+				found = true
+				if !IsHeadName(toks, i) {
+					t.Errorf("IsHeadName(%s) = false, want true", name)
+				}
+				if _, call := BareCall(raw, toks, i, true); call {
+					t.Errorf("BareCall(%s) = true on type head, want false", name)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("missing token %s", name)
+		}
+	}
+}
+
+func TestInterpTriviaUnquoteSelfModuleAndElixirPrefix(t *testing.T) {
+	const src = `defmodule MyApp.User do
+  defstruct email: "a@b.com"
+  def email(), do: "fn"
+end
+defmodule SharedLib.One do
+  def decorate(x), do: x
+end
+defmodule SharedLib.Base do
+  import SharedLib.One
+  alias MyApp.User, as: SharedLib
+  def build(mod), do: Kernel.struct!(mod)
+  def helper(x), do: x
+  def render(u) do
+    a = "#{build(User).email} #{%User{}.email} #{1..2 |> decorate()}"
+    b = Elixir.SharedLib.One.decorate(u)
+    {a, b}
+  end
+  defmacro __using__(_) do
+    quote do
+      def val(), do: {unquote(__MODULE__.helper(1)), "#{unquote(__MODULE__.helper(2))}", __MODULE__.caller_only(3)}
+    end
+  end
+end
+`
+	_, refs, err := ParseText("worker.ex", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	for _, r := range refs {
+		if r.Function != "" {
+			calls = append(calls, fmt.Sprintf("%s.%s/%d@%d:%s", r.Module, r.Function, r.Arity, r.Line, r.Kind))
+		}
+	}
+	want := []string{
+		"Kernel.struct!/1@11:call",
+		"SharedLib.One.decorate/1@14:bare",
+		"SharedLib.One.decorate/1@15:call",
+		"SharedLib.Base.helper/1@20:call",
+	}
+	if fmt.Sprint(calls) != fmt.Sprint(want) {
+		t.Fatalf("got calls %v, want %v", calls, want)
+	}
+}

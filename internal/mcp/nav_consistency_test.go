@@ -330,3 +330,17 @@ end
 	wantContains(t, out, "MyApp.Flow.ready - defined at lib/my_app/guards.ex:10; called at line 12", "SharedLib.Two.valid - defined at lib/my_app/guards.ex:5; called at line 13")
 	wantNotContains(t, out, "SharedLib.One.valid")
 }
+
+func TestReferencesTool_SharedLineSameCallerDedupe(t *testing.T) {
+	e := setupUseChainProject(t)
+	e.indexFile("lib/my_app/shared_line.ex", `defmodule SharedLib.One do
+  def decorate(x), do: {:one, x}
+end
+defmodule MyApp.Flow do
+  def multi(0), do: SharedLib.One.decorate(0); def multi(x), do: SharedLib.One.decorate(x)
+end
+`)
+	out := e.callTool("dexter_references", map[string]any{"module": "SharedLib.One", "function": "decorate"})
+	wantContains(t, out, "[in MyApp.Flow.multi/1]")
+	wantNotContains(t, out, "MyApp.Flow.multi/1, MyApp.Flow.multi/1")
+}

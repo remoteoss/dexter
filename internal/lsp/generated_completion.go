@@ -823,21 +823,17 @@ func (s *Server) generatedSignature(functions []beam.Function, module string, ar
 // in indexing.
 func (s *Server) prewarmGeneratedFunctions(path, text string) {
 	tf := NewTokenizedFile(text)
-	aliases := tf.ExtractAliases()
-	// This uses the existing usingCache-backed chain resolver. Besides aliases
-	// injected by `use`, it ensures opening a document and later lookup/completion
-	// do not independently walk the same __using__ chain.
-	s.mergeAliasesFromUseTokenized(tf, aliases)
+	// Walk aliases, imports, and uses together in one lexical pass so opening
+	// a document warms the shared __using__ cache alongside compiled modules.
+	var directives []scopedImport
+	aliases := readBindings(tf.source, tf.tokens, -1, -1, false, &directives, s)
 
-	modules := make(map[string]bool, len(aliases)+8)
+	modules := make(map[string]bool, len(aliases)+len(directives)+4)
 	for _, module := range aliases {
 		modules[module] = true
 	}
-	for _, module := range tf.ExtractImports() {
-		modules[resolveModule(module, aliases)] = true
-	}
-	for _, useCall := range tf.ExtractUsesWithOpts(aliases) {
-		modules[useCall.Module] = true
+	for _, d := range directives {
+		modules[d.module] = true
 	}
 	if currentModules, err := s.store.LookupModulesInFile(path); err == nil {
 		for _, module := range currentModules {

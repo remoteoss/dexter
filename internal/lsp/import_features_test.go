@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -666,4 +668,878 @@ end
 		}
 	}
 	checkElixir(t, src+"1 = MyApp.Worker.run()\n:zero = MyApp.Worker.empty()\n{:export, 1} = MyApp.Worker.other()\n")
+}
+
+func TestImportBindingCaseTemplate(t *testing.T) {
+	const factory = `defmodule SharedLib.Factory do
+  def build_item(name), do: {:item, name}
+end
+defmodule SharedLib.Other do
+  def build_item(name), do: {:other, name}
+end
+`
+	const connCase = `defmodule MyAppWeb.ConnCase do
+  use ExUnit.CaseTemplate
+  using do
+    quote do
+      import SharedLib.Factory
+    end
+  end
+end
+`
+	const testSrc = `defmodule MyAppWeb.ItemControllerTest do
+  use MyAppWeb.ConnCase
+  def sample(), do: build_item("a")
+  def other(), do: SharedLib.Other.build_item("b")
+end
+`
+	combined := factory + connCase + testSrc
+	const checks = "\n{:item, \"a\"} = MyAppWeb.ItemControllerTest.sample()\n{:other, \"b\"} = MyAppWeb.ItemControllerTest.other()\n"
+	renamedFactory := checkNavigation(t, combined, "build_item", []int{2, 17})
+	renamedOther := checkNavigation(t, combined, "build_item", []int{5, 18})
+	checkElixir(t, "ExUnit.start()\n"+combined+checks)
+	checkElixir(t, "ExUnit.start()\n"+renamedFactory+checks)
+	checkElixir(t, "ExUnit.start()\n"+renamedOther+checks)
+
+	// Also verify cross-file rename starting from the test consumer file.
+	f1 := bbFile{"test/support/factory.ex", factory}
+	f2 := bbFile{"test/support/conn_case.ex", connCase}
+	f3 := bbFile{"test/item_controller_test.exs", testSrc}
+	s, cleanup := bbServer(t, f1, f2, f3)
+	defer cleanup()
+	bbOpen(t, s, f1)
+	doc3 := bbOpen(t, s, f3)
+	l, c := position(t, testSrc, `build_item("a")`, "build_item")
+	if refs := bbLines(referencesAt(t, s, doc3, l, c), s.projectRoot); !slices.Equal(refs, []string{"test/item_controller_test.exs:3"}) {
+		t.Fatalf("cross-file CaseTemplate references = %v", refs)
+	}
+	edit := renameAt(t, s, doc3, l, c, "create_item")
+	if edit == nil {
+		t.Fatal("nil rename edit")
+	}
+	gotFactory := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, f1.rel), factory)
+	gotTest := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, f3.rel), testSrc)
+	if gotFactory != strings.Replace(factory, "build_item", "create_item", 1) {
+		t.Errorf("unexpected factory edits:\n%s", gotFactory)
+	}
+	if gotTest != strings.Replace(testSrc, "build_item", "create_item", 1) {
+		t.Errorf("unexpected test edits:\n%s", gotTest)
+	}
+}
+
+func TestImportBindingInjectedAliases(t *testing.T) {
+	t.Run("chained_use_and_opts", func(t *testing.T) {
+		const src = `defmodule SharedLib.One do
+  def decorate(x), do: {:one, x}
+end
+defmodule SharedLib.Two do
+  def decorate(x), do: {:two, x}
+end
+defmodule SharedLib.SubBase do
+  defmacro __using__(_) do
+    quote do
+      import SharedLib.One
+    end
+  end
+end
+defmodule SharedLib.OptBase do
+  defmacro __using__(opts) do
+    mod = Keyword.get(opts, :mod)
+    quote do
+      import unquote(mod)
+    end
+  end
+end
+defmodule SharedLib.Root do
+  defmacro __using__(_) do
+    quote do
+      alias SharedLib.SubBase
+      alias SharedLib.One, as: Tools
+    end
+  end
+end
+defmodule MyApp.First do
+  use SharedLib.Root
+  use SubBase
+  def run(), do: decorate(1)
+end
+defmodule MyApp.Second do
+  use SharedLib.Root
+  use SharedLib.OptBase, mod: Tools
+  def run(), do: decorate(2)
+  def other(), do: SharedLib.Two.decorate(3)
+end
+`
+		const checks = "\n{:one, 1} = MyApp.First.run()\n{:one, 2} = MyApp.Second.run()\n{:two, 3} = MyApp.Second.other()\n"
+		s, cleanup := bbServer(t, bbFile{"lib/worker.ex", src})
+		defer cleanup()
+		for _, mod := range []string{"MyApp.First", "MyApp.Second"} {
+			if out, err := s.CalleesOf(mod, "run"); err != nil || len(out) != 1 || out[0].Module != "SharedLib.One" {
+				t.Errorf("%s.run outgoing = %+v, %v", mod, out, err)
+			}
+		}
+		one := checkNavigation(t, src, "decorate", []int{2, 33, 38})
+		two := checkNavigation(t, src, "decorate", []int{5, 39})
+		t.Run("aliased_option_provider", func(t *testing.T) {
+			both := strings.Replace(src, "alias SharedLib.SubBase", "alias SharedLib.SubBase\n      alias SharedLib.OptBase", 1)
+			both = strings.Replace(both, "use SharedLib.OptBase,", "use OptBase,", 1)
+			renamed := checkNavigation(t, both, "decorate", []int{2, 34, 39})
+			checkElixir(t, both+checks)
+			checkElixir(t, renamed+checks)
+		})
+		checkElixir(t, src+checks)
+		checkElixir(t, one+checks)
+		checkElixir(t, two+checks)
+	})
+
+	t.Run("use_alias_precedence", func(t *testing.T) {
+		const src = `defmodule SharedLib.One do
+  def decorate(first), do: {:one, first}
+end
+defmodule SharedLib.Two do
+  def decorate(second), do: {:two, second}
+end
+defmodule SharedLib.BaseOne do
+  defmacro __using__(_) do
+    quote do
+      alias SharedLib.One, as: Tools
+    end
+  end
+end
+defmodule SharedLib.BaseTwo do
+  defmacro __using__(_) do
+    quote do
+      alias SharedLib.Two, as: Tools
+    end
+  end
+end
+defmodule MyApp.Worker do
+  use SharedLib.BaseOne
+  use SharedLib.BaseTwo
+  import Tools, only: [decorate: 1]
+  def first(), do: decorate(1)
+  def remote(), do: Tools.decorate(3); def other(), do: SharedLib.One.decorate(4)
+  alias SharedLib.One, as: Tools
+  def second(), do: Tools.decorate(2)
+end
+`
+		const checks = "\n{:two, 1} = MyApp.Worker.first()\n{:one, 2} = MyApp.Worker.second()\n{:two, 3} = MyApp.Worker.remote()\n{:one, 4} = MyApp.Worker.other()\n"
+		f := bbFile{"lib/worker.ex", src}
+		s, cleanup := bbServer(t, f)
+		defer cleanup()
+		uri := bbOpen(t, s, f)
+		for marker, param := range map[string]string{"Tools.decorate(3)": "second", "Tools.decorate(2)": "first"} {
+			l, c := position(t, src, marker, "decorate")
+			var snippets []string
+			for _, item := range completionAt(t, s, uri, l, c+5) {
+				if item.Label == "decorate/1" {
+					snippets = append(snippets, item.InsertText)
+				}
+			}
+			if !slices.Equal(snippets, []string{"decorate(${1:" + param + "})$0"}) {
+				t.Errorf("%s completions = %v, want parameter %s", marker, snippets, param)
+			}
+		}
+		t.Run("hierarchy", func(t *testing.T) {
+			checkHierarchyAgainstElixir(t, src, checks, nil, "SharedLib.One.decorate/1", "SharedLib.Two.decorate/1")
+		})
+		two := checkNavigation(t, src, "decorate", []int{5, 24, 25, 26})
+		one := checkNavigationSites(t, src, "decorate", navigationSites{lines: []int{2, 26, 28}, lastOnLines: []int{26}})
+		checkElixir(t, two+checks)
+		checkElixir(t, one+checks)
+	})
+}
+
+func TestImportBindingQuotedThroughInjectedAlias(t *testing.T) {
+	base := bbFile{"lib/base.ex", `defmodule SharedLib.Base do
+  def decorate(x), do: {:export, x}
+  defmacro __using__(_) do
+    quote do
+      def decorate(x), do: {:local, x}
+    end
+  end
+end
+defmodule SharedLib.Root do
+  defmacro __using__(_) do
+    quote do
+      alias SharedLib.Base
+    end
+  end
+end
+defmodule SharedLib.Other do
+  def decorate(x), do: {:other, x}
+end
+`}
+	worker := bbFile{"lib/worker.ex", `defmodule MyApp.Worker do
+  use SharedLib.Root
+  def early(), do: decorate(1)
+  use Base
+  def late(), do: decorate(2)
+  def export(), do: SharedLib.Base.decorate(3)
+  alias SharedLib.Other, as: Base
+  def other(), do: Base.decorate(4)
+end
+`}
+	s, cleanup := bbServer(t, base, worker)
+	defer cleanup()
+	doc := bbOpen(t, s, worker)
+	for _, tc := range []struct {
+		fn, call string
+		line     int
+		refs     []string
+	}{
+		{"early", "decorate(1)", 5, []string{"lib/worker.ex:3", "lib/worker.ex:5"}},
+		{"late", "decorate(2)", 5, []string{"lib/worker.ex:3", "lib/worker.ex:5"}},
+		{"export", "decorate(3)", 2, []string{"lib/worker.ex:6"}},
+		{"other", "decorate(4)", 17, []string{"lib/worker.ex:8"}},
+	} {
+		l, c := position(t, worker.src, tc.call, "decorate")
+		if defs := bbLines(definitionAt(t, s, doc, l, c+2), s.projectRoot); !slices.Equal(defs, []string{fmt.Sprintf("lib/base.ex:%d", tc.line)}) {
+			t.Errorf("%s definition = %v, want line %d", tc.fn, defs, tc.line)
+		}
+		if got := bbLines(referencesAt(t, s, doc, l, c), s.projectRoot); !slices.Equal(got, tc.refs) {
+			t.Errorf("%s refs = %v, want %v", tc.fn, got, tc.refs)
+		}
+		out, err := s.CalleesOf("MyApp.Worker", tc.fn)
+		if err != nil || len(out) != 1 || out[0].Line != tc.line {
+			t.Errorf("%s outgoing = %v, %v, want line %d", tc.fn, out, err, tc.line)
+		}
+		if tc.line == 5 && prepareRenameAt(t, s, doc, l, c) != nil {
+			t.Errorf("%s offered an unsafe rename of a quoted function", tc.fn)
+		}
+	}
+	checkElixir(t, base.src+worker.src+`{:local, 1} = MyApp.Worker.early()
+{:local, 2} = MyApp.Worker.late()
+{:export, 3} = MyApp.Worker.export()
+{:other, 4} = MyApp.Worker.other()
+`)
+}
+
+func TestImportBindingQuotedStringInterpUnquote(t *testing.T) {
+	const src = `defmodule SharedLib.Base do
+  def decorate(x), do: "v#{x}"
+  defmacro __using__(_) do
+    quote do
+      import unquote(__MODULE__), only: []
+      def decorate(x), do: {:local, x}
+      def info(), do: {"#{unquote(decorate(3))}", decorate(2)}
+    end
+  end
+end
+defmodule MyApp.Worker do
+  use SharedLib.Base
+  def other(), do: SharedLib.Base.decorate(4)
+end
+`
+	const checks = "\n{\"v3\", {:local, 2}} = MyApp.Worker.info()\n\"v4\" = MyApp.Worker.other()\n"
+	renamed := checkNavigationSites(t, src, "decorate", navigationSites{lines: []int{2, 7, 13}})
+	checkElixir(t, src+checks)
+	checkElixir(t, renamed+checks)
+}
+
+func TestImportBindingInjectedAliasExclusionRefs(t *testing.T) {
+	const base = `defmodule SharedLib.One do
+  def decorate(x), do: {:one, x}
+end
+defmodule SharedLib.Two do
+  def decorate(x), do: {:two, x}
+end
+defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      alias SharedLib.One, as: Tools
+      import SharedLib.One
+    end
+  end
+end
+`
+	const worker = `defmodule MyApp.Worker do
+  use SharedLib.Base
+  import Tools, only: []
+  import SharedLib.Two
+  def run(), do: decorate(1)
+end
+`
+	checkElixir(t, base+worker+"{:two, 1} = MyApp.Worker.run()\n")
+	fb := bbFile{"lib/base.ex", base}
+	fw := bbFile{"lib/worker.ex", worker}
+	s, cleanup := bbServer(t, fb, fw)
+	defer cleanup()
+	docBase := bbOpen(t, s, fb)
+	l, c := position(t, base, "def decorate(x), do: {:one, x}", "decorate")
+	if refs := bbLines(referencesAt(t, s, docBase, l, c), s.projectRoot); len(refs) != 0 {
+		t.Fatalf("SharedLib.One.decorate references = %v, want none", refs)
+	}
+	in, err := s.IncomingCalls(context.Background(), &protocol.CallHierarchyIncomingCallsParams{
+		Item: protocol.CallHierarchyItem{Data: map[string]string{"module": "SharedLib.One", "function": "decorate", "arity": "1"}},
+	})
+	if err != nil || len(in) != 0 {
+		t.Fatalf("SharedLib.One.decorate incoming = %v, %v, want none", in, err)
+	}
+}
+
+func TestImportBindingQuotedDefaultsAndTypespecs(t *testing.T) {
+	const base = `defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      def decorate(x, tag \\ :ok), do: {tag, x}
+      def status(), do: :ok
+    end
+  end
+end
+`
+	const worker = `defmodule MyApp.Worker do
+  use SharedLib.Base
+  @type status() :: :ok | :error
+  @spec check(status()) :: status()
+  def check(_), do: status()
+  def one(), do: decorate(1)
+  def two(), do: decorate(2, :custom)
+end
+`
+	checkElixir(t, base+worker+":ok = MyApp.Worker.check(:ok)\n{:ok, 1} = MyApp.Worker.one()\n{:custom, 2} = MyApp.Worker.two()\n")
+	fb := bbFile{"lib/base.ex", base}
+	fw := bbFile{"lib/worker.ex", worker}
+	s, cleanup := bbServer(t, fb, fw)
+	defer cleanup()
+	docB := bbOpen(t, s, fb)
+	docW := bbOpen(t, s, fw)
+
+	for _, cursor := range []struct {
+		doc  string
+		src  string
+		text string
+	}{
+		{docB, base, "def decorate"},
+		{docW, worker, "decorate(1)"},
+		{docW, worker, "decorate(2, :custom)"},
+	} {
+		l, c := position(t, cursor.src, cursor.text, "decorate")
+		got := bbLines(referencesAt(t, s, cursor.doc, l, c), s.projectRoot)
+		if !slices.Equal(got, []string{"lib/worker.ex:6", "lib/worker.ex:7"}) {
+			t.Errorf("from %q: quoted default refs = %v, want [lib/worker.ex:6 lib/worker.ex:7]", cursor.text, got)
+		}
+	}
+
+	ls, cs := position(t, base, "def status", "status")
+	if got := bbLines(referencesAt(t, s, docB, ls, cs), s.projectRoot); !slices.Equal(got, []string{"lib/worker.ex:5"}) {
+		t.Errorf("quoted status refs = %v, want only [lib/worker.ex:5]", got)
+	}
+}
+
+func TestImportBindingQuoteAliasOrderAndTransitiveExpansion(t *testing.T) {
+	t.Run("later_transitive_use_overrides_earlier_quote_alias", func(t *testing.T) {
+		fOne := bbFile{"lib/one.ex", "defmodule SharedLib.One do\n  def decorate(x), do: {:one, x}\nend\n"}
+		fTwo := bbFile{"lib/two.ex", "defmodule SharedLib.Two do\n  def decorate(x), do: {:two, x}\nend\n"}
+		fInner := bbFile{"lib/inner.ex", "defmodule SharedLib.Inner do\n  defmacro __using__(_) do\n    quote do\n      alias(SharedLib.Two, as: Tools)\n    end\n  end\nend\n"}
+		fOuter := bbFile{"lib/outer.ex", "defmodule SharedLib.Outer do\n  defmacro __using__(_) do\n    quote do\n      alias SharedLib.One, as: Tools\n      use SharedLib.Inner\n    end\n  end\nend\n"}
+		fWorker := bbFile{"lib/worker.ex", "defmodule MyApp.Worker do\n  use SharedLib.Outer\n  def run(), do: Tools.decorate(1)\nend\n"}
+		checkElixir(t, fOne.src+fTwo.src+fInner.src+fOuter.src+fWorker.src+"{:two, 1} = MyApp.Worker.run()\n")
+		s, cleanup := bbServer(t, fOne, fTwo, fInner, fOuter, fWorker)
+		defer cleanup()
+		doc := bbOpen(t, s, fWorker)
+		l, c := position(t, fWorker.src, "Tools.decorate(1)", "decorate")
+		if got := bbLines(definitionAt(t, s, doc, l, c), s.projectRoot); !slices.Equal(got, []string{"lib/two.ex:2"}) {
+			t.Errorf("definition = %v, want [lib/two.ex:2]", got)
+		}
+		if out, err := s.CalleesOf("MyApp.Worker", "run"); err != nil || len(out) != 1 || out[0].Module != "SharedLib.Two" {
+			t.Errorf("outgoing = %+v, %v, want SharedLib.Two", out, err)
+		}
+	})
+
+	t.Run("outer_quote_alias_after_transitive_use_overrides_inner_alias", func(t *testing.T) {
+		fOne := bbFile{"lib/one.ex", "defmodule SharedLib.One do\n  def decorate(x), do: {:one, x}\nend\n"}
+		fTwo := bbFile{"lib/two.ex", "defmodule SharedLib.Two do\n  def decorate(x), do: {:two, x}\nend\n"}
+		fInner := bbFile{"lib/inner.ex", "defmodule SharedLib.Inner do\n  defmacro __using__(_) do\n    quote do\n      alias SharedLib.One, as: Tools\n    end\n  end\nend\n"}
+		fOuter := bbFile{"lib/outer.ex", "defmodule SharedLib.Outer do\n  defmacro __using__(_) do\n    quote do\n      use SharedLib.Inner\n      alias(SharedLib.Two, as: Tools)\n    end\n  end\nend\n"}
+		fWorker := bbFile{"lib/worker.ex", "defmodule MyApp.Worker do\n  use SharedLib.Outer\n  import Tools\n  def run(), do: decorate(1)\nend\n"}
+		checkElixir(t, fOne.src+fTwo.src+fInner.src+fOuter.src+fWorker.src+"{:two, 1} = MyApp.Worker.run()\n")
+		s, cleanup := bbServer(t, fOne, fTwo, fInner, fOuter, fWorker)
+		defer cleanup()
+		doc := bbOpen(t, s, fWorker)
+		l, c := position(t, fWorker.src, "decorate(1)", "decorate")
+		if got := bbLines(definitionAt(t, s, doc, l, c), s.projectRoot); !slices.Equal(got, []string{"lib/two.ex:2"}) {
+			t.Errorf("definition = %v, want [lib/two.ex:2]", got)
+		}
+	})
+}
+
+func TestImportBindingUsingAboveExportSkipsQuoteDefs(t *testing.T) {
+	const src = `defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      import unquote(__MODULE__), only: []
+      def decorate(quoted_param), do: {:local, quoted_param}
+      def quoted_only(x), do: x
+      def info(), do: {"#{unquote(decorate(3))}", decorate(2)}
+    end
+  end
+  def decorate(export_param), do: "v#{export_param}"
+  def caller(), do: decorate(1)
+end
+defmodule MyApp.Worker do
+  use SharedLib.Base
+  def other(), do: SharedLib.Base.decorate(4)
+end
+`
+	const checks = "\n{\"v3\", {:local, 2}} = MyApp.Worker.info()\n\"v1\" = SharedLib.Base.caller()\n\"v4\" = MyApp.Worker.other()\n"
+	f := bbFile{"lib/base.ex", src}
+	s, cleanup := bbServer(t, f)
+	defer cleanup()
+	doc := bbOpen(t, s, f)
+	for _, marker := range []string{"def caller(), do: decorate(1)", "unquote(decorate(3))"} {
+		l, c := position(t, src, marker, "decorate")
+		if got := bbLines(definitionAt(t, s, doc, l, c), s.projectRoot); !slices.Equal(got, []string{"lib/base.ex:10"}) {
+			t.Errorf("%s definition = %v, want [lib/base.ex:10]", marker, got)
+		}
+		sig, err := s.SignatureHelp(context.Background(), &protocol.SignatureHelpParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(doc)},
+				Position:     protocol.Position{Line: l, Character: c + uint32(len("decorate("))},
+			},
+		})
+		if err != nil || sig == nil || len(sig.Signatures) == 0 || sig.Signatures[0].Label != "decorate(export_param)" {
+			t.Errorf("%s signature = %+v, %v, want decorate(export_param)", marker, sig, err)
+		}
+	}
+	lc, cc := position(t, src, "def caller(), do: decorate(1)", "decorate")
+	for _, item := range completionAt(t, s, doc, lc, cc+3) {
+		if item.Label == "quoted_only" || item.Label == "quoted_only/1" {
+			t.Errorf("leaked quote-only completion into defining module: %+v", item)
+		}
+		if (item.Label == "decorate" || item.Label == "decorate/1") && strings.Contains(item.InsertText, "quoted_param") {
+			t.Errorf("leaked quote parameter into defining module completion: %+v", item)
+		}
+	}
+	renamed := checkNavigation(t, src, "decorate", []int{10, 7, 11, 15})
+	checkElixir(t, src+checks)
+	checkElixir(t, renamed+checks)
+}
+
+func TestImportBindingUnquoteSelfModuleCallInQuote(t *testing.T) {
+	const clean = `defmodule SharedLib.Other do
+  def helper(x), do: {:other, x}
+end
+defmodule SharedLib.Base do
+  def helper(x), do: "h#{x}"
+  defmacro __using__(_) do
+    quote do
+      def val1(), do: unquote(__MODULE__.helper(1))
+      def val2(), do: "#{unquote(__MODULE__.helper(2))}"
+    end
+  end
+end
+defmodule MyApp.Worker do
+  use SharedLib.Base
+  def other(), do: SharedLib.Other.helper(3)
+end
+`
+	const checks = "\n\"h1\" = MyApp.Worker.val1()\n\"h2\" = MyApp.Worker.val2()\n{:other, 3} = MyApp.Worker.other()\n"
+	renamedBase := checkNavigation(t, clean, "helper", []int{5, 8, 9})
+	renamedOther := checkNavigation(t, clean, "helper", []int{2, 15})
+	checkElixir(t, clean+checks)
+	checkElixir(t, renamedBase+checks)
+	checkElixir(t, renamedOther+checks)
+}
+
+func TestImportBindingQualifiedQuotedCallsUnified(t *testing.T) {
+	fBase := bbFile{"lib/base.ex", `defmodule SharedLib.SubBase do
+  defmacro __using__(_) do
+    quote do
+      def decorate(x), do: {:local, x}
+    end
+  end
+end
+defmodule SharedLib.Root do
+  defmacro __using__(_) do
+    quote do
+      alias SharedLib.SubBase
+    end
+  end
+end
+`}
+	fWorker := bbFile{"lib/worker.ex", `defmodule MyApp.First do
+  use SharedLib.Root
+  use SubBase
+  def local_call(), do: decorate(1)
+  def self_call(), do: __MODULE__.decorate(2)
+end
+`}
+	fCaller := bbFile{"lib/caller.ex", `defmodule MyApp.Caller do
+  def ext_call(), do: MyApp.First.decorate(3)
+  def future(), do: MyApp.First.not_yet_defined(4)
+end
+`}
+	checkElixir(t, fBase.src+fWorker.src+fCaller.src+`{:local, 1} = MyApp.First.local_call()
+{:local, 2} = MyApp.First.self_call()
+{:local, 3} = MyApp.Caller.ext_call()
+`)
+	s, cleanup := bbServer(t, fBase, fWorker, fCaller)
+	defer cleanup()
+	docB := bbOpen(t, s, fBase)
+	docW := bbOpen(t, s, fWorker)
+	docC := bbOpen(t, s, fCaller)
+
+	if members := s.ModuleMembers("MyApp.First"); len(members) != 1 || members[0].Name != "decorate" {
+		t.Errorf("ModuleMembers(MyApp.First) = %+v, want [decorate/1]", members)
+	}
+	if out, err := s.CalleesOf("MyApp.Caller", "ext_call"); err != nil || len(out) != 1 || out[0].Line != 4 {
+		t.Errorf("CalleesOf(MyApp.Caller.ext_call) = %+v, %v, want lib/base.ex:4", out, err)
+	}
+
+	wantRefs := []string{"lib/caller.ex:2", "lib/worker.ex:4", "lib/worker.ex:5"}
+	for _, cursor := range []struct {
+		doc, src, marker string
+	}{
+		{docB, fBase.src, "def decorate(x)"},
+		{docW, fWorker.src, "decorate(1)"},
+		{docW, fWorker.src, "__MODULE__.decorate(2)"},
+		{docC, fCaller.src, "MyApp.First.decorate(3)"},
+	} {
+		l, c := position(t, cursor.src, cursor.marker, "decorate")
+		if defs := bbLines(definitionAt(t, s, cursor.doc, l, c), s.projectRoot); !slices.Equal(defs, []string{"lib/base.ex:4"}) {
+			t.Errorf("%s: definition = %v, want [lib/base.ex:4]", cursor.marker, defs)
+		}
+		gotRefs := bbLines(referencesAt(t, s, cursor.doc, l, c), s.projectRoot)
+		slices.Sort(gotRefs)
+		if !slices.Equal(gotRefs, wantRefs) {
+			t.Errorf("%s: references = %v, want %v", cursor.marker, gotRefs, wantRefs)
+		}
+		pos := protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(cursor.doc)},
+			Position:     protocol.Position{Line: l, Character: c},
+		}
+		items, err := s.PrepareCallHierarchy(context.Background(), &protocol.CallHierarchyPrepareParams{TextDocumentPositionParams: pos})
+		if err != nil || len(items) != 1 {
+			t.Fatalf("%s: PrepareCallHierarchy = %+v, %v", cursor.marker, items, err)
+		}
+		in, err := s.IncomingCalls(context.Background(), &protocol.CallHierarchyIncomingCallsParams{Item: items[0]})
+		if err != nil || len(in) != 3 {
+			t.Errorf("%s: IncomingCalls = %+v, %v, want 3 callers", cursor.marker, in, err)
+		}
+		if r := prepareRenameAt(t, s, cursor.doc, l, c); r != nil {
+			t.Errorf("%s: offered unsafe rename %+v on quote-injected def", cursor.marker, r)
+		}
+		if edit, _ := s.RenameEdit(context.Background(), &protocol.RenameParams{TextDocumentPositionParams: pos, NewName: "renamed"}); edit != nil {
+			t.Errorf("%s: RenameEdit succeeded on quote-injected def: %+v", cursor.marker, edit)
+		}
+	}
+
+	// Not-yet-defined qualified functions must still allow TDD PrepareRename.
+	lf, cf := position(t, fCaller.src, "not_yet_defined(4)", "not_yet_defined")
+	if r := prepareRenameAt(t, s, docC, lf, cf); r == nil {
+		t.Error("expected PrepareRename to remain allowed on not-yet-defined qualified call")
+	}
+}
+
+func TestImportBindingDynamicUseWrapperAndStaticMatcher(t *testing.T) {
+	t.Run("dynamic_use_unquote_wrapper", func(t *testing.T) {
+		fTarget := bbFile{"lib/target.ex", "defmodule SharedLib.Target do\n  def decorate(x), do: {:target, x}\nend\n"}
+		fProv := bbFile{"lib/provider.ex", `defmodule SharedLib.Provider do
+  defmacro __using__(_) do
+    quote do
+      import SharedLib.Target
+      def quoted_fn(x), do: {:quoted, x}
+    end
+  end
+end
+defmodule SharedLib.UseWrapper do
+  defmacro __using__(opts) do
+    p = Keyword.get(opts, :provider)
+    quote do
+      use unquote(p)
+    end
+  end
+end
+`}
+		fWorker := bbFile{"lib/worker.ex", `defmodule MyApp.Worker do
+  use SharedLib.UseWrapper, provider: SharedLib.Provider
+  def run_imp(), do: decorate(1)
+  def run_quo(), do: quoted_fn(2)
+end
+`}
+		s, cleanup := bbServer(t, fTarget, fProv, fWorker)
+		defer cleanup()
+		docT := bbOpen(t, s, fTarget)
+		docW := bbOpen(t, s, fWorker)
+
+		lt, ct := position(t, fTarget.src, "def decorate(x)", "decorate")
+		if got := bbLines(referencesAt(t, s, docT, lt, ct), s.projectRoot); !slices.Equal(got, []string{"lib/worker.ex:3"}) {
+			t.Errorf("imported refs through use unquote(p) = %v, want [lib/worker.ex:3]", got)
+		}
+		lq, cq := position(t, fWorker.src, "quoted_fn(2)", "quoted_fn")
+		if got := bbLines(referencesAt(t, s, docW, lq, cq), s.projectRoot); !slices.Equal(got, []string{"lib/worker.ex:4"}) {
+			t.Errorf("quoted refs through use unquote(p) = %v, want [lib/worker.ex:4]", got)
+		}
+		edit := renameAt(t, s, docT, lt, ct, "format")
+		gotT := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, fTarget.rel), fTarget.src)
+		gotW := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, fWorker.rel), fWorker.src)
+		checkElixir(t, gotT+fProv.src+gotW+"{:target, 1} = MyApp.Worker.run_imp()\n{:quoted, 2} = MyApp.Worker.run_quo()\n")
+	})
+
+	t.Run("bystander_and_static_transitive_case_template_allocations", func(t *testing.T) {
+		s, cleanup := setupTestServer(t)
+		defer cleanup()
+		indexFile(t, s.store, s.projectRoot, "lib/repo.ex", `defmodule MyApp.Repo do
+  defmacro __using__(_) do
+    quote do
+      alias MyApp.Repo
+    end
+  end
+  def all(q), do: q
+  def insert(c), do: c
+end
+`)
+		indexFile(t, s.store, s.projectRoot, "lib/opt_imp.ex", `defmodule MyApp.OptImp do
+  defmacro __using__(opts) do
+    m = Keyword.get(opts, :mod)
+    quote do
+      import unquote(m)
+    end
+  end
+end
+defmodule MyApp.OptConsumer do
+  use MyApp.OptImp, mod: Enum
+end
+`)
+		indexFile(t, s.store, s.projectRoot, "lib/conn_test.ex", `defmodule SharedLib.ConnHelpers do
+  def json_resp(conn, code), do: {conn, code}
+end
+defmodule MyAppWeb.Routes do
+  def verified_routes(), do: quote(do: :ok)
+  defmacro __using__(which) when is_atom(which), do: apply(__MODULE__, which, [])
+end
+defmodule MyAppWeb.ConnCase do
+  use ExUnit.CaseTemplate
+  using do
+    quote do
+      use MyAppWeb.Routes, :verified_routes
+      import SharedLib.ConnHelpers
+    end
+  end
+end
+`)
+		indexFile(t, s.store, s.projectRoot, "lib/accounts.ex", "defmodule MyApp.Accounts do\n  use MyApp.Repo\n  def list(), do: Repo.all(:users)\nend\n")
+		for i := range 200 {
+			indexFile(t, s.store, s.projectRoot, fmt.Sprintf("test/bystander_%03d_test.exs", i), fmt.Sprintf(`defmodule MyApp.Bystander%03dTest do
+  use MyApp.Repo
+  use MyAppWeb.ConnCase, async: true
+  def save(x), do: Repo.insert(x)
+  def check(c), do: json_resp(c, 200)
+  def pad(), do: %q
+end
+`, i, strings.Repeat("x", 4096)))
+		}
+		opts := NameReferenceOptions{FollowDelegates: true, ExcludeStdlib: true}
+		_, _ = s.ReferenceNames("MyApp.Repo", "all", opts)
+		_, _ = s.ReferenceNames("SharedLib.ConnHelpers", "json_resp", opts)
+
+		var b1, a1 runtime.MemStats
+		runtime.ReadMemStats(&b1)
+		repoLocs, err := s.ReferenceNames("MyApp.Repo", "all", opts)
+		runtime.ReadMemStats(&a1)
+		if err != nil || len(repoLocs) != 1 {
+			t.Fatalf("Repo.all = %v, %v", len(repoLocs), err)
+		}
+		if alloc := a1.TotalAlloc - b1.TotalAlloc; alloc > 2<<20 {
+			t.Errorf("Repo.all allocated %d bytes with 200 bystanders + open import injector (want < 2MB)", alloc)
+		}
+
+		var b2, a2 runtime.MemStats
+		runtime.ReadMemStats(&b2)
+		connLocs, err := s.ReferenceNames("SharedLib.ConnHelpers", "json_resp", opts)
+		runtime.ReadMemStats(&a2)
+		if err != nil || len(connLocs) != 200 {
+			t.Fatalf("ConnHelpers.json_resp = %d, %v", len(connLocs), err)
+		}
+		if alloc := a2.TotalAlloc - b2.TotalAlloc; alloc > 2<<20 {
+			t.Errorf("static transitive CaseTemplate allocated %d bytes across 200 consumers (want < 2MB)", alloc)
+		}
+	})
+}
+
+func TestCleanupUnifications(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("injectedAliasRefs_resolves_aliased_use_option", func(t *testing.T) {
+		s, cleanup := setupTestServer(t)
+		defer cleanup()
+		indexFile(t, s.store, s.projectRoot, "lib/target.ex", "defmodule SharedLib.Target do\n  def run(x), do: x\nend\n")
+		indexFile(t, s.store, s.projectRoot, "lib/sub.ex", `defmodule SharedLib.SubInjector do
+  defmacro __using__(_) do
+    quote do
+      alias SharedLib.Target, as: Tools
+    end
+  end
+end
+`)
+		indexFile(t, s.store, s.projectRoot, "lib/root.ex", `defmodule SharedLib.Root do
+  defmacro __using__(opts) do
+    sub = Keyword.get(opts, :sub)
+    quote do
+      use unquote(sub)
+    end
+  end
+end
+`)
+		workerPath := filepath.Join(s.projectRoot, "lib/worker.ex")
+		indexFile(t, s.store, s.projectRoot, "lib/worker.ex", `defmodule MyApp.Worker do
+  alias SharedLib.SubInjector
+  use SharedLib.Root, sub: SubInjector
+  def exec(x), do: Tools.run(x)
+end
+`)
+		locs, err := s.ReferenceNames("SharedLib.Target", "run", NameReferenceOptions{FollowDelegates: true, ExcludeStdlib: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(locs) != 1 || locs[0].FilePath != workerPath || locs[0].Line != 4 {
+			t.Fatalf("ReferenceNames(SharedLib.Target.run) = %+v, want [%s:4]", locs, workerPath)
+		}
+	})
+
+	t.Run("Declaration_follows_dynamic_use_option_without_sibling_leak", func(t *testing.T) {
+		s, cleanup := setupTestServer(t)
+		defer cleanup()
+		proPath := filepath.Join(s.projectRoot, "lib/pro.ex")
+		indexFile(t, s.store, s.projectRoot, "lib/pro.ex", "defmodule SharedLib.ProWorker do\n  @callback process(term()) :: :ok\nend\n")
+		indexFile(t, s.store, s.projectRoot, "lib/other.ex", "defmodule SharedLib.OtherWorker do\n  @callback process(term()) :: :ok\nend\n")
+		indexFile(t, s.store, s.projectRoot, "lib/base.ex", `defmodule SharedLib.Base do
+  defmacro __using__(opts) do
+    worker = Keyword.get(opts, :worker)
+    quote do
+      use unquote(worker)
+    end
+  end
+end
+`)
+		const jobsSrc = `defmodule MyApp.Sibling do
+  use SharedLib.Base, worker: SharedLib.OtherWorker
+end
+
+defmodule MyApp.Job do
+  alias SharedLib.ProWorker
+  use SharedLib.Base, worker: ProWorker
+  @impl true
+  def process(arg), do: arg
+end
+`
+		indexFile(t, s.store, s.projectRoot, "lib/jobs.ex", jobsSrc)
+		jobsURI := pathToURI(filepath.Join(s.projectRoot, "lib/jobs.ex"))
+		s.docs.Set(string(jobsURI), jobsSrc)
+
+		jl, jc := position(t, jobsSrc, "def process(arg)", "process")
+		decls, err := s.Declaration(ctx, &protocol.DeclarationParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: jobsURI},
+				Position:     protocol.Position{Line: jl, Character: jc},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(decls) != 1 || uriToPath(decls[0].URI) != proPath || decls[0].Range.Start.Line != 1 {
+			t.Fatalf("Declaration = %+v, want only %s:2", decls, proPath)
+		}
+	})
+
+	t.Run("Definition_and_Hover_do_not_leak_sibling_module_use", func(t *testing.T) {
+		s, cleanup := setupTestServer(t)
+		defer cleanup()
+		indexFile(t, s.store, s.projectRoot, "lib/sibling_use.ex", `defmodule SharedLib.SiblingUse do
+  defmacro __using__(_) do
+    quote do
+      @doc "sibling doc"
+      def ghost(x), do: x
+    end
+  end
+end
+`)
+		const multiSrc = `defmodule MyApp.First do
+  use SharedLib.SiblingUse
+end
+
+defmodule MyApp.Second do
+  import SharedLib.Missing, only: [ghost: 1]
+  def run(x), do: ghost(x)
+end
+`
+		indexFile(t, s.store, s.projectRoot, "lib/multi.ex", multiSrc)
+		multiURI := pathToURI(filepath.Join(s.projectRoot, "lib/multi.ex"))
+		s.docs.Set(string(multiURI), multiSrc)
+		ml, mc := position(t, multiSrc, "def run(x), do: ghost(x)", "ghost")
+		pos := protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: multiURI},
+			Position:     protocol.Position{Line: ml, Character: mc},
+		}
+		if defs, err := s.Definition(ctx, &protocol.DefinitionParams{TextDocumentPositionParams: pos}); err != nil || len(defs) != 0 {
+			t.Errorf("Definition leaked sibling module use: %+v (err=%v)", defs, err)
+		}
+		if hov, err := s.Hover(ctx, &protocol.HoverParams{TextDocumentPositionParams: pos}); err != nil || hov != nil {
+			t.Errorf("Hover leaked sibling module use: %+v (err=%v)", hov, err)
+		}
+	})
+
+	t.Run("Completion_self_module_dot_and_quote_struct_key", func(t *testing.T) {
+		s, cleanup := setupTestServer(t)
+		defer cleanup()
+		const src = `defmodule SharedLib.MacroMod do
+  defstruct [:secret]
+  def local_helper(x), do: x
+  defmodule Sub do
+    def sub_fn(), do: :ok
+  end
+  def build(), do: __MODULE__.
+  defmacro __using__(_) do
+    quote do
+      def caller_struct(), do: %__MODULE__{secret: 1}
+      def host_struct(), do: unquote(%__MODULE__{secret: 2})
+    end
+  end
+end
+`
+		macroPath := filepath.Join(s.projectRoot, "lib/macro_mod.ex")
+		indexFile(t, s.store, s.projectRoot, "lib/macro_mod.ex", src)
+		macroURI := pathToURI(macroPath)
+		s.docs.Set(string(macroURI), src)
+
+		comp, err := s.Completion(ctx, &protocol.CompletionParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: macroURI},
+				Position:     protocol.Position{Line: 6, Character: uint32(len("  def build(), do: __MODULE__."))},
+			},
+		})
+		if err != nil || comp == nil {
+			t.Fatalf("Completion(__MODULE__.) = %+v, %v", comp, err)
+		}
+		var labels []string
+		for _, item := range comp.Items {
+			labels = append(labels, item.Label)
+		}
+		if !slices.Contains(labels, "local_helper/1") || !slices.Contains(labels, "Sub") {
+			t.Errorf("Completion(__MODULE__.) labels = %v, want local_helper/1 and Sub", labels)
+		}
+
+		cl, cc := position(t, src, "caller_struct(), do: %__MODULE__{secret: 1}", "secret")
+		callerDefs, err := s.Definition(ctx, &protocol.DefinitionParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: macroURI},
+				Position:     protocol.Position{Line: cl, Character: cc},
+			},
+		})
+		if err != nil || len(callerDefs) != 0 {
+			t.Errorf("Definition(quote %%__MODULE__{secret}) = %+v, want empty", callerDefs)
+		}
+
+		hl, hc := position(t, src, "host_struct(), do: unquote(%__MODULE__{secret: 2})", "secret")
+		hostDefs, err := s.Definition(ctx, &protocol.DefinitionParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: macroURI},
+				Position:     protocol.Position{Line: hl, Character: hc},
+			},
+		})
+		if err != nil || len(hostDefs) != 1 || uriToPath(hostDefs[0].URI) != macroPath || hostDefs[0].Range.Start.Line != 1 {
+			t.Errorf("Definition(unquote %%__MODULE__{secret}) = %+v, want %s:2", hostDefs, macroPath)
+		}
+	})
 }

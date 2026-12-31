@@ -1,8 +1,6 @@
 package lsp
 
 import (
-	"strings"
-
 	"github.com/remoteoss/dexter/internal/parser"
 	"github.com/remoteoss/dexter/internal/store"
 )
@@ -195,13 +193,9 @@ func (s *Server) structKeyLocation(tf *TokenizedFile, filePath string, line, col
 	if !ok {
 		return store.LookupResult{}, false
 	}
-	var module string
-	if rest, ok := strings.CutPrefix(moduleRef, "__MODULE__"); ok {
-		module = extractEnclosingModuleFromTokens(tf.source, tf.tokens, line) + rest
-	} else {
-		aliases := tf.ExtractAliasesInScope(line)
-		s.mergeAliasesFromUseTokenized(tf, aliases)
-		module = s.resolveModuleWithNesting(moduleRef, aliases, filePath, line)
+	module := s.resolveCursorModule(tf, moduleRef, filePath, line, col, true)
+	if module == "" {
+		return store.LookupResult{}, false
 	}
 	path, defLine, found := s.structKeyDefinition(module, key)
 	if !found {

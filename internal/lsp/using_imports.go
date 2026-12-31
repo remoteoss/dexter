@@ -49,18 +49,6 @@ func (b *optBinder) readImport(imports []usingImport, pos, calls, bindings int) 
 	}), end
 }
 
-func importNames(imports []usingImport, bindings []optBinding) ([]string, []optBinding) {
-	var names []string
-	for _, imp := range imports {
-		if imp.binding != nil {
-			bindings = append(bindings, *imp.binding)
-		} else {
-			names = append(names, imp.module)
-		}
-	}
-	return names, bindings
-}
-
 func appendHelperImports(out, helper []usingImport, calls, bindings int) []usingImport {
 	for _, imp := range helper {
 		imp.callsBefore += calls
@@ -76,6 +64,7 @@ func appendHelperImports(out, helper []usingImport, calls, bindings int) []using
 type useExpansion struct {
 	imports []scopedImport
 	inline  []quotedDefs
+	aliases map[string]string
 }
 
 func (e *useExpansion) expand(s *Server, scope scopedImport, module, which string, opts map[string]string, visited map[string]bool) {
@@ -204,8 +193,7 @@ func defaultKeyModule(src []byte, owner string, line int) string {
 	if !ok {
 		return ""
 	}
-	imports, _, _, _, _, _, _, _, _ := parseUsingBodyDetailed(text)
-	for _, imp := range imports {
+	for _, imp := range newHelperSource(text).parseUsingBodyClause(false, nil).imports {
 		if imp.binding == nil {
 			continue
 		}
@@ -222,29 +210,30 @@ func defaultKeyModule(src []byte, owner string, line int) string {
 // consumer with its own import of the same module, dispatch or options
 // needs the actual binding at the call site.
 type usingMatcher struct {
-	multiple     bool
 	s            *Server
 	module, name string
 	defs         []store.LookupResult
 	direct       map[string]bool
+	multi        map[string]bool
 	mixed        map[string]bool
-	path         string
-	file         *importScanFile
+	files        map[string]*importScanFile
 }
 
 func (m *usingMatcher) matches(r store.ReferenceResult) bool {
-	if m.path != r.FilePath {
-		m.path, m.file = r.FilePath, nil
-		if text, _, ok := m.s.readFileText(m.path); ok {
-			tf := NewTokenizedFile(text)
-			p := &parsedSource{src: tf.source, tokens: tf.tokens, lineStarts: tf.lineStarts, interp: tf.interp, interpSpans: tf.interpSpans}
-			m.file = &importScanFile{p: p, imports: m.s.boundImports(tf, 0, nil), calls: make(map[string][]bareCallHit)}
+	file, cached := m.files[r.FilePath]
+	if !cached {
+		if m.files == nil {
+			m.files = make(map[string]*importScanFile)
 		}
+		if text, _, ok := m.s.readFileText(r.FilePath); ok {
+			file = m.s.scanImports(newParsedSource(text))
+		}
+		m.files[r.FilePath] = file
 	}
-	if m.file == nil {
+	if file == nil {
 		return false
 	}
-	imp, ok := m.file.importForRef(m.module, "", m.name, r.Line, r.Arity)
+	imp, ok := file.importForRef(m.module, "", m.name, r.Line, r.Arity)
 	return ok && imp != nil && (len(m.defs) == 0 || hasCallable(m.defs, r.Arity, &imp.filter))
 }
 
@@ -253,8 +242,7 @@ func (m *usingMatcher) filter(injector string, refs []store.ReferenceResult) []s
 	if entry == nil {
 		return nil
 	}
-	static := !m.multiple && entry.dispatch == nil && entry.atomBody == nil && len(entry.optBindings) == 0 &&
-		len(entry.transUses) == 0 && !slices.ContainsFunc(entry.imports, func(imp usingImport) bool { return imp.binding != nil })
+	static := m.s.isStaticUsing(injector)
 	matched := map[int]bool{}
 	out := refs[:0]
 	for _, r := range refs {
@@ -267,7 +255,7 @@ func (m *usingMatcher) filter(injector string, refs []store.ReferenceResult) []s
 			}
 			m.mixed[r.FilePath] = true
 		}
-		if static && !m.direct[r.FilePath] || len(m.defs) == 0 {
+		if static && !m.direct[r.FilePath] && !m.multi[r.FilePath] || len(m.defs) == 0 {
 			ok, known := matched[r.Arity]
 			if !known {
 				match := m.s.lookupUsing(injector, m.name, "", nil, map[string]bool{}, r.Arity, false)
@@ -309,7 +297,7 @@ func (q *quoteSpans) local(s *Server, tf *TokenizedFile, module string, offset i
 	if entry == nil {
 		return quotedDefs{}
 	}
-	if insideUnquote(tf, span.Start, offset) {
+	if parser.InsideUnquote(tf.source, tf.tokens, tf.interpSpans, span.Start, offset) {
 		return quotedDefs{}
 	}
 	first := sort.SearchInts(tf.lineStarts, span.Start+1)
@@ -326,23 +314,53 @@ func (q *quoteSpans) local(s *Server, tf *TokenizedFile, module string, offset i
 	return quotedDefs{}
 }
 
-func insideUnquote(tf *TokenizedFile, start, offset int) bool {
-	w := parser.NewTokenWalker(tf.source, tf.tokens)
-	w.SetPos(parser.TokenAtOffset(tf.tokens, start))
-	for w.Pos() >= 0 && w.More() && w.Current().Start < offset {
-		unquote := w.CurrentKind() == parser.TokIdent && (w.CurrentText() == "unquote" || w.CurrentText() == "unquote_splicing")
-		w.Advance()
-		if !unquote || !w.More() || w.CurrentKind() != parser.TokOpenParen {
-			continue
-		}
-		if end := matchingBracket(tf.tokens, tf.n, w.Pos()); end >= 0 {
-			if tf.tokens[end].End > offset {
-				return true
-			}
-			w.AdvanceTo(end + 1)
+func (s *Server) isStaticUsing(injector string) bool {
+	entry := s.cachedUsing(injector)
+	if entry == nil || entry.dispatch != nil || entry.atomBody != nil {
+		return false
+	}
+	return s.isStaticUsingBody(&entry.usingBody, injector, "", true, make(map[string]bool))
+}
+
+// receivesConsumerOpts is true while the consumer's own `use` options still
+// reach body (top-level or via forwardOpts). Once a transitive `use` supplies
+// fixed literal options (!call.forwardOpts), consumer options cannot alter
+// that subtree; only conditional branchUses remain non-static.
+func (s *Server) isStaticUsingBody(body *usingBody, module, which string, receivesConsumerOpts bool, visited map[string]bool) bool {
+	if body == nil {
+		return false
+	}
+	key := usingVisitKey(module, which, nil)
+	if receivesConsumerOpts {
+		key += "\x00fwd"
+	}
+	if !beginUsingVisit(visited, key) {
+		return true
+	}
+	if len(body.branchUses) > 0 {
+		return false
+	}
+	if receivesConsumerOpts && (len(body.optBindings) > 0 ||
+		slices.ContainsFunc(body.imports, func(imp usingImport) bool { return imp.binding != nil })) {
+		return false
+	}
+	for _, call := range body.transCalls {
+		fwd := receivesConsumerOpts && call.forwardOpts
+		child := s.cachedUsing(call.Module)
+		if child == nil || !s.isStaticUsingBody(child.bodyFor(call.dispatchAtom()), call.Module, call.dispatchAtom(), fwd, visited) {
+			return false
 		}
 	}
-	return false
+	for _, mod := range body.transUses {
+		if body.hasTransCall(mod) {
+			continue
+		}
+		child := s.cachedUsing(mod)
+		if child == nil || !s.isStaticUsingBody(child.bodyFor(""), mod, "", false, visited) {
+			return false
+		}
+	}
+	return true
 }
 
 // A declaration inside a quote is absent from the index. Match the line
@@ -381,10 +399,20 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 			appendNameLocation(&out, seen, loc)
 		}
 	}
+	var arities map[int]bool
+	if opts.HasArity {
+		allDefs := s.quotedDeclaration(module, name, opts.quoted[0].FilePath, opts.quoted[0].Line, -1)
+		if len(allDefs) == 0 {
+			allDefs = opts.quoted
+		}
+		arities, _ = declarationArities(allDefs, name, opts.Arity)
+	}
 	// The same file can use several injectors, or call the same name
 	// repeatedly. Walk it once and check each call against the chosen quote.
 	scanned := make(map[string]bool)
-	injectors := closeOverUsingChain(s.loadUsingEntries(), []string{module}, map[string]bool{module: true})
+	var consumers []string
+	seenConsumers := make(map[string]bool)
+	injectors := s.closeOverUsingChain(s.loadUsingEntries(), []string{module}, map[string]bool{module: true})
 	for _, injector := range injectors {
 		// A function may be called before the use, when the index has
 		// no bare call candidate yet. The use itself always has a row.
@@ -392,6 +420,7 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 		if err != nil {
 			return nil, err
 		}
+		refs = s.withInjectedAliasReferences(injector, "", refs, refs)
 		if injector == module {
 			refs = append(refs, store.ReferenceResult{FilePath: opts.quoted[0].FilePath, Kind: "use"})
 		}
@@ -408,16 +437,33 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 				continue
 			}
 			text, _, ok := s.readFileText(path)
-			if !ok || !mayHoldImportSite(text, name) {
+			if !ok {
 				continue
 			}
 			tf := NewTokenizedFile(text)
+			for _, uc := range s.moduleLevelUses(tf) {
+				if uc.owner == "" || seenConsumers[uc.owner] {
+					continue
+				}
+				seenConsumers[uc.owner] = true
+				if direct, _ := s.store.LookupFunction(uc.owner, name); len(direct) > 0 {
+					continue
+				}
+				if _, qRows := s.lookupQuotedThroughUseOf(uc.owner, name); len(qRows) > 0 &&
+					qRows[0].FilePath == opts.quoted[0].FilePath && qRows[0].Line == opts.quoted[0].Line {
+					consumers = append(consumers, uc.owner)
+				}
+			}
+			if !mayHoldImportSite(text, name) {
+				continue
+			}
+			p := &parsedSource{src: tf.source, tokens: tf.tokens}
 			var quotes quoteSpans
 			walkBareCalls(tf.source, tf.tokens, tf.interp, tf.interpSpans, name, true, func(tok parser.Token, arity int) {
-				if opts.HasArity && arity >= 0 && arity != opts.Arity {
+				if arities != nil && arity >= 0 && !arities[arity] || p.inTypespec(tok.Line) {
 					return
 				}
-				_, rows := s.resolveBareFunctionModuleWithOrigin(path, tf, tok.Line-1, tok.Start, name, nil, arity)
+				_, rows := s.resolveBareFunctionModuleWithOrigin(path, tf, tok.Line-1, tok.Start, name, arity)
 				if len(rows) > 0 && rows[0].FilePath == opts.quoted[0].FilePath && rows[0].Line == opts.quoted[0].Line {
 					appendNameLocation(&out, seen, NameLocation{FilePath: path, Line: tok.Line, Kind: "call"})
 					if opts.quotedCallers != nil && path == opts.quoted[0].FilePath {
@@ -427,6 +473,23 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 					}
 				}
 			})
+		}
+	}
+	if len(consumers) > 0 {
+		qRefs, err := s.store.LookupReferencesInModules(consumers, name)
+		if err != nil {
+			return nil, err
+		}
+		for _, cm := range consumers {
+			if modRefs, _ := s.store.LookupReferences(cm, ""); len(modRefs) > 0 {
+				qRefs = s.withInjectedAliasReferences(cm, name, modRefs, qRefs)
+			}
+		}
+		for _, r := range qRefs {
+			if r.Kind != "call" || opts.ExcludeStdlib && s.isStdlibPath(r.FilePath) || arities != nil && r.Arity >= 0 && !arities[r.Arity] {
+				continue
+			}
+			appendNameLocation(&out, seen, NameLocation{FilePath: r.FilePath, Line: r.Line, Kind: "call"})
 		}
 	}
 	return out, nil

@@ -1947,8 +1947,7 @@ end
 end`
 	server.docs.Set(uri, src)
 
-	aliases := map[string]string{}
-	calls := ExtractUsesWithOpts(src, aliases)
+	calls := server.moduleLevelUses(NewTokenizedFile(src))
 	found := false
 	for _, c := range calls {
 		if c.Module == "MyApp.MoxBase" && c.Opts["mod"] == "MyApp.CustomMock" {
@@ -3163,8 +3162,7 @@ end
 	bothURI := string(uri.File(bothPath))
 	server.docs.Set(bothURI, bothSrc)
 	tf := NewTokenizedFile(bothSrc)
-	aliases := tf.ExtractAliasesInScope(5)
-	if got, _ := server.resolveBareFunctionModule(bothPath, tf, 5, 6, "injected_action", aliases); got != "SharedLib.SecondWorker" {
+	if got, _ := server.resolveBareFunctionModule(bothPath, tf, 5, 6, "injected_action"); got != "SharedLib.SecondWorker" {
 		t.Fatalf("later use should win resolution: got %q", got)
 	}
 

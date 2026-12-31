@@ -12,6 +12,10 @@ import (
 	"github.com/remoteoss/dexter/internal/parser"
 )
 
+func moduleUseCalls(fileText, module string) []UseCall {
+	return (*Server)(nil).moduleUseCalls(fileText, module)
+}
+
 func TestModuleUseCalls_OwnershipAndOptions(t *testing.T) {
 	text := `defmodule MyApp.Worker do
   alias SharedLib.Provider, as: P
@@ -34,24 +38,6 @@ defmodule MyApp.Other, do: (use SharedLib.Other)`
 	for mod, want := range map[string]string{"MyApp.Worker.Inner": "SharedLib.Inner", "MyApp.Other": "SharedLib.Other"} {
 		if got := moduleUseCalls(text, mod); len(got) != 1 || got[0].Module != want {
 			t.Errorf("%s uses = %+v, want %s", mod, got, want)
-		}
-	}
-}
-
-func TestUsesVisibleAt_SeparateBodies(t *testing.T) {
-	tf := NewTokenizedFile(`defmodule MyApp.Worker do
-  use SharedLib.Common
-  def first do
-    use SharedLib.First
-    run()
-  end
-  def second, do: (use SharedLib.Second; run())
-  use SharedLib.Last
-end`)
-	for line, want := range map[int]string{5: "SharedLib.First", 7: "SharedLib.Second"} {
-		got := tf.usesVisibleAt(nil, line)
-		if len(got) != 3 || got[0].Module != "SharedLib.Common" || got[1].Module != want || got[2].Module != "SharedLib.Last" {
-			t.Errorf("line %d: uses = %+v", line, got)
 		}
 	}
 }
@@ -344,11 +330,12 @@ end
 			indexFile(t, s.store, s.projectRoot, "lib/shared.ex", "defmodule MyApp.Shared do\n  def helper, do: :ok\nend")
 			indexFile(t, s.store, s.projectRoot, "lib/hidden.ex", "defmodule MyApp.Hidden do\n  def helper, do: :hidden\nend")
 			indexFile(t, s.store, s.projectRoot, "lib/provider.ex", tc.src)
-			if got := s.resolveModuleViaUseChainWithOpts("MyApp.Provider", "helper", nil, map[string]bool{}); got != "MyApp.Shared" {
-				t.Errorf("helper resolves to %q, want MyApp.Shared", got)
+			match := s.lookupUsing("MyApp.Provider", "helper", "", nil, map[string]bool{}, -1, s.followDelegates)
+			if match.module != "MyApp.Shared" {
+				t.Errorf("helper resolves to %q, want MyApp.Shared", match.module)
 			}
-			if got := s.lookupInUsingEntry("MyApp.Provider", "helper", nil, map[string]bool{}); len(got) != 1 || got[0].Line != 2 || filepath.Base(got[0].FilePath) != "shared.ex" {
-				t.Errorf("helper definition = %+v, want shared.ex line 2", got)
+			if len(match.rows) != 1 || match.rows[0].Line != 2 || filepath.Base(match.rows[0].FilePath) != "shared.ex" {
+				t.Errorf("helper definition = %+v, want shared.ex line 2", match.rows)
 			}
 			if got := s.findModulesWhoseUsingImports("MyApp.Shared"); !slices.Equal(got, []string{"MyApp.Provider"}) {
 				t.Errorf("providers = %v, want [MyApp.Provider]", got)

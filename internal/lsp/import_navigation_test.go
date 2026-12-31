@@ -535,3 +535,286 @@ end
 		}
 	})
 }
+
+func TestModuleRenameOpenBufferWithImportedBareCalls(t *testing.T) {
+	const provider = `defmodule SharedLib.One do
+  def decorate(x), do: {:one, x}
+end
+`
+	const worker = `defmodule MyApp.Worker do
+  import SharedLib.One, only: [
+    decorate: 1
+  ]
+  def run(), do: decorate(1)
+end
+`
+	fp := bbFile{"lib/shared_lib/one.ex", provider}
+	fw := bbFile{"lib/my_app/worker.ex", worker}
+	s, cleanup := bbServer(t, fp, fw)
+	defer cleanup()
+	docP := bbOpen(t, s, fp)
+	_ = bbOpen(t, s, fw)
+	l, c := position(t, provider, "SharedLib.One", "One")
+	edit, err := s.RenameEdit(context.Background(), &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(docP)},
+			Position:     protocol.Position{Line: l, Character: c},
+		},
+		NewName: "Renamed",
+	})
+	if err != nil || edit == nil {
+		t.Fatalf("module rename with open imported bare-call buffer failed: edit=%v err=%v", edit, err)
+	}
+	gotWorker := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, fw.rel), worker)
+	if !strings.Contains(gotWorker, "import SharedLib.Renamed, only: [") {
+		t.Fatalf("expected updated import in open worker buffer, got:\n%s", gotWorker)
+	}
+}
+
+func TestCallHierarchyBareCallsInAttrAndStruct(t *testing.T) {
+	const src = `defmodule SharedLib.Config do
+  def default_limit(x), do: x * 10
+end
+defmodule SharedLib.Other do
+  def default_limit(x), do: x + 1
+end
+defmodule MyApp.Worker do
+  import SharedLib.Config
+  @limit default_limit(5)
+  defstruct limit: default_limit(2)
+  def limit(), do: {@limit, SharedLib.Other.default_limit(1)}
+end
+`
+	const checks = "\n{50, 2} = MyApp.Worker.limit()\n20 = struct!(MyApp.Worker).limit\n"
+	cfg := checkNavigation(t, src, "default_limit", []int{2, 9, 10})
+	other := checkNavigation(t, src, "default_limit", []int{5, 11})
+	checkElixir(t, src+checks)
+	checkElixir(t, cfg+checks)
+	checkElixir(t, other+checks)
+}
+
+func TestPrepareCallHierarchyAndRenameSelfModule(t *testing.T) {
+	const src = `defmodule MyApp.Worker.Tools do
+  def decorate(x), do: {:ok, x}
+end
+defmodule MyApp.Worker do
+  import __MODULE__.Tools, only: [decorate: 1]
+  def direct(x), do: __MODULE__.Tools.decorate(x)
+  def dep(x), do: __MODULE__.Dep.dep_fn(x)
+end
+`
+	const dep = `defmodule MyApp.Worker.Dep do
+  def dep_fn(x), do: x
+end
+`
+	f := bbFile{"lib/worker.ex", src}
+	fd := bbFile{"deps/dep/lib/dep.ex", dep}
+	s, cleanup := bbServer(t, bbFile{"mix.exs", ""}, f, fd)
+	defer cleanup()
+	doc := bbOpen(t, s, f)
+	ctx := context.Background()
+	for _, marker := range []string{"only: [decorate: 1]", "__MODULE__.Tools.decorate(x)"} {
+		l, c := position(t, src, marker, "decorate")
+		items, err := s.PrepareCallHierarchy(ctx, &protocol.CallHierarchyPrepareParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(doc)},
+				Position:     protocol.Position{Line: l, Character: c},
+			},
+		})
+		if err != nil || len(items) != 1 || items[0].Name != "MyApp.Worker.Tools.decorate/1" {
+			t.Errorf("%s: PrepareCallHierarchy = %+v, %v", marker, items, err)
+		}
+	}
+	ld, cd := position(t, src, "dep_fn(x)", "dep_fn")
+	if r := prepareRenameAt(t, s, doc, ld, cd); r != nil {
+		t.Errorf("expected nil PrepareRename on __MODULE__.Dep in deps/, got %+v", r)
+	}
+}
+
+func TestDelegateReferencesUnrestrictedFacadeImport(t *testing.T) {
+	const src = `defmodule SharedLib.Target do
+  def target_fn(x), do: {:target, x}
+end
+defmodule SharedLib.Other do
+  def run(x, y), do: {x, y}
+end
+defmodule MyApp.Facade do
+  defdelegate run(x), to: SharedLib.Target, as: :target_fn
+  defp run(x, y), do: {:local, x, y}
+  def other(), do: run(3, 4)
+end
+defmodule MyApp.Consumer do
+  import MyApp.Facade
+  import SharedLib.Other
+  def unrelated(), do: run(1, 2)
+end
+`
+	checkElixir(t, src+"{1, 2} = MyApp.Consumer.unrelated()\n{:local, 3, 4} = MyApp.Facade.other()\n")
+	f := bbFile{"lib/all.ex", src}
+	s, cleanup := bbServer(t, f)
+	defer cleanup()
+	doc := bbOpen(t, s, f)
+	l, c := position(t, src, "def target_fn(x)", "target_fn")
+	if got := bbLines(referencesAt(t, s, doc, l, c), s.projectRoot); !slices.Equal(got, []string{"lib/all.ex:8"}) {
+		t.Errorf("cursor references = %v, want [lib/all.ex:8]", got)
+	}
+	refs, err := s.ReferenceNames("SharedLib.Target", "target_fn", NameReferenceOptions{Kind: NameKindCallable, FollowDelegates: true})
+	if err != nil || len(refs) != 1 || refs[0].Line != 8 {
+		t.Errorf("unfiltered ReferenceNames = %+v, %v, want line 8 only", refs, err)
+	}
+}
+
+func TestParenthesizedAndMultilineDefArityRange(t *testing.T) {
+	for label, src := range map[string]string{
+		"parenthesized": "defmodule MyApp.Worker do\n  def(run(x, y \\\\ 1), do: x + y)\nend\n",
+		"multiline":     "defmodule MyApp.Worker do\n  def\n    run(x, y \\\\ 1), do: x + y\nend\n",
+	} {
+		t.Run(label, func(t *testing.T) {
+			tf := NewTokenizedFile(src)
+			l, c := position(t, src, "run", "run")
+			lo, hi, ok := tf.arityRangeAt(int(l), int(c), "run")
+			if !ok || lo != 1 || hi != 2 {
+				t.Errorf("arityRangeAt = (%d, %d, %v), want (1, 2, true)", lo, hi, ok)
+			}
+		})
+	}
+}
+
+func TestSharedLineSameCallerDedupe(t *testing.T) {
+	const src = `defmodule SharedLib.One do
+  def decorate(x), do: {:one, x}
+end
+defmodule MyApp.Worker do
+  def multi(0), do: SharedLib.One.decorate(0); def multi(x), do: SharedLib.One.decorate(x)
+end
+`
+	s, cleanup := bbServer(t, bbFile{"lib/worker.ex", src})
+	defer cleanup()
+	in, err := s.IncomingCalls(context.Background(), &protocol.CallHierarchyIncomingCallsParams{
+		Item: protocol.CallHierarchyItem{Data: map[string]string{"module": "SharedLib.One", "function": "decorate", "arity": "1"}},
+	})
+	if err != nil || len(in) != 1 || len(in[0].FromRanges) != 1 {
+		t.Fatalf("IncomingCalls = %+v, %v, want 1 caller with 1 FromRange", in, err)
+	}
+}
+
+func TestSelfModuleCursorAndElixirPrefixUnified(t *testing.T) {
+	const src = `defmodule MyApp.Worker.Tools do
+  @type my_t() :: :ok
+  def decorate(x), do: {:tools, x}
+end
+defmodule SharedLib.One do
+  def decorate(x), do: {:one, x}
+end
+defmodule SharedLib.Helper do
+  defmacro __using__(_), do: :ok
+end
+defmodule MyApp.Worker do
+  use SharedLib.Helper
+  alias MyApp.Worker.Tools, as: SharedLib
+  alias __MODULE__.Tools
+  @spec check(__MODULE__.Tools.my_t()) :: :ok
+  def check(x), do: Elixir.SharedLib.One.decorate(x)
+end
+`
+	f := bbFile{"lib/worker.ex", src}
+	s, cleanup := bbServer(t, f)
+	defer cleanup()
+	doc := bbOpen(t, s, f)
+	ctx := context.Background()
+
+	lm, cm := position(t, src, "alias __MODULE__.Tools", "Tools")
+	if r := prepareRenameAt(t, s, doc, lm, cm); r == nil {
+		t.Error("PrepareRename on Tools in `alias __MODULE__.Tools` returned nil")
+	}
+	edit, err := s.RenameEdit(ctx, &protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(doc)},
+			Position:     protocol.Position{Line: lm, Character: cm},
+		},
+		NewName: "Helpers",
+	})
+	if err != nil || edit == nil {
+		t.Fatalf("RenameEdit on `alias __MODULE__.Tools`: edit=%v err=%v", edit, err)
+	}
+	edited := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, f.rel), src)
+	if !strings.Contains(edited, "defmodule MyApp.Worker.Helpers do") || !strings.Contains(edited, "alias __MODULE__.Helpers") {
+		t.Errorf("unexpected module rename output:\n%s", edited)
+	}
+
+	// Re-index original for TypeDefinition & CalleesOf checks
+	s2, cleanup2 := bbServer(t, f)
+	defer cleanup2()
+	doc2 := bbOpen(t, s2, f)
+	lt, ct := position(t, src, "__MODULE__.Tools.my_t()", "my_t")
+	tdefs, err := s2.TypeDefinition(ctx, &protocol.TypeDefinitionParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(doc2)},
+			Position:     protocol.Position{Line: lt, Character: ct},
+		},
+	})
+	if err != nil || len(tdefs) != 1 || tdefs[0].Range.Start.Line != 1 {
+		t.Errorf("TypeDefinition on `__MODULE__.Tools.my_t()` = %+v, %v, want line 2", tdefs, err)
+	}
+	if out, err := s2.CalleesOf("MyApp.Worker", "check"); err != nil || len(out) != 1 || out[0].Module != "SharedLib.One" {
+		t.Errorf("CalleesOf Elixir.SharedLib.One.decorate = %+v, %v, want SharedLib.One", out, err)
+	}
+}
+
+func TestModuleMembersMultiModulePhantomImportAndInterpCalls(t *testing.T) {
+	const src = `defmodule MyApp.User do
+  defstruct email: "a@b.com"
+  def email(), do: "fn"
+end
+defmodule SharedLib.Tools do
+  def tool_fn(x), do: x
+end
+defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      import SharedLib.Tools
+      def injected_fn(x), do: x
+    end
+  end
+end
+defmodule MyApp.WithUse do
+  use SharedLib.Base
+  alias MyApp.User
+  def build(mod), do: struct!(mod)
+  def render(), do: "#{build(User).email} #{%User{}.email} #{1..2 |> tool_fn()}"
+end
+defmodule MyApp.WithoutUse do
+  def bad_call(), do: MyApp.WithUse.tool_fn(1)
+end
+`
+	f := bbFile{"lib/multi.ex", src}
+	s, cleanup := bbServer(t, f)
+	defer cleanup()
+	doc := bbOpen(t, s, f)
+
+	if got := s.ModuleMembers("MyApp.WithoutUse"); len(got) != 0 {
+		t.Errorf("ModuleMembers(MyApp.WithoutUse) leaked sibling injected defs: %+v", got)
+	}
+	if got := s.ModuleMembers("MyApp.WithUse"); len(got) != 1 || got[0].Name != "injected_fn" {
+		t.Errorf("ModuleMembers(MyApp.WithUse) = %+v, want [injected_fn/1]", got)
+	}
+	if out, err := s.CalleesOf("MyApp.WithoutUse", "bad_call"); err != nil || len(out) != 0 {
+		t.Errorf("CalleesOf phantom Consumer.imported_fn = %+v, %v, want empty", out, err)
+	}
+	le, ce := position(t, src, "def email()", "email")
+	if refs := bbLines(referencesAt(t, s, doc, le, ce), s.projectRoot); len(refs) != 0 {
+		t.Errorf("false User.email refs from interp field access: %v", refs)
+	}
+	out, err := s.CalleesOf("MyApp.WithUse", "render")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calleeNames []string
+	for _, cal := range out {
+		calleeNames = append(calleeNames, cal.Module+"."+cal.Function)
+	}
+	slices.Sort(calleeNames)
+	if !slices.Equal(calleeNames, []string{"MyApp.WithUse.build", "SharedLib.Tools.tool_fn"}) {
+		t.Errorf("render callees = %v, want [MyApp.WithUse.build SharedLib.Tools.tool_fn]", calleeNames)
+	}
+}

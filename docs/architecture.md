@@ -76,9 +76,10 @@ the provider's visibility and kind before exposing candidates as calls.
 `CalleesOf` resolves those calls in its source walk. Rename checks the same
 filters at each call's byte offset. Two calls on a single line can refer to
 different providers even when the name and arity match.
-`readBindings` resolves written aliases and `__MODULE__` at each import.
-`boundImports` adds aliases supplied by `use` and applies `ImportOptions.After`,
-also used by the indexer. A repeated `except:` narrows the previous selection.
+`readBindings` resolves written aliases, `use`-injected aliases (`expandUseAliases`),
+and `__MODULE__` in source order at each directive. `Server.bindings` expands
+`use` imports and applies `ImportOptions.After`, also used by the indexer.
+A repeated `except:` narrows the previous selection.
 Read the directives in source order, since a short alias and the full name can
 refer to the same module. Ordinary grouping parentheses preserve the bindings.
 `ScanInlineBindings` identifies the extent of a grouped keyword body, including
@@ -125,7 +126,7 @@ Elixir rejects ambiguous calls. While editing, Dexter prefers a quoted local def
 
 A function injected by a module-level `use` can be called earlier in the module. Imports and macros take effect at the directive. A bare call inside the quote can name the injected function, while a call inside `unquote` runs in the injector. Dexter keeps the quote's declaration location so a same-named export of the injector stays separate. The editor declines a rename of the injected definition because an edit by module and name alone can change the injector's export.
 
-For **module references** (e.g. `Foo.bar`), `resolveModuleWithNesting` handles implicit aliases from nested `defmodule` by walking up enclosing parent modules.
+For **module references** (e.g. `Foo.bar`, `__MODULE__.bar`, `Elixir.Foo.bar`), `resolveCursorModule` resolves `__MODULE__` (skipping `quote` blocks outside `unquote(...)`), written and `use`-injected aliases, and implicit aliases from nested `defmodule` (`resolveModuleWithNesting`). Qualified calls to `quote`-injected functions resolve through `lookupQuotedThroughUseOf` (which excludes imports inside `__using__`, since Elixir does not export those on the consumer module).
 
 ## Use-chain resolution
 
@@ -142,10 +143,10 @@ A parsed body (`usingBody`) holds:
 
 The statements before the quote, in the `__using__` body and in a helper that builds the quote, are read by one `optBinder` (`internal/lsp/use_options.go`): the edits of each options variable (`Keyword.put/put_new/update/delete/drop/take/merge/validate!`, `++`, pipes), the reads of one option (`Keyword.get/pop/fetch!`, `opts[:key] || Default`, `{:ok, mod} = Keyword.fetch(...)`), and the variables that hold a module or a keyword literal. A value that Dexter cannot read (a call, an `if`) is `unknownOpt`; a whole options variable that it cannot read gets the `unknown` edit, and then each of its keys is unknown. A match in a block (an `if`, a `fn`) does not change the variables after the block. The parsed `__using__` is the module's own clause that takes a keyword list, not one of a nested module, and not a clause for an atom. Go-to-definition gives the `use` line for an unknown value only when some `__using__` body of the workspace can inject the name (`unknownChainCanInject`).
 
-`parseUsingBody` uses the tokenizer to walk the `__using__` body directly on the token stream. This avoids line-joining heuristics and correctly handles heredocs in moduledocs (which previously caused a regression where `bracketDepth` in line-based joining treated `#` inside markdown links as comments, cascading into file-wide line merges). It handles three forms:
+`parseUsingBodyClause` uses the tokenizer to walk the `__using__` body directly on the token stream. This avoids line-joining heuristics and correctly handles heredocs in moduledocs (which previously caused a regression where `bracketDepth` in line-based joining treated `#` inside markdown links as comments, cascading into file-wide line merges). It handles three forms:
 - `defmacro __using__` — standard form
 - `using opts do` — ExUnit.CaseTemplate form (only when `use ExUnit.CaseTemplate` is present)
-- Function delegation — when the body calls a local helper like `using_block(opts)`, `parseHelperQuoteBlock` finds the function definition and parses its `quote do` body
+- Function delegation — when the body calls a local helper like `using_block(opts)`, `parseHelperQuoteBody` finds the function definition and parses its `quote do` body
 
 ### Atom dispatch (`use MyAppWeb, :controller`)
 

@@ -357,8 +357,8 @@ end`)
 	if len(after[path]) != 1 || after[path][0] != "MyApp.Template" || before[path][0] != "SharedLib.Provider" {
 		t.Fatalf("providers before %v, after %v", before, after)
 	}
-	if entries := s.loadUsingEntries(); len(entries) != 0 {
-		t.Fatalf("stale __using__ definitions: %v", entries)
+	if entries := s.loadUsingEntries(); len(entries) != 1 || entries[0].module != "MyApp.Template" {
+		t.Fatalf("expected CaseTemplate provider only, got %v", entries)
 	}
 }
 

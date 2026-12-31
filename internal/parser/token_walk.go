@@ -241,7 +241,7 @@ func (targets *PipeTargets) add(source []byte, tokens []Token, from int) {
 	switch w.CurrentKind() {
 	case TokModule:
 		_, dot := CollectModuleName(source, tokens, len(tokens), name)
-		if fn := remoteFunctionToken(tokens, len(tokens), dot); fn >= 0 {
+		if fn := remoteFunctionToken(source, tokens, len(tokens), dot); fn >= 0 {
 			last = fn
 		}
 	case TokFn:

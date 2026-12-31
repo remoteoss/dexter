@@ -175,6 +175,9 @@ func NestedModuleName(raw, current string) (name, aliasShort, aliasFull string) 
 // `Accounts.Users` becomes `SharedLib.Accounts.Users`. It leaves __MODULE__
 // alone — see resolveModule for that.
 func ExpandAliasPrefix(modRef string, aliases map[string]string) string {
+	if rest, ok := strings.CutPrefix(modRef, "Elixir."); ok && len(rest) > 0 && rest[0] >= 'A' && rest[0] <= 'Z' {
+		return rest
+	}
 	if len(aliases) == 0 {
 		return modRef
 	}
