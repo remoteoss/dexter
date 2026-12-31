@@ -2290,7 +2290,7 @@ func (s *Server) definition(ctx context.Context, params *protocol.DefinitionPara
 		// In a typespec the bare name is the type, everywhere else the function.
 		if fullModule == enclosingModule {
 			find := func(name string) (int, bool) { return tf.findDefinitionInModule(name, fullModule, false) }
-			if tf.InTypespec(lineNum) {
+			if tf.InTypespecAt(lineNum, col) {
 				find = func(name string) (int, bool) { return tf.findDefinitionInModule(name, fullModule, true) }
 			} else if arity, ok := tf.callArityAt(lineNum, col, functionName); ok {
 				// The heads of the module the call resolved to.
@@ -2305,7 +2305,7 @@ func (s *Server) definition(ctx context.Context, params *protocol.DefinitionPara
 		}
 
 		kind := NameKindCallable
-		if tf.InTypespec(lineNum) {
+		if tf.InTypespecAt(lineNum, col) {
 			kind = NameKindType
 		}
 		arity, hasArity := tf.callArityAt(lineNum, col, functionName)
@@ -2349,7 +2349,7 @@ func (s *Server) definition(ctx context.Context, params *protocol.DefinitionPara
 
 	if functionName != "" {
 		kind := NameKindCallable
-		if tf.InTypespec(lineNum) {
+		if tf.InTypespecAt(lineNum, col) {
 			kind = NameKindType
 		}
 		arity, hasArity := tf.callArityAt(lineNum, col, functionName)
@@ -2464,8 +2464,8 @@ func byArityAt(tf *TokenizedFile, lineNum, col int, name string, results []store
 	return filterArity(results, NameLookupOptions{CallArity: arity, HasArity: true})
 }
 
-func byKindForContext(tf *TokenizedFile, lineNum int, results []store.LookupResult) []store.LookupResult {
-	if tf.InTypespec(lineNum) {
+func byKindForContext(tf *TokenizedFile, lineNum, col int, results []store.LookupResult) []store.LookupResult {
+	if tf.InTypespecAt(lineNum, col) {
 		return filterToTypes(results)
 	}
 	return filterOutTypes(results)
@@ -3713,7 +3713,10 @@ func (s *Server) lookupQuotedThroughUseOf(fullModule, functionName string) (inje
 	if !ok {
 		return "", nil
 	}
-	calls := s.moduleUseCalls(fileText, fullModule)
+	return s.lookupQuotedThroughUseCalls(s.moduleUseCalls(fileText, fullModule), functionName)
+}
+
+func (s *Server) lookupQuotedThroughUseCalls(calls []UseCall, functionName string) (injector string, rows []store.LookupResult) {
 	visited := make(map[string]bool)
 	for i := len(calls) - 1; i >= 0; i-- {
 		match := s.lookupUsing(calls[i].Module, functionName, calls[i].dispatchAtom(), calls[i].Opts, visited, -1, false)
@@ -3725,6 +3728,38 @@ func (s *Server) lookupQuotedThroughUseOf(fullModule, functionName string) (inje
 		}
 	}
 	return "", nil
+}
+
+func hasDirectCallable(defs []store.LookupResult, arity int, hasArity bool) bool {
+	for _, d := range defs {
+		if parser.IsFunctionKind(d.Kind) && (!hasArity || d.Arity == arity) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasUnoverriddenQuotedCallable reports whether quoted injects at least one
+// callable arity that direct does not explicitly define as a callable.
+func hasUnoverriddenQuotedCallable(direct, quoted []store.LookupResult) bool {
+	if len(quoted) == 0 {
+		return false
+	}
+	var directArities map[int]bool
+	for _, d := range direct {
+		if parser.IsFunctionKind(d.Kind) {
+			if directArities == nil {
+				directArities = make(map[int]bool, len(direct))
+			}
+			directArities[d.Arity] = true
+		}
+	}
+	for _, q := range quoted {
+		if parser.IsFunctionKind(q.Kind) && !directArities[q.Arity] {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) lookupThroughUseCalls(useCalls []UseCall, functionName string, followDelegates bool) []store.LookupResult {
@@ -4513,7 +4548,106 @@ func (s *Server) buildOptionInjectorGraph() optionInjectors {
 // A functionName narrows the result to calls of that function through the
 // injected alias (`Repo.all(...)` for MyApp.Repo.all); empty matches the
 // module itself and every module under it.
+// filterOverriddenDirectCallRefs drops indexed qualified call rows where an
+// earlier local alias was overridden before the call by a `use`-injected alias.
+// Files with no preceding `use` line are kept without reading or tokenizing.
+func (s *Server) filterOverriddenDirectCallRefs(module, function string, refs []store.ReferenceResult) []store.ReferenceResult {
+	return s.filterOverriddenDirectCallRefsInModules([]string{module}, function, refs)
+}
+
+func (s *Server) filterOverriddenDirectCallRefsInModules(modules []string, function string, refs []store.ReferenceResult) []store.ReferenceResult {
+	if function == "" || len(refs) == 0 || len(modules) == 0 {
+		return refs
+	}
+	var useLinesByFile map[string]map[int]bool
+	var tfByFile map[string]*TokenizedFile
+	var quotesByFile map[string]*quoteSpans
+	kept := refs[:0]
+	for _, r := range refs {
+		if r.Kind != "call" {
+			kept = append(kept, r)
+			continue
+		}
+		if useLinesByFile == nil {
+			useLinesByFile = make(map[string]map[int]bool)
+		}
+		useLines, ok := useLinesByFile[r.FilePath]
+		if !ok {
+			useLines, _ = s.store.UseLines(r.FilePath)
+			useLinesByFile[r.FilePath] = useLines
+		}
+		hasPrecedingUse := false
+		for ul := range useLines {
+			if ul <= r.Line {
+				hasPrecedingUse = true
+				break
+			}
+		}
+		if !hasPrecedingUse {
+			kept = append(kept, r)
+			continue
+		}
+		if tfByFile == nil {
+			tfByFile = make(map[string]*TokenizedFile)
+			quotesByFile = make(map[string]*quoteSpans)
+		}
+		tf, loaded := tfByFile[r.FilePath]
+		if !loaded {
+			if text, _, found := s.readFileText(r.FilePath); found {
+				tf = NewTokenizedFile(text)
+			}
+			tfByFile[r.FilePath] = tf
+			quotesByFile[r.FilePath] = &quoteSpans{}
+		}
+		if tf == nil || s.lineHasQualifiedCallToModules(tf, quotesByFile[r.FilePath], r.Line, modules, function) {
+			kept = append(kept, r)
+		}
+	}
+	return kept
+}
+
+func (s *Server) lineHasQualifiedCallToModules(tf *TokenizedFile, quotes *quoteSpans, line int, modules []string, function string) bool {
+	enclosing := extractEnclosingModuleFromTokens(tf.source, tf.tokens, line-1)
+	checkStream := func(toks []parser.Token, isInterp bool) bool {
+		n := len(toks)
+		start := sort.Search(n, func(k int) bool { return toks[k].Line >= line })
+		for i := start; i < n && toks[i].Line == line; i++ {
+			if toks[i].Kind != parser.TokIdent || parser.TokenText(tf.source, toks[i]) != function {
+				continue
+			}
+			q, qualified := splitCallQualifier(tf.source, toks, i)
+			if !qualified || q == "" {
+				continue
+			}
+			var resolved string
+			if rest, ok := strings.CutPrefix(q, "__MODULE__"); ok {
+				if quotes.inCallerQuote(tf.source, tf.tokens, tf.interpSpans, toks[i].Start) {
+					continue
+				}
+				if enclosing != "" {
+					resolved = enclosing + rest
+				}
+			} else {
+				col := toks[i].Start - tf.lineStarts[line-1]
+				if isInterp {
+					col = toks[i].Start - bytes.LastIndexByte(tf.source[:toks[i].Start], '\n') - 1
+				}
+				resolved = parser.ResolveModuleRef(q, s.aliasesAt(tf, line-1, col), enclosing)
+			}
+			if slices.Contains(modules, resolved) {
+				return true
+			}
+		}
+		return false
+	}
+	return checkStream(tf.tokens, false) || len(tf.interp) > 0 && checkStream(tf.interp, true)
+}
+
 func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs []store.ModuleReferenceResult, moduleSitesOnly bool) ([]injectedAliasReference, map[string]*importScanFile) {
+	return s.injectedAliasRefsVisited(targetModule, functionName, targetRefs, moduleSitesOnly, map[string]bool{targetModule: true})
+}
+
+func (s *Server) injectedAliasRefsVisited(targetModule, functionName string, targetRefs []store.ModuleReferenceResult, moduleSitesOnly bool, visited map[string]bool) ([]injectedAliasReference, map[string]*importScanFile) {
 	aliases := s.findInjectedAliasesFor(targetModule, targetRefs)
 	if len(aliases) == 0 {
 		return nil, nil
@@ -4644,6 +4778,41 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 		// Candidates come first: only a file holding one can yield a result, and
 		// an injector is typically used by far more files than contain the name.
 		// Tokenizing just those files is what keeps a hot target affordable.
+		// Discover any `use` sites of an injector that were themselves written
+		// via an injected alias (`use Root; use Base`), without touching
+		// already-visited targets or reading direct consumers prematurely.
+		var aliasedUseRefs map[string][]store.ReferenceResult
+		var extraUseFiles []string
+		extraSeen := make(map[string]bool)
+		for _, inj := range ia.injectors {
+			if visited[inj] {
+				continue
+			}
+			injModRefs, err := s.store.LookupReferences(inj, "")
+			if err != nil || len(injModRefs) == 0 {
+				continue
+			}
+			nextVisited := maps.Clone(visited)
+			nextVisited[inj] = true
+			expanded := s.withInjectedAliasReferencesVisited(inj, "", injModRefs, nil, nextVisited)
+			if len(expanded) == 0 {
+				continue
+			}
+			if aliasedUseRefs == nil {
+				aliasedUseRefs = make(map[string][]store.ReferenceResult)
+			}
+			for _, r := range expanded {
+				if r.Kind == "use" {
+					aliasedUseRefs[inj] = append(aliasedUseRefs[inj], r)
+					if !extraSeen[r.FilePath] {
+						extraSeen[r.FilePath] = true
+						extraUseFiles = append(extraUseFiles, r.FilePath)
+					}
+				}
+			}
+		}
+
+		firstSeg, _, _ := strings.Cut(ia.shortName, ".")
 		var functionRefs []store.ReferenceResult
 		var prefixRefs []store.ModuleReferenceResult
 		candidateFiles := make(map[string]bool)
@@ -4654,6 +4823,18 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 			refs, err := s.store.LookupReferencesInModules([]string{ia.shortName}, functionName)
 			if err != nil {
 				continue
+			}
+			// A consumer with an earlier local alias (`alias One, as: Tools; use Base`)
+			// had `Tools.work()` indexed under `One` instead of `Tools`.
+			if shadowed, sErr := s.store.LookupShadowedConsumerRefs(ia.injectors, extraUseFiles, firstSeg, functionName, ia.shortName); sErr == nil {
+				for _, r := range shadowed {
+					if r.Kind == "import" {
+						shortImports = append(shortImports, r)
+						candidateFiles[r.FilePath] = true
+						continue
+					}
+					refs = append(refs, r)
+				}
 			}
 			// A later "import Short, only: []" has no function row,
 			// but can still clear an earlier direct or use-injected import.
@@ -4687,6 +4868,13 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 				prefixRefs = append(prefixRefs, r)
 				candidateFiles[r.FilePath] = true
 			}
+			if shadowed, sErr := s.store.LookupShadowedConsumerModuleRefs(ia.injectors, extraUseFiles, firstSeg, ia.shortName, moduleSitesOnly); sErr == nil {
+				for _, r := range shadowed {
+					r.Module = ia.shortName
+					prefixRefs = append(prefixRefs, r)
+					candidateFiles[r.FilePath] = true
+				}
+			}
 		}
 		if len(candidateFiles) == 0 {
 			continue
@@ -4702,7 +4890,9 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 			cacheKey := inj + "\x00" + ia.shortName + "\x00" + ia.module
 			sites, ok := useSiteCache[cacheKey]
 			if !ok {
-				if refs, err := s.store.LookupReferences(inj, ""); err == nil {
+				refs, err := s.store.LookupReferences(inj, "")
+				if err == nil || len(aliasedUseRefs[inj]) > 0 {
+					refs = append(refs, aliasedUseRefs[inj]...)
 					for _, r := range refs {
 						if r.Kind != "use" || !candidateFiles[r.FilePath] {
 							continue
@@ -4850,7 +5040,16 @@ func (s *Server) withInjectedAliasReferences(fullModule, functionName string, mo
 	return out
 }
 
+func (s *Server) withInjectedAliasReferencesVisited(fullModule, functionName string, moduleRefs, direct []store.ReferenceResult, visited map[string]bool) []store.ReferenceResult {
+	out, _ := s.withInjectedAliasBindingsVisited(fullModule, functionName, moduleRefs, direct, visited)
+	return out
+}
+
 func (s *Server) withInjectedAliasBindings(fullModule, functionName string, moduleRefs, direct []store.ReferenceResult) ([]store.ReferenceResult, map[string]*importScanFile) {
+	return s.withInjectedAliasBindingsVisited(fullModule, functionName, moduleRefs, direct, map[string]bool{fullModule: true})
+}
+
+func (s *Server) withInjectedAliasBindingsVisited(fullModule, functionName string, moduleRefs, direct []store.ReferenceResult, visited map[string]bool) ([]store.ReferenceResult, map[string]*importScanFile) {
 	if len(moduleRefs) == 0 {
 		return direct, nil
 	}
@@ -4863,7 +5062,7 @@ func (s *Server) withInjectedAliasBindings(fullModule, functionName string, modu
 			Kind:     r.Kind,
 		})
 	}
-	injected, bindings := s.injectedAliasRefs(fullModule, functionName, adapted, functionName == "")
+	injected, bindings := s.injectedAliasRefsVisited(fullModule, functionName, adapted, functionName == "", visited)
 	out := direct
 	for _, r := range injected {
 		// A module lookup answers with the alias/import/use sites that name
@@ -6522,7 +6721,7 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 			// bare name is the type, everywhere else the function.
 			if fullModule == currentModule {
 				find := func(name string) (int, bool) { return tf.findDefinitionInModule(name, fullModule, false) }
-				if tf.InTypespec(lineNum) {
+				if tf.InTypespecAt(lineNum, col) {
 					find = func(name string) (int, bool) { return tf.findDefinitionInModule(name, fullModule, true) }
 				} else if arity, ok := tf.callArityAt(lineNum, col, functionName); ok {
 					// The heads of the module the call resolved to.
@@ -6542,7 +6741,7 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 				results, err = s.store.LookupFunction(fullModule, functionName)
 			}
 			if err == nil && len(results) > 0 {
-				hits := byArityAt(tf, lineNum, col, functionName, byKindForContext(tf, lineNum, results))
+				hits := byArityAt(tf, lineNum, col, functionName, byKindForContext(tf, lineNum, col, results))
 				return s.hoverFromFile(functionName, hits[0])
 			}
 		}
@@ -6599,7 +6798,7 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 			results = filterOutTypes(s.lookupThroughUseOfWithFollow(fullModule, functionName, s.followDelegates))
 		}
 		if err == nil && len(results) > 0 {
-			hit := byArityAt(tf, lineNum, col, functionName, byKindForContext(tf, lineNum, results))[0]
+			hit := byArityAt(tf, lineNum, col, functionName, byKindForContext(tf, lineNum, col, results))[0]
 			doc, spec, signature, ok := s.hoverParts(functionName, hit)
 			if !ok {
 				return nil, nil
@@ -6825,15 +7024,18 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 			// Reject stdlib and dependency symbols
 			var defPaths []string
 			if functionName != "" {
-				if results, err := s.store.LookupFunction(fullModule, functionName); err == nil {
-					for _, r := range results {
-						defPaths = append(defPaths, r.FilePath)
+				direct, err := s.store.LookupFunction(fullModule, functionName)
+				if _, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName); hasUnoverriddenQuotedCallable(direct, qRows) {
+					return nil, nil
+				}
+				if err == nil {
+					for _, r := range direct {
+						if parser.IsFunctionKind(r.Kind) {
+							defPaths = append(defPaths, r.FilePath)
+						}
 					}
 				}
 				if len(defPaths) == 0 {
-					if _, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName); len(qRows) > 0 {
-						return nil, nil
-					}
 					for _, r := range s.lookupThroughUseOf(fullModule, functionName) {
 						defPaths = append(defPaths, r.FilePath)
 					}
@@ -6976,7 +7178,7 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 						},
 					})
 				}
-				if !tf.InTypespec(lineNum) {
+				if !tf.InTypespecAt(lineNum, col) {
 					s.debugf("References: returning %d variable occurrences", len(locations))
 					return locations, nil
 				}
@@ -7023,9 +7225,10 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 			}
 		} else {
 			fullModule = s.resolveCursorModule(tf, moduleRef, docPath, lineNum, col, true)
-			if fullModule != "" && functionName != "" && !tf.InTypespec(lineNum) {
-				if direct, _ := s.store.LookupFunction(fullModule, functionName); len(direct) == 0 {
-					if injMod, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName); len(qRows) > 0 {
+			if fullModule != "" && functionName != "" && !tf.InTypespecAt(lineNum, col) {
+				curArity, _, curHasArity := tf.arityRangeAt(lineNum, col, functionName)
+				if direct, _ := s.store.LookupFunction(fullModule, functionName); !hasDirectCallable(direct, curArity, curHasArity) {
+					if injMod, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName); hasDirectCallable(qRows, curArity, curHasArity) {
 						fullModule, quoted = injMod, qRows
 					}
 				}
@@ -7042,7 +7245,7 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 	kind := NameKindCallable
 	if functionName == "" {
 		kind = NameKindAny
-	} else if tf.InTypespec(lineNum) {
+	} else if tf.InTypespecAt(lineNum, col) {
 		kind = NameKindType
 	}
 	// The function at the cursor is one arity of the name (or the range of
@@ -7215,13 +7418,6 @@ func (s *Server) renameEdit(ctx context.Context, params *protocol.RenameParams) 
 			var fullModule string
 			if moduleRef != "" {
 				fullModule = s.resolveCursorModule(tf, moduleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, false)
-				if fullModule != "" {
-					if direct, _ := s.store.LookupFunction(fullModule, functionName); len(direct) == 0 {
-						if _, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName); len(qRows) > 0 {
-							return nil, fmt.Errorf("cannot safely rename %s inside a use quote", functionName)
-						}
-					}
-				}
 			} else {
 				var quoted []store.LookupResult
 				fullModule, quoted = s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), tf, lineNum, col, functionName)
@@ -7230,6 +7426,10 @@ func (s *Server) renameEdit(ctx context.Context, params *protocol.RenameParams) 
 				}
 			}
 			if fullModule != "" {
+				direct, _ := s.store.LookupFunction(fullModule, functionName)
+				if _, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName); hasUnoverriddenQuotedCallable(direct, qRows) {
+					return nil, fmt.Errorf("cannot safely rename %s inside a use quote", functionName)
+				}
 				if !isValidFunctionName(params.NewName) {
 					return nil, fmt.Errorf("invalid function name %q: must match [a-z_][a-z0-9_?!]*", params.NewName)
 				}
@@ -10204,18 +10404,22 @@ func (s *Server) PrepareCallHierarchy(ctx context.Context, params *protocol.Call
 		}
 	}
 
+	// The function at the cursor is one arity of the name.
+	arity, _, hasArity := tf.arityRangeAt(lineNum, col, functionName)
+
 	displayModule := fullModule
 	dataModule := fullModule
 	quoted := len(defResults) > 0
 	var err error
 	if !quoted {
 		defResults, err = s.store.LookupFunction(fullModule, functionName)
+		defResults = filterLookupKind(defResults, NameKindCallable)
 	}
-	if err == nil && len(defResults) == 0 && len(generatedFunctions) == 0 {
-		if injMod, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName); len(qRows) > 0 {
-			dataModule, defResults, quoted = injMod, qRows, true
-		} else {
-			defResults = s.lookupThroughUseOfWithFollow(fullModule, functionName, false)
+	if err == nil && !quoted && !hasDirectCallable(defResults, arity, hasArity) && len(generatedFunctions) == 0 {
+		if injMod, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName); hasDirectCallable(qRows, arity, hasArity) {
+			dataModule, defResults, quoted = injMod, filterLookupKind(qRows, NameKindCallable), true
+		} else if len(defResults) == 0 {
+			defResults = filterLookupKind(s.lookupThroughUseOfWithFollow(fullModule, functionName, false), NameKindCallable)
 		}
 	}
 	if err != nil || len(defResults) == 0 {
@@ -10230,9 +10434,6 @@ func (s *Server) PrepareCallHierarchy(ctx context.Context, params *protocol.Call
 			return nil, nil
 		}
 	}
-
-	// The function at the cursor is one arity of the name.
-	arity, _, hasArity := tf.arityRangeAt(lineNum, col, functionName)
 	if hasArity {
 		defResults = filterArity(defResults, NameLookupOptions{CallArity: arity, HasArity: true})
 	}

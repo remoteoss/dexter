@@ -334,6 +334,8 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 	} else {
 		if function == "" {
 			moduleRefs = refResults
+		} else {
+			refResults = s.filterOverriddenDirectCallRefs(module, function, refResults)
 		}
 		var aliasBindings map[string]*importScanFile
 		refResults, aliasBindings = s.withInjectedAliasBindings(module, function, moduleRefs, refResults)

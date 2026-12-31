@@ -2,6 +2,7 @@ package lsp
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -817,4 +818,650 @@ end
 	if !slices.Equal(calleeNames, []string{"MyApp.WithUse.build", "SharedLib.Tools.tool_fn"}) {
 		t.Errorf("render callees = %v, want [MyApp.WithUse.build SharedLib.Tools.tool_fn]", calleeNames)
 	}
+}
+
+func TestReviewFindingsUnifiedRegressions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("1_shadowed_root_qualifier_rename", func(t *testing.T) {
+		const toolsSrc = `defmodule Tools do
+  def run(), do: :root
+end
+`
+		const otherSrc = `defmodule SharedLib.Other do
+  def run(), do: :other
+end
+`
+		const callerSrc = `defmodule MyApp.Caller do
+  alias SharedLib.Other, as: Tools
+  def both(), do: {Elixir.Tools.run(), Tools.run()}
+end
+`
+		fTools := bbFile{"lib/tools.ex", toolsSrc}
+		fOther := bbFile{"lib/other.ex", otherSrc}
+		fCaller := bbFile{"lib/caller.ex", callerSrc}
+		s, cleanup := bbServer(t, fTools, fOther, fCaller)
+		defer cleanup()
+		toolsDoc := bbOpen(t, s, fTools)
+		bbOpen(t, s, fOther)
+		callerDoc := bbOpen(t, s, fCaller)
+
+		l, c := position(t, toolsSrc, "def run()", "run")
+		edit := renameAt(t, s, toolsDoc, l, c, "exec")
+		gotTools := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, fTools.rel), toolsSrc)
+		gotCaller := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, fCaller.rel), callerSrc)
+		const wantCaller = `defmodule MyApp.Caller do
+  alias SharedLib.Other, as: Tools
+  def both(), do: {Elixir.Tools.exec(), Tools.run()}
+end
+`
+		if gotCaller != wantCaller {
+			t.Fatalf("shadowed qualifier rename:\n%s\nwant:\n%s", gotCaller, wantCaller)
+		}
+		if len(edit.Changes[protocol.DocumentURI(callerDoc)]) != 1 {
+			t.Fatalf("expected 1 edit on caller line, got %v", edit.Changes[protocol.DocumentURI(callerDoc)])
+		}
+		t.Run("Elixir", func(t *testing.T) {
+			checkElixir(t, gotTools+"\n"+otherSrc+"\n"+gotCaller+"\n{:root, :other} = MyApp.Caller.both()\n")
+		})
+	})
+
+	t.Run("2_macro_local_alias_and_import_before_quote", func(t *testing.T) {
+		const wrongSrc = `defmodule SharedLib.Wrong.Tools do
+  def run(), do: :wrong
+  def macro_only(), do: :macro
+end
+`
+		const rightSrc = `defmodule SharedLib.Right.Tools do
+  def run(), do: :right
+end
+`
+		const innerSrc = `defmodule SharedLib.Inner do
+  def inner_fn(), do: :inner
+end
+`
+		const baseSrc = `defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    alias SharedLib.Wrong.Tools
+    import SharedLib.Wrong.Tools, only: [macro_only: 0]
+    alias SharedLib.Inner, as: LocalInner
+    quote do
+      import LocalInner
+    end
+  end
+end
+`
+		const consumerSrc = `defmodule MyApp.Consumer do
+  alias SharedLib.Right.Tools
+  use SharedLib.Base
+  import Tools
+  def go(), do: {run(), inner_fn()}
+end
+`
+		fWrong := bbFile{"lib/wrong.ex", wrongSrc}
+		fRight := bbFile{"lib/right.ex", rightSrc}
+		fInner := bbFile{"lib/inner.ex", innerSrc}
+		fBase := bbFile{"lib/base.ex", baseSrc}
+		fConsumer := bbFile{"lib/consumer.ex", consumerSrc}
+		s, cleanup := bbServer(t, fWrong, fRight, fInner, fBase, fConsumer)
+		defer cleanup()
+		bbOpen(t, s, fWrong)
+		rightDoc := bbOpen(t, s, fRight)
+		bbOpen(t, s, fInner)
+		bbOpen(t, s, fBase)
+		consumerDoc := bbOpen(t, s, fConsumer)
+
+		cl, cc := position(t, consumerSrc, "def go(), do: {run()", "run")
+		defs := definitionAt(t, s, consumerDoc, cl, cc)
+		if len(defs) != 1 || defs[0].URI != protocol.DocumentURI(rightDoc) {
+			t.Fatalf("Definition(run) = %+v, want %s", defs, rightDoc)
+		}
+		rl, rc := position(t, rightSrc, "def run()", "run")
+		edit := renameAt(t, s, rightDoc, rl, rc, "exec")
+		gotRight := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, fRight.rel), rightSrc)
+		gotConsumer := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, fConsumer.rel), consumerSrc)
+		const wantConsumer = `defmodule MyApp.Consumer do
+  alias SharedLib.Right.Tools
+  use SharedLib.Base
+  import Tools
+  def go(), do: {exec(), inner_fn()}
+end
+`
+		if gotConsumer != wantConsumer {
+			t.Fatalf("consumer after rename:\n%s\nwant:\n%s", gotConsumer, wantConsumer)
+		}
+		t.Run("Elixir", func(t *testing.T) {
+			checkElixir(t, wrongSrc+"\n"+gotRight+"\n"+innerSrc+"\n"+baseSrc+"\n"+gotConsumer+"\n{:right, :inner} = MyApp.Consumer.go()\n")
+		})
+	})
+
+	t.Run("3_injected_rename_and_refs_with_type_or_other_arity", func(t *testing.T) {
+		const baseSrc = `defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      def status(), do: :ok
+      def work(x), do: {:base, x}
+    end
+  end
+end
+`
+		const workerSrc = `defmodule MyApp.Worker do
+  use SharedLib.Base
+  @type status() :: :ok
+  def work(x, y), do: {x, y}
+  def run(), do: status()
+end
+`
+		const callerSrc = `defmodule MyApp.Caller do
+  def a(), do: MyApp.Worker.status()
+  def b(), do: MyApp.Worker.work(1)
+  def c(), do: MyApp.Worker.work(1, 2)
+end
+`
+		fBase := bbFile{"lib/base.ex", baseSrc}
+		fWorker := bbFile{"lib/worker.ex", workerSrc}
+		fCaller := bbFile{"lib/caller.ex", callerSrc}
+		s, cleanup := bbServer(t, fBase, fWorker, fCaller)
+		defer cleanup()
+		bbOpen(t, s, fBase)
+		workerDoc := bbOpen(t, s, fWorker)
+		callerDoc := bbOpen(t, s, fCaller)
+
+		for _, tc := range []struct {
+			doc     string
+			src     string
+			linePat string
+			token   string
+		}{
+			{callerDoc, callerSrc, "MyApp.Worker.status()", "status"},
+			{callerDoc, callerSrc, "MyApp.Worker.work(1)", "work"},
+			{callerDoc, callerSrc, "MyApp.Worker.work(1, 2)", "work"},
+			{workerDoc, workerSrc, "def work(x, y)", "work"},
+		} {
+			l, c := position(t, tc.src, tc.linePat, tc.token)
+			if r, err := s.PrepareRename(ctx, &protocol.PrepareRenameParams{
+				TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+					TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(tc.doc)},
+					Position:     protocol.Position{Line: l, Character: c},
+				},
+			}); err != nil || r != nil {
+				t.Errorf("PrepareRename(%s) = %v, %v, want nil, nil", tc.linePat, r, err)
+			}
+			if edit, err := s.Rename(ctx, &protocol.RenameParams{
+				TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+					TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(tc.doc)},
+					Position:     protocol.Position{Line: l, Character: c},
+				},
+				NewName: "renamed",
+			}); err == nil || edit != nil {
+				t.Errorf("Rename(%s) succeeded unexpectedly: edit=%v err=%v", tc.linePat, edit, err)
+			}
+		}
+
+		sl, sc := position(t, callerSrc, "MyApp.Worker.status()", "status")
+		statusRefs := bbLines(referencesAt(t, s, callerDoc, sl, sc), s.projectRoot)
+		slices.Sort(statusRefs)
+		if !slices.Equal(statusRefs, []string{"lib/caller.ex:2", "lib/worker.ex:5"}) {
+			t.Errorf("References(MyApp.Worker.status) = %v, want [lib/caller.ex:2 lib/worker.ex:5]", statusRefs)
+		}
+		wl, wc := position(t, callerSrc, "MyApp.Worker.work(1)", "work")
+		work1Refs := bbLines(referencesAt(t, s, callerDoc, wl, wc), s.projectRoot)
+		if !slices.Equal(work1Refs, []string{"lib/caller.ex:3"}) {
+			t.Errorf("References(MyApp.Worker.work/1) = %v, want [lib/caller.ex:3]", work1Refs)
+		}
+		items, err := s.PrepareCallHierarchy(ctx, &protocol.CallHierarchyPrepareParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(callerDoc)},
+				Position:     protocol.Position{Line: wl, Character: wc},
+			},
+		})
+		if err != nil || len(items) != 1 || items[0].Range.Start.Line != 4 {
+			t.Errorf("PrepareCallHierarchy(MyApp.Worker.work/1) = %+v, %v, want lib/base.ex:5", items, err)
+		}
+	})
+
+	t.Run("4_aliased_injector_reverse_discovery", func(t *testing.T) {
+		const toolsSrc = `defmodule SharedLib.Tools do
+  def work(), do: :target
+end
+`
+		const decoySrc = `defmodule SharedLib.Decoy do
+  def work(), do: :decoy
+end
+`
+		const rootSrc = `defmodule SharedLib.Root do
+  defmacro __using__(_) do
+    quote do
+      alias SharedLib.App.Base
+    end
+  end
+end
+`
+		const baseSrc = `defmodule SharedLib.App.Base do
+  defmacro __using__(_) do
+    quote do
+      alias SharedLib.Tools
+    end
+  end
+end
+`
+		const consumerSrc = `defmodule MyApp.Consumer do
+  use SharedLib.Root
+  use Base
+  def run(), do: {Tools.work(), SharedLib.Decoy.work()}
+end
+`
+		fTools := bbFile{"lib/tools.ex", toolsSrc}
+		fDecoy := bbFile{"lib/decoy.ex", decoySrc}
+		fRoot := bbFile{"lib/root.ex", rootSrc}
+		fBase := bbFile{"lib/base.ex", baseSrc}
+		fConsumer := bbFile{"lib/consumer.ex", consumerSrc}
+		s, cleanup := bbServer(t, fTools, fDecoy, fRoot, fBase, fConsumer)
+		defer cleanup()
+		toolsDoc := bbOpen(t, s, fTools)
+		bbOpen(t, s, fDecoy)
+		bbOpen(t, s, fRoot)
+		bbOpen(t, s, fBase)
+		bbOpen(t, s, fConsumer)
+
+		tl, tc := position(t, toolsSrc, "def work()", "work")
+		refs := bbLines(referencesAt(t, s, toolsDoc, tl, tc), s.projectRoot)
+		if !slices.Equal(refs, []string{"lib/consumer.ex:4"}) {
+			t.Fatalf("References(SharedLib.Tools.work) = %v, want [lib/consumer.ex:4]", refs)
+		}
+		edit := renameAt(t, s, toolsDoc, tl, tc, "exec")
+		gotTools := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, fTools.rel), toolsSrc)
+		gotConsumer := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, fConsumer.rel), consumerSrc)
+		const wantConsumer = `defmodule MyApp.Consumer do
+  use SharedLib.Root
+  use Base
+  def run(), do: {Tools.exec(), SharedLib.Decoy.work()}
+end
+`
+		if gotConsumer != wantConsumer {
+			t.Fatalf("consumer after rename:\n%s\nwant:\n%s", gotConsumer, wantConsumer)
+		}
+		t.Run("Elixir", func(t *testing.T) {
+			checkElixir(t, gotTools+"\n"+decoySrc+"\n"+rootSrc+"\n"+baseSrc+"\n"+gotConsumer+"\n{:target, :decoy} = MyApp.Consumer.run()\n")
+		})
+	})
+
+	t.Run("5_injected_alias_overriding_earlier_explicit_alias", func(t *testing.T) {
+		const oneSrc = `defmodule SharedLib.One do
+  def work(), do: :one
+end
+`
+		const twoSrc = `defmodule SharedLib.Two do
+  def work(), do: :two
+end
+`
+		const baseSrc = `defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      alias SharedLib.Two, as: Tools
+    end
+  end
+end
+`
+		const workerSrc = `defmodule MyApp.Worker do
+  alias SharedLib.One, as: Tools
+  use SharedLib.Base
+  def run(), do: Tools.work()
+end
+`
+		fOne := bbFile{"lib/one.ex", oneSrc}
+		fTwo := bbFile{"lib/two.ex", twoSrc}
+		fBase := bbFile{"lib/base.ex", baseSrc}
+		fWorker := bbFile{"lib/worker.ex", workerSrc}
+		s, cleanup := bbServer(t, fOne, fTwo, fBase, fWorker)
+		defer cleanup()
+		oneDoc := bbOpen(t, s, fOne)
+		twoDoc := bbOpen(t, s, fTwo)
+		bbOpen(t, s, fBase)
+		bbOpen(t, s, fWorker)
+
+		l1, c1 := position(t, oneSrc, "def work()", "work")
+		if refs1 := bbLines(referencesAt(t, s, oneDoc, l1, c1), s.projectRoot); len(refs1) != 0 {
+			t.Errorf("References(SharedLib.One.work) = %v, want empty", refs1)
+		}
+		l2, c2 := position(t, twoSrc, "def work()", "work")
+		refs2 := bbLines(referencesAt(t, s, twoDoc, l2, c2), s.projectRoot)
+		if !slices.Equal(refs2, []string{"lib/worker.ex:4"}) {
+			t.Fatalf("References(SharedLib.Two.work) = %v, want [lib/worker.ex:4]", refs2)
+		}
+		edit := renameAt(t, s, twoDoc, l2, c2, "exec")
+		gotTwo := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, fTwo.rel), twoSrc)
+		gotWorker := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, fWorker.rel), workerSrc)
+		const wantWorker = `defmodule MyApp.Worker do
+  alias SharedLib.One, as: Tools
+  use SharedLib.Base
+  def run(), do: Tools.exec()
+end
+`
+		if gotWorker != wantWorker {
+			t.Fatalf("worker after rename:\n%s\nwant:\n%s", gotWorker, wantWorker)
+		}
+		t.Run("Elixir", func(t *testing.T) {
+			checkElixir(t, oneSrc+"\n"+gotTwo+"\n"+baseSrc+"\n"+gotWorker+"\n:two = MyApp.Worker.run()\n")
+		})
+	})
+
+	t.Run("6_semicolon_after_use_option_and_unknown_shared_key", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			c2   string
+		}{
+			{"semicolon_option", "defmodule MyApp.C2 do\n  use SharedLib.Base, mod: SharedLib.Two; def go(), do: run()\nend\n"},
+			{"dynamic_option", "defmodule MyApp.C2 do\n  use SharedLib.Base, mod: pick_mod()\n  def go(), do: run()\nend\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fOne := bbFile{"lib/one.ex", "defmodule SharedLib.One do\n  def run(), do: :one\nend\n"}
+				fTwo := bbFile{"lib/two.ex", "defmodule SharedLib.Two do\n  def run(), do: :two\nend\n"}
+				fBase := bbFile{"lib/base.ex", "defmodule SharedLib.Base do\n  defmacro __using__(opts) do\n    m = Keyword.get(opts, :mod, SharedLib.One)\n    quote do\n      import unquote(m), only: [run: 0]\n    end\n  end\nend\n"}
+				fC1 := bbFile{"lib/c1.ex", "defmodule MyApp.C1 do\n  use SharedLib.Base\n  def go(), do: run()\nend\n"}
+				fC2 := bbFile{"lib/c2.ex", tc.c2}
+				s, cleanup := bbServer(t, fOne, fTwo, fBase, fC1, fC2)
+				defer cleanup()
+				oneDoc := bbOpen(t, s, fOne)
+				bbOpen(t, s, fTwo)
+				bbOpen(t, s, fBase)
+				bbOpen(t, s, fC1)
+				bbOpen(t, s, fC2)
+
+				edit, err := s.Rename(ctx, &protocol.RenameParams{
+					TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+						TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(oneDoc)},
+						Position:     protocol.Position{Line: 1, Character: 6},
+					},
+					NewName: "exec",
+				})
+				if err == nil || edit != nil {
+					t.Fatalf("expected shared-key rename refusal for %s, got edit=%v err=%v", tc.name, edit, err)
+				}
+			})
+		}
+	})
+
+	t.Run("7_disabled_and_nested_unquotes", func(t *testing.T) {
+		const src = `defmodule MyApp.Quotes do
+  def helper(), do: :evaluated
+  def q_disabled(), do: quote(unquote: false, do: unquote(__MODULE__.helper()))
+  def q_bind(), do: quote(bind_quoted: [x: __MODULE__.helper()], do: {x, unquote(__MODULE__.helper())})
+  def q_nested() do
+    quote do
+      quote do
+        unquote(__MODULE__.helper())
+      end
+    end
+  end
+end
+`
+		f := bbFile{"lib/quotes.ex", src}
+		s, cleanup := bbServer(t, f)
+		defer cleanup()
+		doc := bbOpen(t, s, f)
+
+		hl, hc := position(t, src, "def helper()", "helper")
+		refs := bbLines(referencesAt(t, s, doc, hl, hc), s.projectRoot)
+		if !slices.Equal(refs, []string{"lib/quotes.ex:4"}) {
+			t.Fatalf("References(helper) = %v, want [lib/quotes.ex:4]", refs)
+		}
+		edit := renameAt(t, s, doc, hl, hc, "renamed")
+		got := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, f.rel), src)
+		const want = `defmodule MyApp.Quotes do
+  def renamed(), do: :evaluated
+  def q_disabled(), do: quote(unquote: false, do: unquote(__MODULE__.helper()))
+  def q_bind(), do: quote(bind_quoted: [x: __MODULE__.renamed()], do: {x, unquote(__MODULE__.helper())})
+  def q_nested() do
+    quote do
+      quote do
+        unquote(__MODULE__.helper())
+      end
+    end
+  end
+end
+`
+		if got != want {
+			t.Fatalf("disabled/nested unquote rename:\n%s\nwant:\n%s", got, want)
+		}
+		t.Run("Elixir", func(t *testing.T) {
+			checkElixir(t, got+"\n:evaluated = MyApp.Quotes.renamed()\n_ = MyApp.Quotes.q_disabled()\n_ = MyApp.Quotes.q_bind()\n_ = MyApp.Quotes.q_nested()\n")
+		})
+	})
+
+	t.Run("8_interpolation_field_cursor", func(t *testing.T) {
+		const src = `defmodule MyApp.User do
+  def email(), do: :fn
+end
+defmodule MyApp.View do
+  def build(_), do: %{email: "a@b.com"}
+  def render(), do: "#{build(MyApp.User).email}"
+end
+`
+		f := bbFile{"lib/view.ex", src}
+		s, cleanup := bbServer(t, f)
+		defer cleanup()
+		doc := bbOpen(t, s, f)
+
+		l, c := position(t, src, "build(MyApp.User).email", "email")
+		if defs := definitionAt(t, s, doc, l, c); len(defs) != 0 {
+			t.Errorf("Definition on interpolated field = %+v, want empty", defs)
+		}
+		if r, err := s.PrepareRename(ctx, &protocol.PrepareRenameParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(doc)},
+				Position:     protocol.Position{Line: l, Character: c},
+			},
+		}); err != nil || r != nil {
+			t.Errorf("PrepareRename on interpolated field = %v, %v, want nil, nil", r, err)
+		}
+	})
+
+	t.Run("9_range_operator_in_interpolation_and_import_rename", func(t *testing.T) {
+		const cfgSrc = `defmodule SharedLib.Config do
+  def max_val(), do: 3
+end
+`
+		const viewSrc = `defmodule MyApp.View do
+  import SharedLib.Config
+  def limit(), do: 2
+  def render(), do: "#{inspect(1..limit())}"
+  def span(), do: Enum.to_list(1..max_val())
+end
+`
+		const rangeOnlySrc = `defmodule MyApp.RangeOnly do
+  import SharedLib.Config
+  def r(), do: Enum.to_list(1..max_val())
+end
+`
+		fCfg := bbFile{"lib/cfg.ex", cfgSrc}
+		fView := bbFile{"lib/view.ex", viewSrc}
+		fRange := bbFile{"lib/range_only.ex", rangeOnlySrc}
+		s, cleanup := bbServer(t, fCfg, fView, fRange)
+		defer cleanup()
+		cfgDoc := bbOpen(t, s, fCfg)
+		viewDoc := bbOpen(t, s, fView)
+		bbOpen(t, s, fRange)
+
+		callees, err := s.CalleesOf("MyApp.View", "render")
+		if err != nil || len(callees) != 1 || callees[0].Function != "limit" {
+			t.Fatalf("CalleesOf(MyApp.View.render) = %+v, %v, want [MyApp.View.limit]", callees, err)
+		}
+		ll, lc := position(t, viewSrc, "def limit()", "limit")
+		editLimit := renameAt(t, s, viewDoc, ll, lc, "cap")
+		gotView1 := bufferAfterEdits(t, editLimit, filepath.Join(s.projectRoot, fView.rel), viewSrc)
+		if !strings.Contains(gotView1, `"#{inspect(1..cap())}"`) {
+			t.Fatalf("interp range rename missed limit():\n%s", gotView1)
+		}
+
+		ml, mc := position(t, cfgSrc, "def max_val()", "max_val")
+		editMax := renameAt(t, s, cfgDoc, ml, mc, "top_val")
+		gotCfg := bufferAfterEdits(t, editMax, filepath.Join(s.projectRoot, fCfg.rel), cfgSrc)
+		gotRange := bufferAfterEdits(t, editMax, filepath.Join(s.projectRoot, fRange.rel), rangeOnlySrc)
+		const wantRange = `defmodule MyApp.RangeOnly do
+  import SharedLib.Config
+  def r(), do: Enum.to_list(1..top_val())
+end
+`
+		if gotRange != wantRange {
+			t.Fatalf("range-only consumer after rename:\n%s\nwant:\n%s", gotRange, wantRange)
+		}
+		t.Run("Elixir", func(t *testing.T) {
+			checkElixir(t, gotCfg+"\n"+gotRange+"\n[1, 2, 3] = MyApp.RangeOnly.r()\n")
+		})
+	})
+
+	t.Run("10_default_arg_delegate_outgoing_callees", func(t *testing.T) {
+		fImpl := bbFile{"lib/impl.ex", "defmodule SharedLib.Impl do\n  def run(x, opts), do: {x, opts}\nend\n"}
+		fFacade := bbFile{"lib/facade.ex", "defmodule SharedLib.Facade do\n  defdelegate run(x, opts \\\\ []), to: SharedLib.Impl\nend\n"}
+		fCaller := bbFile{"lib/caller.ex", "defmodule MyApp.Caller do\n  def go(), do: SharedLib.Facade.run(1)\nend\n"}
+		s, cleanup := bbServer(t, fImpl, fFacade, fCaller)
+		defer cleanup()
+		callees, err := s.CalleesOf("MyApp.Caller", "go")
+		if err != nil || len(callees) != 1 || callees[0].Module != "SharedLib.Facade" || callees[0].Function != "run" || callees[0].Arity != 1 {
+			t.Fatalf("CalleesOf(MyApp.Caller.go) = %+v, %v, want [SharedLib.Facade.run/1]", callees, err)
+		}
+	})
+
+	t.Run("11_same_line_typespec_and_def", func(t *testing.T) {
+		const helperSrc = `defmodule SharedLib.Helpers do
+  def ext_fn(), do: :ext
+end
+`
+		const workerSrc = `defmodule MyApp.Worker do
+  import SharedLib.Helpers
+  @type status() :: :ok
+  def status(), do: :ok
+  @spec run() :: status(); def run(), do: {helper(), ext_fn(), status()}
+  defp helper(), do: :local
+end
+`
+		fHelper := bbFile{"lib/helpers.ex", helperSrc}
+		fWorker := bbFile{"lib/worker.ex", workerSrc}
+		s, cleanup := bbServer(t, fHelper, fWorker)
+		defer cleanup()
+		helperDoc := bbOpen(t, s, fHelper)
+		workerDoc := bbOpen(t, s, fWorker)
+
+		callees, err := s.CalleesOf("MyApp.Worker", "run")
+		if err != nil || len(callees) != 3 {
+			t.Fatalf("CalleesOf(MyApp.Worker.run) = %+v, %v, want 3 callees", callees, err)
+		}
+		tl, tc := position(t, workerSrc, "@spec run() :: status()", "status")
+		tdefs := definitionAt(t, s, workerDoc, tl, tc)
+		if len(tdefs) != 1 || tdefs[0].Range.Start.Line != 2 {
+			t.Errorf("Definition(@spec status) = %+v, want line 3 (@type)", tdefs)
+		}
+		cl := tl
+		cc := uint32(strings.LastIndex(strings.Split(workerSrc, "\n")[cl], "status"))
+		cdefs := definitionAt(t, s, workerDoc, cl, cc)
+		if len(cdefs) != 1 || cdefs[0].Range.Start.Line != 3 {
+			t.Errorf("Definition(def body status) = %+v, want line 4 (def)", cdefs)
+		}
+		hl, hc := position(t, helperSrc, "def ext_fn()", "ext_fn")
+		edit := renameAt(t, s, helperDoc, hl, hc, "renamed_ext")
+		gotWorker := bufferAfterEdits(t, edit, filepath.Join(s.projectRoot, fWorker.rel), workerSrc)
+		if !strings.Contains(gotWorker, "renamed_ext()") {
+			t.Fatalf("rename skipped imported call after same-line @spec:\n%s", gotWorker)
+		}
+	})
+
+	t.Run("12_shared_line_qualified_quoted_and_delegate_callers", func(t *testing.T) {
+		const baseSrc = `defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      def work(), do: :ok
+    end
+  end
+end
+`
+		const implSrc = `defmodule SharedLib.Impl do
+  def target(), do: :ok
+end
+`
+		const facadeSrc = `defmodule SharedLib.Facade do
+  defdelegate target(), to: SharedLib.Impl
+end
+`
+		const workerSrc = `defmodule MyApp.Worker do
+  use SharedLib.Base
+end
+`
+		const callerSrc = `defmodule MyApp.Caller do
+  def a(), do: MyApp.Worker.work(); def b(), do: MyApp.Worker.work()
+  def c(), do: SharedLib.Facade.target(); def d(), do: SharedLib.Facade.target()
+end
+`
+		fBase := bbFile{"lib/base.ex", baseSrc}
+		fImpl := bbFile{"lib/impl.ex", implSrc}
+		fFacade := bbFile{"lib/facade.ex", facadeSrc}
+		fWorker := bbFile{"lib/worker.ex", workerSrc}
+		fCaller := bbFile{"lib/caller.ex", callerSrc}
+		s, cleanup := bbServer(t, fBase, fImpl, fFacade, fWorker, fCaller)
+		defer cleanup()
+		baseDoc := bbOpen(t, s, fBase)
+		implDoc := bbOpen(t, s, fImpl)
+		bbOpen(t, s, fFacade)
+		bbOpen(t, s, fWorker)
+		bbOpen(t, s, fCaller)
+
+		bl, bc := position(t, baseSrc, "def work()", "work")
+		qItems, err := s.PrepareCallHierarchy(ctx, &protocol.CallHierarchyPrepareParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(baseDoc)},
+				Position:     protocol.Position{Line: bl, Character: bc},
+			},
+		})
+		if err != nil || len(qItems) != 1 {
+			t.Fatalf("PrepareCallHierarchy(work) = %+v, %v", qItems, err)
+		}
+		qIn, err := s.IncomingCalls(ctx, &protocol.CallHierarchyIncomingCallsParams{Item: qItems[0]})
+		if err != nil || len(qIn) != 2 {
+			t.Fatalf("IncomingCalls(quoted work) = %+v, %v, want 2 callers (a and b)", qIn, err)
+		}
+
+		il, ic := position(t, implSrc, "def target()", "target")
+		dItems, err := s.PrepareCallHierarchy(ctx, &protocol.CallHierarchyPrepareParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(implDoc)},
+				Position:     protocol.Position{Line: il, Character: ic},
+			},
+		})
+		if err != nil || len(dItems) != 1 {
+			t.Fatalf("PrepareCallHierarchy(target) = %+v, %v", dItems, err)
+		}
+		dIn, err := s.IncomingCalls(ctx, &protocol.CallHierarchyIncomingCallsParams{Item: dItems[0]})
+		if err != nil || len(dIn) != 3 {
+			t.Fatalf("IncomingCalls(delegated target) = %+v, %v, want 3 callers (Facade.target, Caller.c, Caller.d)", dIn, err)
+		}
+	})
+
+	t.Run("13_multi_module_consumer_quoted_references_linear", func(t *testing.T) {
+		measure := func(n int) float64 {
+			const baseSrc = "defmodule SharedLib.Base do\n  defmacro __using__(_) do\n    quote do\n      def work(x), do: x\n    end\n  end\nend\n"
+			var b strings.Builder
+			for i := range n {
+				fmt.Fprintf(&b, "defmodule MyApp.Consumer%d do\n  use SharedLib.Base\n  def run(x), do: work(x)\nend\n", i)
+			}
+			fBase := bbFile{"lib/base.ex", baseSrc}
+			fConsumers := bbFile{"lib/consumers.ex", b.String()}
+			s, cleanup := bbServer(t, fBase, fConsumers)
+			defer cleanup()
+			baseDoc := bbOpen(t, s, fBase)
+			bbOpen(t, s, fConsumers)
+			// Warm caches once, then count per-request allocations.
+			_ = referencesAt(t, s, baseDoc, 3, 10)
+			return testing.AllocsPerRun(3, func() {
+				locs := referencesAt(t, s, baseDoc, 3, 10)
+				if len(locs) != n {
+					t.Fatalf("got %d refs, want %d", len(locs), n)
+				}
+			})
+		}
+		small := measure(8)
+		large := measure(32) // 4x modules: linear stays well under 6x, quadratic is ~16x
+		if large > small*6 {
+			t.Fatalf("multi-module quoted references allocated %.0f objects for 32 modules vs %.0f for 8 (quadratic growth)", large, small)
+		}
+	})
 }

@@ -507,14 +507,86 @@ func ScanQuoteEnd(source []byte, tokens []Token, from int) int {
 // ScanQuoteBody returns the half-open token range of a quote body, including
 // a block's closing end. The options preceding do run outside the quote.
 func ScanQuoteBody(source []byte, tokens []Token, from int) (start, end int) {
+	start, end, _ = ScanQuoteBodyWithOptions(source, tokens, from)
+	return start, end
+}
+
+// ScanQuoteBodyWithOptions returns the half-open token range of a quote body
+// and whether unquote(...) is active inside it (`unquote: false` and
+// `bind_quoted:` both disable unquoting in the body while evaluating options
+// before `do` in the outer scope; see elixir_quote.erl).
+func ScanQuoteBodyWithOptions(source []byte, tokens []Token, from int) (start, end int, allowUnquote bool) {
 	do := ScanQuoteHead(source, tokens, from)
 	if do < 0 {
-		return from, from
+		return from, from, false
 	}
+	allow := !quoteDisablesUnquote(source, tokens, from, do)
 	if tokens[do].Kind == TokDo {
-		return do + 1, ScanBlockEnd(tokens, do)
+		return do + 1, ScanBlockEnd(tokens, do), allow
 	}
-	return do + 2, inlineQuoteEnd(source, tokens, do)
+	return do + 2, inlineQuoteEnd(source, tokens, do), allow
+}
+
+func quoteDisablesUnquote(source []byte, tokens []Token, from, do int) bool {
+	if from >= do {
+		return false
+	}
+	w := NewTokenWalker(source, tokens[:do])
+	w.SetPos(from)
+	last := TokEOF
+	argDepth := 0
+	if tokens[from].Kind == TokOpenParen {
+		argDepth = 1
+	}
+	optionDepth := argDepth
+	for ; w.More(); w.Advance() {
+		kind := w.CurrentKind()
+		switch kind {
+		case TokOpenBracket:
+			if w.Depth() == argDepth && (w.Pos() == from || last == TokOpenParen || last == TokComma) {
+				optionDepth = argDepth + 1
+			}
+		case TokCloseBracket:
+			if w.Depth() == argDepth+1 {
+				optionDepth = argDepth
+			}
+		case TokIdent:
+			if w.Depth() == optionDepth && w.BlockDepth() == 0 && w.PeekKind(1) == TokColon {
+				switch w.CurrentText() {
+				case "bind_quoted":
+					return true
+				case "unquote":
+					val := NextSigToken(tokens, do, w.Pos()+2)
+					if val < do && tokens[val].Kind == TokIdent && TokenText(source, tokens[val]) == "false" {
+						return true
+					}
+				}
+			}
+		case TokOpenBrace:
+			if w.Depth() == optionDepth && w.BlockDepth() == 0 {
+				k := NextSigToken(tokens, do, w.Pos()+1)
+				if k < do && tokens[k].Kind == TokAtom {
+					atom := TokenText(source, tokens[k])
+					comma := NextSigToken(tokens, do, k+1)
+					if comma < do && tokens[comma].Kind == TokComma {
+						if atom == ":bind_quoted" {
+							return true
+						}
+						if atom == ":unquote" {
+							val := NextSigToken(tokens, do, comma+1)
+							if val < do && tokens[val].Kind == TokIdent && TokenText(source, tokens[val]) == "false" {
+								return true
+							}
+						}
+					}
+				}
+			}
+		case TokComment, TokEOL:
+			continue
+		}
+		last = kind
+	}
+	return false
 }
 
 func inlineQuoteEnd(source []byte, tokens []Token, do int) int {

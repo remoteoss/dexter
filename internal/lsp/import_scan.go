@@ -49,14 +49,30 @@ func (q quotedDefs) visible(d inlineDef) bool {
 // A negative offset asks for all the intervals, for references and rename.
 func (s *Server) bindings(directives []scopedImport, offset int) useExpansion {
 	var expansion useExpansion
+	if offset >= 0 {
+		for _, imp := range directives {
+			if imp.start > offset {
+				break
+			}
+			if !imp.inScope(offset) {
+				continue
+			}
+			if imp.use != nil {
+				uc := imp.use
+				expansion.expand(s, imp, uc.Module, uc.dispatchAtom(), uc.Opts, map[string]bool{})
+				continue
+			}
+			imp.filter = imp.opts
+			expansion.imports = append(expansion.imports, imp)
+		}
+		applyImportFilters(expansion.imports)
+		return expansion
+	}
 	for i, imp := range directives {
 		if imp.use != nil {
 			if expansion.imports == nil {
 				expansion.imports = make([]scopedImport, i, len(directives))
 				copy(expansion.imports, directives[:i])
-			}
-			if offset >= 0 && !imp.inScope(offset) {
-				continue
 			}
 			uc := imp.use
 			expansion.expand(s, imp, uc.Module, uc.dispatchAtom(), uc.Opts, map[string]bool{})
@@ -74,6 +90,25 @@ func (s *Server) bindings(directives []scopedImport, offset int) useExpansion {
 	}
 	applyImportFilters(expansion.imports)
 	return expansion
+}
+
+// visibleImportsAt resolves active imports at offset from pre-parsed file
+// directives and the enclosing module's top-level uses, avoiding per-call
+// full-file token walks in multi-module files.
+func (s *Server) visibleImportsAt(directives []scopedImport, ownerUses []UseCall, line, offset int) useExpansion {
+	e := s.bindings(directives, offset)
+	var later useExpansion
+	for _, call := range ownerUses {
+		if call.line <= line {
+			continue
+		}
+		later.expand(s, scopedImport{}, call.Module, call.dispatchAtom(), call.Opts, map[string]bool{})
+	}
+	for _, q := range later.inline {
+		q.later = true
+		e.inline = append(e.inline, q)
+	}
+	return e.activeAt(offset)
 }
 
 func applyImportFilters(imports []scopedImport) {
@@ -210,7 +245,7 @@ func (f *importScanFile) callsOf(name string) []bareCallHit {
 	}
 	var hits []bareCallHit
 	walkBareCalls(f.p.src, f.p.tokens, f.p.interp, f.p.interpSpans, name, true, func(tok parser.Token, arity int) {
-		hits = append(hits, bareCallHit{line: tok.Line, offset: tok.Start, arity: arity, module: f.p.moduleAt(tok.Line), typespec: f.p.inTypespec(tok.Line)})
+		hits = append(hits, bareCallHit{line: tok.Line, offset: tok.Start, arity: arity, module: f.p.moduleAt(tok.Line), typespec: f.p.inTypespecAt(tok.Start)})
 	})
 	f.calls[name] = hits
 	return hits

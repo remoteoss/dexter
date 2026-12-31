@@ -204,7 +204,7 @@ func mayHoldImportSite(text, name string) bool {
 		start := from + j
 		end := start + len(name)
 		from = start + 1
-		if start > 0 && (isIdentByte(text[start-1]) || text[start-1] == '.') {
+		if start > 0 && (isIdentByte(text[start-1]) || text[start-1] == '.' && (start < 2 || text[start-2] != '.')) {
 			continue
 		}
 		if end < len(text) && (isIdentByte(text[end]) || text[end] == '?' || text[end] == '!') {
@@ -545,8 +545,11 @@ func (c *siteCollector) sharedImportKey(injector, module string, imp usingImport
 		}
 		for _, d := range scopedImports(p.src, p.tokens, 0, c.s) {
 			if d.use != nil && d.use.Module == injector {
-				mod, _ := bindingModule(*imp.binding, d.use.Opts)
-				record(mod)
+				if mod, ok := bindingModule(*imp.binding, d.use.Opts); ok {
+					record(mod)
+				} else {
+					other = true
+				}
 				if target && other {
 					return true
 				}

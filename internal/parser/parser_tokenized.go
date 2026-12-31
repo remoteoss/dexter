@@ -114,6 +114,8 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		scopes = scopes[:len(scopes)-1]
 	}
 	quoteDepth, quoteLine, quoteEnd, quoteStart := 0, 0, 0, 0
+	quoteBodyFrom, quoteBodyLimit, quoteEndByte := 0, 0, 0
+	quoteAllowUnquote := false
 	// quoteInMacro is whether the open quote is in a macro's body.
 	quoteInMacro := false
 	// An inline body can start with a quote on a separate line from its head.
@@ -136,6 +138,10 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		if do < 0 {
 			return
 		}
+		bodyStart, bodyEnd, allow := ScanQuoteBodyWithOptions(source, tokens, at+1)
+		if bodyStart >= bodyEnd {
+			return
+		}
 		// At module level a stored quote does not inject into the provider.
 		quoteInMacro = true
 		if at == inlineBodyStart {
@@ -143,16 +149,20 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		} else if len(macroBodies) > 0 {
 			quoteInMacro = macroBodies[len(macroBodies)-1].macro
 		}
-		quoteStart = tokens[do].Start
+		quoteBodyFrom, quoteBodyLimit = bodyStart, bodyEnd
+		quoteStart, quoteEndByte = tokens[bodyStart].Start, tokens[bodyEnd-1].End
+		quoteAllowUnquote = allow
 		if tokens[do].Kind == TokDo {
 			// The do is counted when the walk reaches it.
 			quoteDepth = depth + 1
 		} else {
-			quoteLine, quoteEnd = tokens[do].Line, inlineQuoteEnd(source, tokens, do)
+			quoteLine, quoteEnd = tokens[do].Line, bodyEnd
 		}
 	}
 	leaveQuote := func() {
 		quoteDepth, quoteEnd, quoteStart = 0, 0, 0
+		quoteBodyFrom, quoteBodyLimit, quoteEndByte = 0, 0, 0
+		quoteAllowUnquote = false
 		if quoteAliases != nil {
 			aliases, quoteAliases = quoteAliases, nil
 		}
@@ -224,9 +234,11 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	// selfModuleAt is the module that `__MODULE__` names at offset: the
 	// current module, or none in a quote outside unquote(...), where it is
 	// the module that calls the macro.
-	selfModuleAt := func(line, offset int) string {
-		if inQuote(line) && !InsideUnquote(source, tokens[:n], interpSpans, quoteStart, offset) {
-			return ""
+	selfModuleAt := func(_ int, offset int) string {
+		if quoteBodyLimit > 0 && offset >= quoteStart && offset < quoteEndByte {
+			if !quoteAllowUnquote || !InsideUnquoteRange(source, tokens[:n], interpSpans, quoteBodyFrom, quoteBodyLimit, offset) {
+				return ""
+			}
 		}
 		return currentModule()
 	}
@@ -2271,18 +2283,32 @@ func FollowsDotAt(source []byte, tokens []Token, pos int) bool {
 	return prev >= 0 && tokens[prev].Kind == TokDot && OnlyTriviaBetween(source, tokens[prev].End, tokens[pos].Start)
 }
 
-// InsideUnquote reports whether offset lies inside an unquote(...) or
+// InsideUnquote reports whether offset lies inside an active unquote(...) or
 // unquote_splicing(...) expression after quoteStart, including inside a #{}
 // string interpolation within the quote.
 func InsideUnquote(source []byte, tokens []Token, interpSpans []Span, quoteStart, offset int) bool {
-	if insideUnquoteTokens(source, tokens, TokenAtOffset(tokens, quoteStart), offset) {
-		return true
+	return InsideUnquoteRange(source, tokens, interpSpans, TokenAtOffset(tokens, quoteStart), len(tokens), offset)
+}
+
+// InsideUnquoteRange is InsideUnquote bounded to the half-open quote body
+// tokens[from:limit). In Elixir, any nested quote's body sets unquote=false
+// for the outer quote (while the nested quote's options remain in the outer
+// quote), and an unquote expression may itself contain a new quote.
+func InsideUnquoteRange(source []byte, tokens []Token, interpSpans []Span, from, limit, offset int) bool {
+	if from < 0 || from >= limit || limit > len(tokens) {
+		return false
 	}
-	if tokIdx := TokenAtOffset(tokens, offset); tokIdx >= 0 && tokens[tokIdx].Start < offset {
+	if active, blocked := insideUnquoteTokens(source, tokens, from, limit, offset); active || blocked {
+		return active
+	}
+	quoteStart := tokens[from].Start
+	if tokIdx := TokenAtOffset(tokens[:limit], offset); tokIdx >= from && tokens[tokIdx].Start < offset {
 		for _, sp := range interpSpans {
 			if sp.Start >= quoteStart && sp.Start <= offset && offset < sp.End {
 				frag := source[sp.Start:sp.End]
-				if insideUnquoteTokens(frag, Tokenize(frag), 0, offset-sp.Start) {
+				fragToks := Tokenize(frag)
+				active, _ := insideUnquoteTokens(frag, fragToks, 0, len(fragToks), offset-sp.Start)
+				if active {
 					return true
 				}
 			}
@@ -2291,24 +2317,77 @@ func InsideUnquote(source []byte, tokens []Token, interpSpans []Span, quoteStart
 	return false
 }
 
-func insideUnquoteTokens(source []byte, tokens []Token, from, offset int) bool {
-	if from < 0 {
-		return false
+// insideUnquoteTokens reports (active, blocked), where blocked means offset
+// lies inside a nested quote's body (which suppresses outer unquoting even
+// inside a #{} string interpolation).
+func insideUnquoteTokens(source []byte, tokens []Token, from, limit, offset int) (active, blocked bool) {
+	if from < 0 || from >= limit {
+		return false, false
 	}
-	w := NewTokenWalker(source, tokens)
+	w := NewTokenWalker(source, tokens[:limit])
 	w.SetPos(from)
 	for w.More() && w.Current().Start < offset {
 		pos := w.Pos()
-		unquote := w.CurrentKind() == TokIdent && !FollowsDotAt(source, tokens, pos) && (w.CurrentText() == "unquote" || w.CurrentText() == "unquote_splicing")
+		if w.CurrentKind() == TokIdent && !FollowsDotAt(source, tokens, pos) {
+			switch w.CurrentText() {
+			case "quote":
+				innerStart, innerEnd, _ := ScanQuoteBodyWithOptions(source, tokens[:limit], pos+1)
+				if innerStart < innerEnd {
+					if offset >= tokens[innerStart].Start && offset < tokens[innerEnd-1].End {
+						return false, true
+					}
+					if offset >= tokens[innerEnd-1].End {
+						w.AdvanceTo(innerEnd)
+						continue
+					}
+				}
+			case "unquote", "unquote_splicing":
+				w.Advance()
+				if !w.More() || w.CurrentKind() != TokOpenParen {
+					continue
+				}
+				if end := matchingClose(tokens[:limit], w.Pos()); end >= 0 {
+					if tokens[end].End > offset {
+						if inCallerQuoteTokens(source, tokens, w.Pos()+1, end, offset) {
+							return false, true
+						}
+						return true, false
+					}
+					w.AdvanceTo(end + 1)
+				}
+				continue
+			}
+		}
 		w.Advance()
-		if !unquote || !w.More() || w.CurrentKind() != TokOpenParen {
+	}
+	return false, false
+}
+
+func inCallerQuoteTokens(source []byte, tokens []Token, from, limit, offset int) bool {
+	if from >= limit {
+		return false
+	}
+	w := NewTokenWalker(source, tokens[:limit])
+	w.SetPos(from)
+	for w.More() && w.Current().Start <= offset {
+		pos := w.Pos()
+		w.Advance()
+		if tokens[pos].Kind != TokIdent || FollowsDotAt(source, tokens, pos) || TokenText(source, tokens[pos]) != "quote" {
 			continue
 		}
-		if end := matchingClose(tokens, w.Pos()); end >= 0 {
-			if tokens[end].End > offset {
+		qStart, qEnd, allow := ScanQuoteBodyWithOptions(source, tokens[:limit], pos+1)
+		if qStart >= qEnd {
+			continue
+		}
+		if offset >= tokens[qStart].Start && offset < tokens[qEnd-1].End {
+			if !allow {
 				return true
 			}
-			w.AdvanceTo(end + 1)
+			active, _ := insideUnquoteTokens(source, tokens, qStart, qEnd, offset)
+			return !active
+		}
+		if offset >= tokens[qEnd-1].End {
+			w.AdvanceTo(qEnd)
 		}
 	}
 	return false

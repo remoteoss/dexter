@@ -317,14 +317,16 @@ func (sf *siteFile) ensureTokens() {
 			continue
 		}
 		end := parser.ScanTypespecEnd(src, toks, n, i)
-		for j := i + 1; j <= end && j < n; j++ {
+		for j := i + 1; j < end && j < n; j++ {
 			t := toks[j]
 			head := j == i+1 && kind != parser.TokAttrType
 			if !head && t.Kind == parser.TokIdent && t.End-t.Start == len(name) && string(src[t.Start:t.End]) == name {
 				sf.typeName[t.Start] = true
 			}
 		}
-		i = end
+		if end > i {
+			i = end - 1
+		}
 	}
 	interp := parser.InterpArities{Source: src, Spans: res.InterpSpans}
 	for k, toks := range [][]parser.Token{res.Tokens, res.Interp} {
@@ -593,6 +595,9 @@ func (sf *siteFile) qualifierBefore(lineNum int, line string, col int) (q string
 	// A leading dot or a receiver at the start of the line can continue
 	// a path from a previous line, including MyApp. followed by Worker.run.
 	prefix := strings.TrimRight(line[:col], " \t")
+	if strings.HasSuffix(prefix, "..") {
+		return "", false
+	}
 	if strings.HasSuffix(prefix, ".") {
 		end := len(prefix) - 1
 		q, qualified = qualifierEndingAt(line, end)
@@ -601,7 +606,7 @@ func (sf *siteFile) qualifierBefore(lineNum int, line string, col int) (q string
 			prefix = strings.TrimRight(line[:end-len(q)], " \t")
 		}
 	}
-	if !strings.HasSuffix(prefix, ".") {
+	if !strings.HasSuffix(prefix, ".") || strings.HasSuffix(prefix, "..") {
 		if prefix != "" || lineNum <= 1 {
 			return q, qualified
 		}
@@ -641,11 +646,9 @@ func qualifierEndingAt(line string, end int) (q string, qualified bool) {
 }
 
 // qualifierModule returns the member module that the module expression q on
-// line (1-based) names, or "".
+// line (1-based) names, or "". Always resolve lexical aliases before checking
+// sf.modules so `alias Other, as: Tools` is never mistaken for `Elixir.Tools`.
 func (s *Server) qualifierModule(sf *siteFile, line, col int, q string) string {
-	if slices.Contains(sf.modules, q) {
-		return q
-	}
 	sf.ensureTokens()
 	var resolved string
 	if rest, ok := strings.CutPrefix(q, "__MODULE__"); ok {
@@ -683,8 +686,9 @@ type parsedSource struct {
 	interpSpans []parser.Span
 	lineStarts  []int
 
-	modules  []string // the module at each line; see moduleAt
-	typespec []bool   // the lines in a typespec; see inTypespec
+	modules       []string      // the module at each line; see moduleAt
+	typespec      []bool        // the lines in a typespec; see inTypespec
+	typespecSpans []parser.Span // exact byte intervals of typespecs; see inTypespecAt
 }
 
 // moduleAt is extractEnclosingModuleFromTokens for the 1-based line, from one
@@ -702,34 +706,51 @@ func (p *parsedSource) moduleAt(line int) string {
 	return p.modules[line]
 }
 
-// inTypespec is TokenizedFile.InTypespec for the 1-based line, from one pass
-// over the tokens for all the lines of the file.
-func (p *parsedSource) inTypespec(line int) bool {
-	if p.typespec == nil {
-		n := len(p.tokens)
-		last := 1
-		if n > 0 {
-			last = p.tokens[n-1].Line
-		}
-		p.typespec = make([]bool, last+2)
-		for i := 0; i < n; i++ {
-			switch p.tokens[i].Kind {
-			case parser.TokAttrType, parser.TokAttrSpec, parser.TokAttrCallback:
-				end := parser.ScanTypespecEnd(p.src, p.tokens, n, i)
-				endLine := last + 1
-				if end < n {
-					endLine = p.tokens[end].Line
-				}
-				for l := p.tokens[i].Line; l <= endLine && l < len(p.typespec); l++ {
-					p.typespec[l] = true
-				}
-				if end > i {
-					i = end
-				}
+func (p *parsedSource) buildTypespecs() {
+	if p.typespec != nil {
+		return
+	}
+	n := len(p.tokens)
+	last := 1
+	if n > 0 {
+		last = p.tokens[n-1].Line
+	}
+	p.typespec = make([]bool, last+2)
+	for i := 0; i < n; i++ {
+		switch p.tokens[i].Kind {
+		case parser.TokAttrType, parser.TokAttrSpec, parser.TokAttrCallback:
+			end := parser.ScanTypespecEnd(p.src, p.tokens, n, i)
+			endByte := len(p.src)
+			endLine := last + 1
+			if end < n {
+				endByte = p.tokens[end].Start
+				endLine = p.tokens[end].Line
+			}
+			p.typespecSpans = append(p.typespecSpans, parser.Span{Start: p.tokens[i].Start, End: endByte})
+			for l := p.tokens[i].Line; l <= endLine && l < len(p.typespec); l++ {
+				p.typespec[l] = true
+			}
+			if end > i {
+				i = end - 1
 			}
 		}
 	}
+}
+
+// inTypespec is TokenizedFile.InTypespec for the 1-based line, from one pass
+// over the tokens for all the lines of the file.
+func (p *parsedSource) inTypespec(line int) bool {
+	p.buildTypespecs()
 	return line >= 0 && line < len(p.typespec) && p.typespec[line]
+}
+
+// inTypespecAt reports whether byte offset lies inside a typespec attribute,
+// preserving calls after `;` on `@spec run() :: atom(); def run(), do: f()`.
+func (p *parsedSource) inTypespecAt(offset int) bool {
+	p.buildTypespecs()
+	spans := p.typespecSpans
+	i := sort.Search(len(spans), func(i int) bool { return spans[i].End > offset })
+	return i < len(spans) && spans[i].Start <= offset
 }
 
 // moduleLines returns, for each 1-based line, the module that
@@ -769,21 +790,30 @@ func selfCallLines(p *parsedSource, name string) []int {
 	return lines
 }
 
+type quoteSpan struct {
+	parser.Span
+	from, limit  int
+	allowUnquote bool
+}
+
 // quoteSpans holds disjoint source byte ranges, built on the first self
 // call. Literals include all their interpolations, even on a closing line
 // shared with code outside the quote.
-type quoteSpans []parser.Span
+type quoteSpans []quoteSpan
 
 func (q *quoteSpans) inCallerQuote(src []byte, tokens []parser.Token, interpSpans []parser.Span, offset int) bool {
 	span, ok := q.at(src, tokens, offset)
-	return ok && !parser.InsideUnquote(src, tokens, interpSpans, span.Start, offset)
+	if !ok {
+		return false
+	}
+	return !span.allowUnquote || !parser.InsideUnquoteRange(src, tokens, interpSpans, span.from, span.limit, offset)
 }
 
-func (q *quoteSpans) at(src []byte, tokens []parser.Token, offset int) (parser.Span, bool) {
+func (q *quoteSpans) at(src []byte, tokens []parser.Token, offset int) (quoteSpan, bool) {
 	if *q == nil {
 		*q = quoteSpans{}
 		if !bytes.Contains(src, []byte("quote")) {
-			return parser.Span{}, false
+			return quoteSpan{}, false
 		}
 		w := parser.NewTokenWalker(src, tokens)
 		for w.More() {
@@ -792,9 +822,14 @@ func (q *quoteSpans) at(src []byte, tokens []parser.Token, offset int) (parser.S
 			if tokens[i].Kind != parser.TokIdent || parser.TokenText(src, tokens[i]) != "quote" || parser.FollowsDot(tokens, i) {
 				continue
 			}
-			start, end := parser.ScanQuoteBody(src, tokens, i+1)
+			start, end, allow := parser.ScanQuoteBodyWithOptions(src, tokens, i+1)
 			if start < end {
-				*q = append(*q, parser.Span{Start: tokens[start].Start, End: tokens[end-1].End})
+				*q = append(*q, quoteSpan{
+					Span:         parser.Span{Start: tokens[start].Start, End: tokens[end-1].End},
+					from:         start,
+					limit:        end,
+					allowUnquote: allow,
+				})
 				w.AdvanceTo(end)
 			}
 		}
@@ -802,7 +837,7 @@ func (q *quoteSpans) at(src []byte, tokens []parser.Token, offset int) (parser.S
 	spans := *q
 	i := sort.Search(len(spans), func(i int) bool { return spans[i].End > offset })
 	if i == len(spans) || spans[i].Start > offset {
-		return parser.Span{}, false
+		return quoteSpan{}, false
 	}
 	return spans[i], true
 }

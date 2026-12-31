@@ -229,7 +229,40 @@ func (tf *TokenizedFile) InTypespec(targetLine int) bool {
 			if end >= tf.n || tf.tokens[end].Line >= targetLine1 {
 				return true
 			}
-			i = end
+			if end > i {
+				i = end - 1
+			}
+		}
+	}
+	return false
+}
+
+// InTypespecAt is InTypespec at an exact 0-based (line, col) cursor position,
+// distinguishing `@spec run() :: status(); def run(), do: status()`.
+func (tf *TokenizedFile) InTypespecAt(line, col int) bool {
+	offset := parser.LineColToOffset(tf.lineStarts, line, col)
+	if offset < 0 {
+		return tf.InTypespec(line)
+	}
+	targetLine1 := line + 1
+	for i := 0; i < tf.n; i++ {
+		tok := tf.tokens[i]
+		if tok.Line > targetLine1 || tok.Start > offset {
+			break
+		}
+		switch tok.Kind {
+		case parser.TokAttrType, parser.TokAttrSpec, parser.TokAttrCallback:
+			end := parser.ScanTypespecEnd(tf.source, tf.tokens, tf.n, i)
+			endByte := len(tf.source)
+			if end < tf.n {
+				endByte = tf.tokens[end].Start
+			}
+			if offset >= tok.Start && offset < endByte {
+				return true
+			}
+			if end > i {
+				i = end - 1
+			}
 		}
 	}
 	return false
@@ -565,7 +598,7 @@ func expressionAtCursorImpl(tokens []parser.Token, source []byte, lineStarts []i
 	// include next segment).
 	if tok.Kind == parser.TokDot {
 		next := idx + 1
-		if next < n && isExprToken(tokens[next].Kind) {
+		if next < n && isExprToken(tokens[next].Kind) && parser.OnlyTriviaBetween(source, tok.End, tokens[next].Start) {
 			idx = next
 			tok = tokens[idx]
 		} else {
@@ -605,12 +638,16 @@ func expressionAtCursorImpl(tokens []parser.Token, source []byte, lineStarts []i
 	// cursorIdx is the token the cursor is physically on — used for truncation
 	cursorIdx := idx
 
-	// Walk backward through Dot+Module/Ident chains to find the start
+	// Walk backward through Dot+Module/Ident chains to find the start.
+	// In the reduced #{} interpolation stream, parens and brackets are omitted,
+	// so verify OnlyTriviaBetween across each dot (`#{build(User).email}`).
 	startIdx := idx
 	for startIdx >= 2 {
 		dotIdx := startIdx - 1
 		prevIdx := startIdx - 2
-		if tokens[dotIdx].Kind == parser.TokDot && isExprToken(tokens[prevIdx].Kind) {
+		if tokens[dotIdx].Kind == parser.TokDot && isExprToken(tokens[prevIdx].Kind) &&
+			parser.OnlyTriviaBetween(source, tokens[prevIdx].End, tokens[dotIdx].Start) &&
+			parser.OnlyTriviaBetween(source, tokens[dotIdx].End, tokens[startIdx].Start) {
 			startIdx = prevIdx
 		} else {
 			break
@@ -622,7 +659,9 @@ func expressionAtCursorImpl(tokens []parser.Token, source []byte, lineStarts []i
 	for endIdx+2 < n {
 		dotIdx := endIdx + 1
 		nextIdx := endIdx + 2
-		if tokens[dotIdx].Kind == parser.TokDot && isExprToken(tokens[nextIdx].Kind) {
+		if tokens[dotIdx].Kind == parser.TokDot && isExprToken(tokens[nextIdx].Kind) &&
+			parser.OnlyTriviaBetween(source, tokens[endIdx].End, tokens[dotIdx].Start) &&
+			parser.OnlyTriviaBetween(source, tokens[dotIdx].End, tokens[nextIdx].Start) {
 			endIdx = nextIdx
 		} else {
 			break
@@ -2146,6 +2185,10 @@ func keywordValue(source []byte, tokens []parser.Token, n, k int, sc optScope) s
 	case parser.TokDo:
 		// `use Mod, base: X do`: not a value that goes on.
 		return mod
+	case parser.TokOther:
+		if parser.TokenText(source, tokens[end]) == ";" {
+			return mod
+		}
 	}
 	return unknownOpt
 }
@@ -3013,13 +3056,6 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 		branchUses  []string
 		optUses     []string
 	)
-	recordAlias := func(short, full string) {
-		if aliases == nil {
-			aliases = make(map[string]string)
-		}
-		aliases[short] = full
-		aliasSteps = append(aliasSteps, usingAlias{short: short, full: full, callsBefore: len(transCalls), bindingsBefore: len(optBindings)})
-	}
 	source, tokens := hs.source, hs.tokens
 	n := len(tokens)
 
@@ -3089,8 +3125,28 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 	// unquote evaluates it where the macro is defined.
 	definingModule := extractEnclosingModuleFromTokens(source, tokens, tokens[usingBodyStart].Line-1)
 
-	// Extract file-level aliases for resolution (reuse already-tokenized data)
+	// Extract file-level aliases for resolution (reuse already-tokenized data).
+	// Aliases declared inside __using__ before `quote` stay in macroAliases:
+	// they expand module names inside the quote (Elixir quote hygiene) without
+	// being emitted as aliases into the consumer's scope.
 	fileAliases := hs.providerAliases()
+	macroAliases := maps.Clone(fileAliases)
+	inEmittedQuote := false
+
+	recordAlias := func(short, full string) {
+		if !inEmittedQuote {
+			if macroAliases == nil {
+				macroAliases = make(map[string]string)
+			}
+			macroAliases[short] = full
+			return
+		}
+		if aliases == nil {
+			aliases = make(map[string]string)
+		}
+		aliases[short] = full
+		aliasSteps = append(aliasSteps, usingAlias{short: short, full: full, callsBefore: len(transCalls), bindingsBefore: len(optBindings)})
+	}
 
 	inlineDefs = make(map[string][]inlineDef)
 
@@ -3098,10 +3154,12 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 		if modName == unknownOpt {
 			return modName
 		}
-		if resolved := parser.ResolveModuleRef(modName, aliases, ""); resolved != modName {
-			return resolved
+		if inEmittedQuote {
+			if resolved := parser.ResolveModuleRef(modName, aliases, ""); resolved != modName {
+				return resolved
+			}
 		}
-		return parser.ResolveModuleRef(modName, fileAliases, "")
+		return parser.ResolveModuleRef(modName, macroAliases, "")
 	}
 
 	ob := newOptBinder(source, tokens, definingModule, resolveAlias)
@@ -3120,7 +3178,7 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			var edits []optEdit
 			if next := nextSig(arg + 1); tokens[arg].Kind == parser.TokIdent && next < n && (tokens[next].Kind == parser.TokComma || tokens[next].Kind == parser.TokCloseParen) {
 				edits = slices.Clone(vars[parser.TokenText(source, tokens[arg])]) // `build(opts, env)`
-			} else if src, argEdits, mods, _, ok := readKeywordEdits(source, tokens, n, arg, ob.macroScope(fileAliases)); ok && src != "" {
+			} else if src, argEdits, mods, _, ok := readKeywordEdits(source, tokens, n, arg, ob.macroScope(macroAliases)); ok && src != "" {
 				edits = append(slices.Clone(vars[src]), argEdits...)
 				for _, m := range mods {
 					optUses = append(optUses, resolveAlias(m))
@@ -3175,10 +3233,11 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 	// block: what is inside one is injected only when the branch is taken,
 	// which depends on the caller's options.
 	var branches []int
-	// quotes holds the depth inside each open `quote do` block: a match there
-	// is code of the caller, not of the macro, so it does not bind the
-	// macro's variables (`opts = unquote(opts)` in a quote).
-	var quotes []int
+	// quoteStart..quoteEnd tracks the active `quote` body (block or inline):
+	// directives inside it emit into the caller, while code outside it (or
+	// inside an active unquote) runs in the macro itself.
+	quoteStart, quoteEnd := 0, 0
+	quoteAllowUnquote := false
 	// clauses counts the clause boundaries (else, ->, rescue, ...) of each
 	// open branch statement, parallel to branches; branchIDs names it.
 	var clauses, branchIDs []int
@@ -3187,7 +3246,12 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 	// in a branch, by its index in transCalls.
 	callClause := make(map[int][2]int)
 	for i < usingBodyEnd && depth > 0 {
+		if quoteEnd > 0 && i >= quoteEnd {
+			quoteStart, quoteEnd, quoteAllowUnquote = 0, 0, false
+		}
 		tok := tokens[i]
+		inEmittedQuote = quoteEnd > 0 && i >= quoteStart && i < quoteEnd &&
+			(!quoteAllowUnquote || !parser.InsideUnquoteRange(source, tokens, nil, quoteStart, quoteEnd, tok.Start))
 		ob.boundary(i)
 		if len(branches) > 0 && depth == branches[len(branches)-1] && isClauseBoundary(source, tokens, i) {
 			clauses[len(clauses)-1]++
@@ -3202,9 +3266,6 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 				clauses = clauses[:len(clauses)-1]
 				branchIDs = branchIDs[:len(branchIDs)-1]
 			}
-			for len(quotes) > 0 && quotes[len(quotes)-1] > depth {
-				quotes = quotes[:len(quotes)-1]
-			}
 			i++
 		case parser.TokEOL, parser.TokComment, parser.TokString, parser.TokHeredoc,
 			parser.TokSigil, parser.TokAtom, parser.TokNumber, parser.TokCharLiteral,
@@ -3215,9 +3276,17 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			i = generatedModuleEnd(source, tokens[:usingBodyEnd], i)
 
 		case parser.TokImport:
+			if !inEmittedQuote {
+				_, i = ob.readImport(nil, i, 0, 0)
+				continue
+			}
 			imported, i = ob.readImport(imported, i, len(transCalls), len(optBindings))
 
 		case parser.TokUse:
+			if !inEmittedQuote {
+				i = skipToEndOfStatement(tokens, n, i+1)
+				continue
+			}
 			i++
 			j := parser.DirectiveArgStart(tokens, n, i-1)
 			self, selfEnd, isSelf := unquotedSelfModule(source, tokens, j, definingModule)
@@ -3227,7 +3296,7 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 					binding := optBinding{optKey: b.optKey, defaultMod: b.defaultMod, kind: "use", readEdits: b.readEdits}
 					if end := matchingBracket(tokens, n, j+1); end > 0 {
 						if c := nextSig(end + 1); c < n && tokens[c].Kind == parser.TokComma {
-							binding.forwardEdits, binding.forwardOpts, _ = forwardedOpts(source, tokens, n, c+1, vars, ob.quoteScope(fileAliases))
+							binding.forwardEdits, binding.forwardOpts, _ = forwardedOpts(source, tokens, n, c+1, vars, ob.quoteScope(macroAliases))
 						}
 					}
 					binding.callsBefore = len(transCalls)
@@ -3253,9 +3322,9 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 				call := UseCall{Module: resolved}
 				nk := nextSig(k)
 				if nk < n && tokens[nk].Kind == parser.TokComma {
-					call.Opts = useCallOpts(source, tokens, n, nk+1, ob.quoteScope(fileAliases))
+					call.Opts = useCallOpts(source, tokens, n, nk+1, ob.quoteScope(macroAliases))
 					call.Which, call.WhichKey = tokCollectDispatchAtom(source, tokens, n, nk+1)
-					call.forwardEdits, call.forwardOpts, call.callerWins = forwardedOpts(source, tokens, n, nk+1, vars, ob.quoteScope(fileAliases))
+					call.forwardEdits, call.forwardOpts, call.callerWins = forwardedOpts(source, tokens, n, nk+1, vars, ob.quoteScope(macroAliases))
 				}
 				if len(branches) > 0 {
 					callClause[len(transCalls)] = [2]int{branchIDs[len(branchIDs)-1], clauses[len(clauses)-1]}
@@ -3404,8 +3473,10 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 					branchIDs = append(branchIDs, nextBranchID)
 				}
 			case "quote":
-				if do := parser.ScanQuoteHead(source, tokens[:usingBodyEnd], i+1); do >= 0 && tokens[do].Kind == parser.TokDo {
-					quotes = append(quotes, depth+1)
+				if quoteEnd == 0 && !parser.FollowsDot(tokens, i) {
+					if qs, qe, qAllow := parser.ScanQuoteBodyWithOptions(source, tokens[:usingBodyEnd], i+1); qs < qe {
+						quoteStart, quoteEnd, quoteAllowUnquote = qs, qe, qAllow
+					}
 				}
 			}
 			isStmtStart := i == usingBodyStart || tokens[i-1].Kind == parser.TokEOL || tokens[i-1].Kind == parser.TokComment
@@ -3428,8 +3499,8 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 
 			// var = <an edit of the options, a read of one option, a module,
 			// or a value that Dexter cannot read>.
-			if isStmtStart && len(quotes) == 0 {
-				if end, mods, handled := ob.assignment(i, fileAliases); handled {
+			if isStmtStart && !inEmittedQuote {
+				if end, mods, handled := ob.assignment(i, macroAliases); handled {
 					for _, m := range mods {
 						optUses = append(optUses, resolveAlias(m))
 					}
@@ -3439,8 +3510,8 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			}
 			// Check for bare function call that delegates to a helper:
 			// helper_name(opts) where helper_name is a def/defp in the same file.
-			// Only at statement start to avoid matching function calls inside expressions.
-			if isStmtStart && j < n && tokens[j].Kind == parser.TokOpenParen && !parser.IsElixirKeyword(identName) {
+			// Only at statement start outside quote to avoid matching caller calls.
+			if isStmtStart && !inEmittedQuote && j < n && tokens[j].Kind == parser.TokOpenParen && !parser.IsElixirKeyword(identName) {
 				mergeHelperQuote(identName, j)
 				i = skipToEndOfStatement(tokens, n, i)
 				continue
@@ -3450,7 +3521,7 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 		case parser.TokOpenBrace:
 			// {mod, opts} = Keyword.pop(opts, :key, Default), and
 			// {:ok, mod} = Keyword.fetch(opts, :key)
-			if len(quotes) == 0 {
+			if !inEmittedQuote {
 				if end, handled := ob.tupleAssignment(i); handled {
 					i = end
 					continue

@@ -86,22 +86,23 @@ func (r *CallerResolver) CallersOf(filePath string, line int, module, name strin
 		for _, clause := range fc.shared[line] {
 			for _, call := range clause.calls {
 				target := call.callTarget
-				if target.function != name || known && target.arity >= 0 && !family[target.arity] {
-					continue
-				}
 				// Both an imported and a qualified call can refer to the
-				// same function on this line. Resolve each independently.
+				// same function on this line. Resolve each independently,
+				// including qualified calls to a consumer of a quoted def
+				// or a defdelegate facade forwarding to (module, name).
 				var mod string
 				if call.written != "" {
 					aliases := r.s.aliasesAt(tf, line-1, call.offset-tf.lineStarts[line-1])
 					mod = parser.ResolveModuleRef(call.written, aliases, enclosing)
-				} else {
+				} else if target.function == name {
 					mod, _ = r.s.resolveBareFunctionModuleWithOrigin(filePath, tf, line-1, call.offset, name, target.arity)
 					if mod == "" {
 						mod = enclosing
 					}
+				} else {
+					mod = enclosing
 				}
-				if mod == module {
+				if r.sharedCallMatchesTarget(mod, target.function, target.arity, module, name, family, known) {
 					caller := clause.caller
 					caller.Module = enclosing
 					if !slices.Contains(callers, caller) {
@@ -116,6 +117,46 @@ func (r *CallerResolver) CallersOf(filePath string, line int, module, name strin
 		}
 	}
 	return []Caller{r.callerAt(fc, filePath, line)}
+}
+
+func (r *CallerResolver) sharedCallMatchesTarget(mod, fn string, callArity int, targetMod, targetName string, family map[int]bool, known bool) bool {
+	if mod == "" {
+		return false
+	}
+	sameName := fn == targetName && (!known || callArity < 0 || family[callArity])
+	if sameName && mod == targetMod {
+		return true
+	}
+	if sameName && mod != targetMod {
+		direct, _ := r.s.store.LookupFunction(mod, targetName)
+		if !hasDirectCallable(direct, callArity, callArity >= 0) {
+			if injMod, qRows := r.s.lookupQuotedThroughUseOf(mod, targetName); injMod == targetMod && hasDirectCallable(qRows, callArity, callArity >= 0) {
+				return true
+			}
+		}
+	}
+	if r.s.followDelegates {
+		defs, _ := r.s.store.LookupFunction(mod, fn)
+		for _, d := range defs {
+			if d.Kind != "defdelegate" || d.DelegateTo == "" || (callArity >= 0 && d.Arity != callArity) {
+				continue
+			}
+			forwarded := fn
+			if d.DelegateAs != "" {
+				forwarded = d.DelegateAs
+			}
+			maxArity := d.Arity
+			for _, sibling := range defs {
+				if sibling.Kind == "defdelegate" && sibling.Line == d.Line && sibling.Arity > maxArity {
+					maxArity = sibling.Arity
+				}
+			}
+			if d.DelegateTo == targetMod && forwarded == targetName && (!known || family[maxArity]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (r *CallerResolver) callerAt(fc *fileCallers, filePath string, line int) Caller {
@@ -403,9 +444,16 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 	if err != nil {
 		return nil, err
 	}
-	if len(defs) == 0 {
+	defs = filterLookupKind(defs, NameKindCallable)
+	if !hasDirectCallable(defs, arity, arity >= 0) {
 		// A function that a `use` injects: its def in the quote.
-		_, defs = s.lookupQuotedThroughUseOf(module, function)
+		_, qRows := s.lookupQuotedThroughUseOf(module, function)
+		qRows = filterLookupKind(qRows, NameKindCallable)
+		if arity >= 0 {
+			defs = qRows
+		} else {
+			defs = append(defs, qRows...)
+		}
 	}
 	return s.calleesFrom(module, function, arity, defs)
 }
@@ -498,7 +546,7 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 				// The index cannot expand a use. Read the written receiver
 				// instead of expanding an already canonical index row twice.
 				walkQualifiedCalls(tf, clause.start, clause.end, 0, func(tok parser.Token, q string, a int) {
-					if fi.parsed.inTypespec(tok.Line) {
+					if fi.parsed.inTypespecAt(tok.Start) {
 						return
 					}
 					if strings.HasPrefix(q, "__MODULE__") && fi.quotes.inCallerQuote(tf.source, tf.tokens, tf.interpSpans, tok.Start) {
@@ -528,7 +576,7 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 			var curScope clauseScope
 			hasScope := false
 			walkBareCalls(tf.source, tf.tokens[clause.start:clause.end], tf.interp, tf.interpSpans, "", true, func(tok parser.Token, a int) {
-				if fi.parsed.inTypespec(tok.Line) {
+				if fi.parsed.inTypespecAt(tok.Start) {
 					return
 				}
 				for len(changes) > 0 && changes[0] <= tok.Start {
@@ -637,7 +685,7 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 func (s *Server) resolveQualifiedCallee(k callTarget, opts NameLookupOptions) (locs []NameLocation, quotedBy string) {
 	var results []store.LookupResult
 	var err error
-	if s.followDelegates {
+	if opts.FollowDelegates {
 		results, err = s.store.LookupFollowDelegate(k.module, k.function)
 	} else {
 		results, err = s.store.LookupFunction(k.module, k.function)

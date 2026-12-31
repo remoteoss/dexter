@@ -2302,6 +2302,83 @@ func (s *Store) LookupReferencesByPrefix(prefix string) ([]ModuleReferenceResult
 	return results, rows.Err()
 }
 
+func shadowedConsumerFileIDsSQL(numInjectors, numExtraFiles int, args *[]any, injectors, extraFiles []string, shortFirstSeg string) string {
+	var parts []string
+	if numInjectors > 0 {
+		parts = append(parts, "SELECT u.file_id FROM refs u WHERE u.function = '' AND u.kind = 'use' AND u.module IN (?"+strings.Repeat(",?", numInjectors-1)+")")
+		for _, m := range injectors {
+			*args = append(*args, m)
+		}
+	}
+	if numExtraFiles > 0 {
+		parts = append(parts, "SELECT id FROM files WHERE path IN (?"+strings.Repeat(",?", numExtraFiles-1)+")")
+		for _, p := range extraFiles {
+			*args = append(*args, p)
+		}
+	}
+	suffix := "." + shortFirstSeg
+	*args = append(*args, len(suffix), suffix)
+	return "SELECT DISTINCT c.file_id FROM (" + strings.Join(parts, " UNION ") + ") c WHERE " +
+		"EXISTS (SELECT 1 FROM refs a WHERE a.file_id = c.file_id AND a.kind IN ('alias', 'require')) OR " +
+		"EXISTS (SELECT 1 FROM definitions d WHERE d.file_id = c.file_id AND d.function = '' AND d.kind IN ('module', 'defprotocol') AND substr(d.module, -?) = ?)"
+}
+
+// LookupShadowedConsumerRefs finds candidate function/import rows in files that
+// `use` one of injectors (or extraFiles) and also declare a local alias or
+// nested module that could have shadowed shortFirstSeg before the `use`.
+// Bystander consumer files without local aliases or matching function rows are
+// rejected inside SQLite without allocating paths or reading files.
+func (s *Store) LookupShadowedConsumerRefs(injectors, extraFiles []string, shortFirstSeg, functionName, shortName string) ([]ReferenceResult, error) {
+	if len(injectors) == 0 && len(extraFiles) == 0 {
+		return nil, nil
+	}
+	var args []any
+	sub := shadowedConsumerFileIDsSQL(len(injectors), len(extraFiles), &args, injectors, extraFiles, shortFirstSeg)
+	args = append(args, shortName, functionName)
+	rows, err := s.db.Query(
+		"SELECT f.path, r.line, r.kind, r.function, r.arity FROM refs r JOIN files f ON f.id = r.file_id "+
+			"WHERE r.file_id IN ("+sub+") AND r.module != ? AND (r.function = ? OR (r.function = '' AND r.kind = 'import'))",
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return scanSortedReferences(rows, true)
+}
+
+// LookupShadowedConsumerModuleRefs is the module-level counterpart of
+// LookupShadowedConsumerRefs (when functionName is empty).
+func (s *Store) LookupShadowedConsumerModuleRefs(injectors, extraFiles []string, shortFirstSeg, shortName string, moduleSitesOnly bool) ([]ModuleReferenceResult, error) {
+	if len(injectors) == 0 && len(extraFiles) == 0 {
+		return nil, nil
+	}
+	var args []any
+	sub := shadowedConsumerFileIDsSQL(len(injectors), len(extraFiles), &args, injectors, extraFiles, shortFirstSeg)
+	args = append(args, shortName, shortName+".", shortName+"/")
+	kindClause := ""
+	if moduleSitesOnly {
+		kindClause = " AND r.kind IN ('alias', 'import', 'use', 'quoted_use', 'require')"
+	}
+	rows, err := s.db.Query(
+		"SELECT DISTINCT f.path, r.line, r.kind FROM refs r JOIN files f ON f.id = r.file_id "+
+			"WHERE r.file_id IN ("+sub+") AND r.module != ? AND NOT (r.module >= ? AND r.module < ?)"+kindClause+" ORDER BY f.path, r.line",
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var results []ModuleReferenceResult
+	for rows.Next() {
+		var r ModuleReferenceResult
+		if err := rows.Scan(&r.FilePath, &r.Line, &r.Kind); err != nil {
+			return nil, err
+		}
+		results = append(results, r)
+	}
+	return results, rows.Err()
+}
+
 // LookupModulesByPrefix returns all module definitions whose name equals prefix
 // or starts with prefix + ".". The Module field is populated on each result.
 // Used for bulk module renames to replace N per-module LookupModule calls with one.

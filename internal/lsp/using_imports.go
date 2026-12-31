@@ -297,7 +297,7 @@ func (q *quoteSpans) local(s *Server, tf *TokenizedFile, module string, offset i
 	if entry == nil {
 		return quotedDefs{}
 	}
-	if parser.InsideUnquote(tf.source, tf.tokens, tf.interpSpans, span.Start, offset) {
+	if span.allowUnquote && parser.InsideUnquoteRange(tf.source, tf.tokens, tf.interpSpans, span.from, span.limit, offset) {
 		return quotedDefs{}
 	}
 	first := sort.SearchInts(tf.lineStarts, span.Start+1)
@@ -411,6 +411,7 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 	// repeatedly. Walk it once and check each call against the chosen quote.
 	scanned := make(map[string]bool)
 	var consumers []string
+	var consumerDirectArities map[string]map[int]bool
 	seenConsumers := make(map[string]bool)
 	injectors := s.closeOverUsingChain(s.loadUsingEntries(), []string{module}, map[string]bool{module: true})
 	for _, injector := range injectors {
@@ -441,30 +442,70 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 				continue
 			}
 			tf := NewTokenizedFile(text)
+			// Group the already-parsed uses by owning module so a file with N
+			// consumer modules is tokenized once instead of N+1 times.
+			var topUses []UseCall
+			var byOwner map[string][]UseCall
+			var owners []string
 			for _, uc := range s.moduleLevelUses(tf) {
-				if uc.owner == "" || seenConsumers[uc.owner] {
+				if uc.line == 0 {
+					topUses = append(topUses, uc)
 					continue
 				}
-				seenConsumers[uc.owner] = true
-				if direct, _ := s.store.LookupFunction(uc.owner, name); len(direct) > 0 {
+				if uc.owner == "" {
 					continue
 				}
-				if _, qRows := s.lookupQuotedThroughUseOf(uc.owner, name); len(qRows) > 0 &&
-					qRows[0].FilePath == opts.quoted[0].FilePath && qRows[0].Line == opts.quoted[0].Line {
-					consumers = append(consumers, uc.owner)
+				if byOwner == nil {
+					byOwner = make(map[string][]UseCall)
 				}
+				if _, exists := byOwner[uc.owner]; !exists {
+					owners = append(owners, uc.owner)
+					if len(topUses) > 0 {
+						byOwner[uc.owner] = append([]UseCall(nil), topUses...)
+					}
+				}
+				byOwner[uc.owner] = append(byOwner[uc.owner], uc)
+			}
+			for _, owner := range owners {
+				if seenConsumers[owner] {
+					continue
+				}
+				seenConsumers[owner] = true
+				_, qRows := s.lookupQuotedThroughUseCalls(byOwner[owner], name)
+				if len(qRows) == 0 || qRows[0].FilePath != opts.quoted[0].FilePath || qRows[0].Line != opts.quoted[0].Line {
+					continue
+				}
+				direct, _ := s.store.LookupFunction(owner, name)
+				if !hasUnoverriddenQuotedCallable(direct, qRows) {
+					continue
+				}
+				for _, d := range direct {
+					if parser.IsFunctionKind(d.Kind) {
+						if consumerDirectArities == nil {
+							consumerDirectArities = make(map[string]map[int]bool)
+						}
+						if consumerDirectArities[owner] == nil {
+							consumerDirectArities[owner] = make(map[int]bool)
+						}
+						consumerDirectArities[owner][d.Arity] = true
+					}
+				}
+				consumers = append(consumers, owner)
 			}
 			if !mayHoldImportSite(text, name) {
 				continue
 			}
 			p := &parsedSource{src: tf.source, tokens: tf.tokens}
+			directives := scopedImports(tf.source, tf.tokens, 0, s)
 			var quotes quoteSpans
 			walkBareCalls(tf.source, tf.tokens, tf.interp, tf.interpSpans, name, true, func(tok parser.Token, arity int) {
-				if arities != nil && arity >= 0 && !arities[arity] || p.inTypespec(tok.Line) {
+				if arities != nil && arity >= 0 && !arities[arity] || p.inTypespecAt(tok.Start) {
 					return
 				}
-				_, rows := s.resolveBareFunctionModuleWithOrigin(path, tf, tok.Line-1, tok.Start, name, arity)
-				if len(rows) > 0 && rows[0].FilePath == opts.quoted[0].FilePath && rows[0].Line == opts.quoted[0].Line {
+				enclosing := p.moduleAt(tok.Line)
+				scope := s.visibleImportsAt(directives, byOwner[enclosing], tok.Line, tok.Start)
+				_, rows, isQuoted := s.resolveBareFunctionInScope(path, tf, &quotes, enclosing, &scope, tok.Line-1, tok.Start, name, arity)
+				if isQuoted && len(rows) > 0 && rows[0].FilePath == opts.quoted[0].FilePath && rows[0].Line == opts.quoted[0].Line {
 					appendNameLocation(&out, seen, NameLocation{FilePath: path, Line: tok.Line, Kind: "call"})
 					if opts.quotedCallers != nil && path == opts.quoted[0].FilePath {
 						if caller, ok := quotes.caller(tf, module, tok); ok && !slices.Contains(opts.quotedCallers[tok.Line], caller) {
@@ -476,20 +517,45 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 		}
 	}
 	if len(consumers) > 0 {
-		qRefs, err := s.store.LookupReferencesInModules(consumers, name)
-		if err != nil {
-			return nil, err
-		}
-		for _, cm := range consumers {
-			if modRefs, _ := s.store.LookupReferences(cm, ""); len(modRefs) > 0 {
-				qRefs = s.withInjectedAliasReferences(cm, name, modRefs, qRefs)
+		if len(consumerDirectArities) == 0 {
+			qRefs, err := s.store.LookupReferencesInModules(consumers, name)
+			if err != nil {
+				return nil, err
 			}
-		}
-		for _, r := range qRefs {
-			if r.Kind != "call" || opts.ExcludeStdlib && s.isStdlibPath(r.FilePath) || arities != nil && r.Arity >= 0 && !arities[r.Arity] {
-				continue
+			qRefs = s.filterOverriddenDirectCallRefsInModules(consumers, name, qRefs)
+			if anyModRefs, _ := s.store.LookupReferencesInModules(consumers, ""); len(anyModRefs) > 0 {
+				for _, cm := range consumers {
+					if modRefs, _ := s.store.LookupReferences(cm, ""); len(modRefs) > 0 {
+						qRefs = s.withInjectedAliasReferences(cm, name, modRefs, qRefs)
+					}
+				}
 			}
-			appendNameLocation(&out, seen, NameLocation{FilePath: r.FilePath, Line: r.Line, Kind: "call"})
+			for _, r := range qRefs {
+				if r.Kind != "call" || opts.ExcludeStdlib && s.isStdlibPath(r.FilePath) || arities != nil && r.Arity >= 0 && !arities[r.Arity] {
+					continue
+				}
+				appendNameLocation(&out, seen, NameLocation{FilePath: r.FilePath, Line: r.Line, Kind: "call"})
+			}
+		} else {
+			for _, cm := range consumers {
+				qRefs, err := s.store.LookupReferencesInModules([]string{cm}, name)
+				if err != nil {
+					return nil, err
+				}
+				qRefs = s.filterOverriddenDirectCallRefs(cm, name, qRefs)
+				if modRefs, _ := s.store.LookupReferences(cm, ""); len(modRefs) > 0 {
+					qRefs = s.withInjectedAliasReferences(cm, name, modRefs, qRefs)
+				}
+				overridden := consumerDirectArities[cm]
+				for _, r := range qRefs {
+					if r.Kind != "call" || opts.ExcludeStdlib && s.isStdlibPath(r.FilePath) ||
+						arities != nil && r.Arity >= 0 && !arities[r.Arity] ||
+						overridden != nil && r.Arity >= 0 && overridden[r.Arity] {
+						continue
+					}
+					appendNameLocation(&out, seen, NameLocation{FilePath: r.FilePath, Line: r.Line, Kind: "call"})
+				}
+			}
 		}
 	}
 	return out, nil
