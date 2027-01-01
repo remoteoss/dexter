@@ -3054,6 +3054,13 @@ func TestCollectElixirFilesParallelMatchesWalk(t *testing.T) {
 		".git/hooks/skipped.exs",
 		"node_modules/pkg/skipped.ex",
 		"lib/vendor/node_modules/nested_skipped.ex",
+		".dexter/skipped.ex",
+		".devenv/state/clickhouse/skipped.ex",
+		"apps/my_app/.devenv/state/skipped.ex",
+		".direnv/flake/skipped.ex",
+		".elixir_ls/build/skipped.ex",
+		".lexical/build/skipped.ex",
+		".expert/build/skipped.ex",
 		// Non-Elixir files.
 		"lib/README.md",
 		"lib/my_app/assets/app.js",
@@ -3090,8 +3097,10 @@ func TestCollectElixirFilesParallelMatchesWalk(t *testing.T) {
 		t.Errorf("expected 7 Elixir files outside excluded dirs, got %d: %v", len(parallel), parallel)
 	}
 	for _, got := range parallel {
-		if strings.Contains(got, "_build") || strings.Contains(got, ".git") || strings.Contains(got, "node_modules") {
-			t.Errorf("excluded directory was walked: %s", got)
+		for _, skipped := range []string{"_build", ".git", "node_modules", ".dexter", ".devenv", ".direnv", ".elixir_ls", ".lexical", ".expert"} {
+			if strings.Contains(got, skipped) {
+				t.Errorf("excluded directory %s was walked: %s", skipped, got)
+			}
 		}
 	}
 }

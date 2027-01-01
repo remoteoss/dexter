@@ -912,12 +912,13 @@ func TestServer_SingleFileWriteSkipsWalkSkippedDirs(t *testing.T) {
 	}
 	dep := writeTestFile(t, root, "node_modules/pkg/lib/x.ex", moduleSource(1, 0))
 	build := writeTestFile(t, root, "_build/dev/lib/y.ex", moduleSource(2, 0))
-	for _, path := range []string{dep, build} {
+	devenv := writeTestFile(t, root, ".devenv/state/z.ex", moduleSource(3, 0))
+	for _, path := range []string{dep, build, devenv} {
 		if err := server.indexOneFile(path); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, mod := range []string{"MyApp.Gen1", "MyApp.Gen2"} {
+	for _, mod := range []string{"MyApp.Gen1", "MyApp.Gen2", "MyApp.Gen3"} {
 		if r, _ := server.store.LookupFunction(mod, "run_v0"); len(r) != 0 {
 			t.Errorf("%s from a skipped directory was indexed", mod)
 		}

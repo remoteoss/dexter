@@ -1109,7 +1109,7 @@ func (s *Server) Indexable(path string) bool {
 }
 
 // hasSkippedDir reports whether a directory between root and path is one that
-// the walk skips (_build, .git, node_modules). path must be below root.
+// the walk skips (parser.SkipDir). path must be below root.
 func hasSkippedDir(root, path string) bool {
 	rel := path[len(root)+1:]
 	for {

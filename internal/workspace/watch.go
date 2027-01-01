@@ -111,11 +111,7 @@ func (w *Watcher) Fallback() error {
 }
 
 func skipWatchDir(name string) bool {
-	switch name {
-	case "_build", ".git", "node_modules", "deps", ".dexter":
-		return true
-	}
-	return false
+	return name == "deps" || parser.SkipDir(name)
 }
 
 func ignoredWatchPath(root, path string) bool {

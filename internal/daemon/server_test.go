@@ -1007,12 +1007,14 @@ func TestReindexRefusesSkippedPath(t *testing.T) {
 	writeModule(t, root, "lib/present.ex", "Present")
 	built := writeModule(t, root, "_build/dev/built.ex", "MyApp.Built")
 	vendored := writeModule(t, root, "assets/node_modules/pkg/x.ex", "MyApp.Vendored")
+	devenv := writeModule(t, root, ".devenv/state/tmp.ex", "MyApp.Devenv")
 	client := startDaemon(t, root, time.Minute)
 	assertLookup(t, client, "Present", true)
 
 	for target, shown := range map[string]string{
 		built:                         filepath.Join("_build", "dev", "built.ex"),
 		vendored:                      filepath.Join("assets", "node_modules", "pkg", "x.ex"),
+		devenv:                        filepath.Join(".devenv", "state", "tmp.ex"),
 		filepath.Join(root, "_build"): "_build",
 	} {
 		var result ReindexResult

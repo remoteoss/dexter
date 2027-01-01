@@ -10,12 +10,28 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
 
+	"github.com/remoteoss/dexter/internal/lsp"
 	"github.com/remoteoss/dexter/internal/parser"
 )
+
+// errDirGone reports that a directory disappeared (or stopped being a
+// directory) before the watcher could add it, so there is nothing to watch.
+var errDirGone = errors.New("directory gone")
+
+type walkResult struct {
+	watched int
+	failed  int
+	// rootRead is true when root itself was read and classified (not skipped,
+	// vanished, or unreadable).
+	rootRead bool
+	// rootGone is true when root itself no longer exists or is not a directory.
+	rootGone bool
+}
 
 type fsnotifyWatcher struct {
 	fsw              *fsnotify.Watcher
@@ -122,48 +138,107 @@ func (w *fsnotifyWatcher) Close() error {
 // whole tree because one directory could not be watched would leave a large
 // repository with no native watching at all, which is far worse.
 func (w *fsnotifyWatcher) watchTree(root string) int {
-	watched, _ := w.walkDirectories(root, true)
-	return watched
+	return w.walkDirectories(root, true).watched
 }
 
-// walkDirectories watches root's tree and reports whether root itself could be
-// read. A directory that cannot be read, for example because the process has
-// no file descriptor left, cannot be told apart from a nested worktree and its
-// subdirectories cannot be watched, so it is marked failed: the retry timer
-// walks it again, and the coverage report says that the tree is not covered.
-func (w *fsnotifyWatcher) walkDirectories(root string, includeRoot bool) (int, bool) {
-	if info, err := os.Lstat(root); err != nil || !info.IsDir() || skipWatchDir(info.Name()) {
-		return 0, true
+const maxMissingAddAttempts = 8
+
+// addDir registers dir with the watcher. A missing-path error on a directory
+// that disappeared is reported as errDirGone so transient directories do not
+// degrade watch coverage. On kqueue, fsnotify also stats children inside dir
+// while adding it, so a child disappearing (for example during rm -rf) can
+// return ENOENT while dir itself still exists; addDir retries briefly while
+// dir remains a directory.
+func (w *fsnotifyWatcher) addDir(dir string) error {
+	var err error
+	for range maxMissingAddAttempts {
+		err = w.add(dir)
+		if err == nil || !lsp.IsMissing(err) {
+			return err
+		}
+		info, statErr := os.Lstat(dir)
+		if lsp.IsMissing(statErr) || (statErr == nil && !info.IsDir()) {
+			return errDirGone
+		}
+	}
+	return err
+}
+
+// walkDirectories watches root's tree and reports what succeeded, what failed,
+// and whether root itself could be read. A directory that cannot be read, for
+// example because the process has no file descriptor left, cannot be told apart
+// from a nested worktree and its subdirectories cannot be watched, so it is
+// marked failed: the retry timer walks it again, and the coverage report says
+// that the tree is not covered. A directory that vanished before it could be
+// watched or read is dropped silently because there is nothing left to watch.
+func (w *fsnotifyWatcher) walkDirectories(root string, includeRoot bool) walkResult {
+	info, err := os.Lstat(root)
+	if err != nil {
+		if lsp.IsMissing(err) {
+			w.setFailed(root, false)
+			return walkResult{rootGone: true}
+		}
+		w.setFailed(root, true)
+		log.Printf("Warning: cannot stat %s to watch it: %v", root, err)
+		return walkResult{failed: 1}
+	}
+	if !info.IsDir() {
+		w.setFailed(root, false)
+		return walkResult{rootGone: true}
+	}
+	if skipWatchDir(info.Name()) {
+		return walkResult{}
 	}
 	readDir := w.readDir
 	if readDir == nil {
 		readDir = parser.ReadDirUnsorted
 	}
-	rootRead := true
-	watched := 0
+	var res walkResult
 	var walk func(dir string)
 	walk = func(dir string) {
 		if dir != root || includeRoot {
-			if addErr := w.add(dir); addErr != nil {
+			if addErr := w.addDir(dir); addErr != nil {
+				if errors.Is(addErr, errDirGone) {
+					w.setFailed(dir, false)
+					if dir == root {
+						res.rootGone = true
+					}
+					return
+				}
 				w.setFailed(dir, true)
+				res.failed++
 				log.Printf("Warning: cannot watch %s: %v", dir, addErr)
 			} else {
 				w.setFailed(dir, false)
-				watched++
+				res.watched++
 			}
 		}
 		// A top stays watched, so that a change to its .git file is seen.
 		if dir != w.root && w.tops.has(dir) {
+			if dir == root {
+				res.rootRead = true
+			}
 			return
 		}
 		entries, err := readDir(dir)
 		if err != nil {
+			if lsp.IsMissing(err) {
+				if errors.Is(err, syscall.ENOTDIR) && w.remove != nil {
+					_ = w.remove(dir)
+				}
+				w.setFailed(dir, false)
+				if dir == root {
+					res.rootGone = true
+				}
+				return
+			}
 			log.Printf("Warning: cannot read %s to watch it: %v", dir, err)
 			w.setFailed(dir, true)
-			if dir == root {
-				rootRead = false
-			}
+			res.failed++
 			return
+		}
+		if dir == root {
+			res.rootRead = true
 		}
 		// The entries show a nested worktree without another syscall.
 		// One read of the .git file classifies the directory: two reads can
@@ -189,7 +264,7 @@ func (w *fsnotifyWatcher) walkDirectories(root string, includeRoot bool) (int, b
 		}
 	}
 	walk(root)
-	return watched, rootRead
+	return res
 }
 
 // unwatchBelow drops the watches below dir, which turned out to be a nested
@@ -312,13 +387,16 @@ func (w *fsnotifyWatcher) retryPaths(paths []string) {
 			w.setFailed(path, false)
 			continue
 		}
-		if err := w.add(path); err != nil {
+		if err := w.addDir(path); err != nil {
+			if errors.Is(err, errDirGone) {
+				w.setFailed(path, false)
+			}
 			continue
 		}
 		// The recovered parent watch closes the race with this walk. Add any
 		// descendants created while the parent had no coverage before restoring.
 		// A directory that still cannot be read stays failed.
-		if _, read := w.walkDirectories(path, false); read {
+		if res := w.walkDirectories(path, false); res.rootRead || res.rootGone {
 			w.setFailed(path, false)
 		}
 	}
@@ -390,20 +468,12 @@ func (w *fsnotifyWatcher) handle(ev fsnotify.Event) {
 			if skipWatchDir(base) {
 				return
 			}
-			added, read := w.walkDirectories(path, true)
-			if added == 0 {
+			res := w.walkDirectories(path, true)
+			if res.watched == 0 && res.failed > 0 {
 				log.Printf("Warning: no directory under %s could be watched", path)
 			}
 			w.retryFailedUnder(path)
-			if w.tops.has(path) {
-				return
-			}
-			// A directory that could not be read is not known to be plain:
-			// it can be a worktree moved into place. Its files are indexed by
-			// the reconcile that follows when a retry reads it. A directory
-			// that was read but could not be watched is known to be plain, and
-			// is indexed now.
-			if !read {
+			if w.tops.has(path) || !res.rootRead {
 				return
 			}
 			_ = parser.WalkElixirFiles(path, func(file string, _ fs.DirEntry) error {
@@ -433,7 +503,7 @@ func (w *fsnotifyWatcher) handle(ev fsnotify.Event) {
 		rel, err := filepath.Rel(w.root, path)
 		if err == nil {
 			for _, part := range strings.Split(rel, string(os.PathSeparator)) {
-				if skipWatchDir(part) && part != "deps" {
+				if parser.SkipDir(part) {
 					return
 				}
 			}
