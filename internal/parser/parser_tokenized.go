@@ -14,17 +14,22 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	var defs []Definition
 	var refs []Reference
 
-	// Keep the import and its filter together through every scope change.
-	// A use is a separate kind of injector, resolved through its macro.
+	// A module's exports and the bindings from its __using__ macro are
+	// independent candidates. Re-importing changes only the export filter.
+	type injectorKey struct {
+		module string
+		viaUse bool
+	}
 	type injector struct {
 		ImportOptions
 		kind string // reference kind for an unqualified call
 	}
+	type injectorSet map[injectorKey]injector
 	type moduleFrame struct {
 		name           string
 		depth          int
 		savedAliases   map[string]string
-		savedInjectors map[string]injector
+		savedInjectors injectorSet
 	}
 
 	var moduleStack []moduleFrame
@@ -34,14 +39,14 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		outerLimit, moduleCount, outerDepth, outerStart int
 		targets                                         PipeTargets
 		leftAliases                                     map[string]string
-		leftInjectors                                   map[string]injector
+		leftInjectors                                   injectorSet
 	}
 	var inlineScopes []inlineScope
 	scopeStart := 0
 	depth := 0
 
 	aliases := map[string]string{}
-	injectors := map[string]injector{}
+	injectors := injectorSet{}
 	// injected are the refs that emitCall added, with the module at
 	// their line: a call of a name that the module defines is its own
 	// function, and the ref is dropped at the end.
@@ -86,7 +91,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	type blockScope struct {
 		depth     int
 		aliases   map[string]string
-		injectors map[string]injector
+		injectors injectorSet
 	}
 	var scopes []blockScope
 	// Walk the entire pipe receiver with the outer bindings, including
@@ -127,7 +132,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 	// before the open quote block: an import or use in a quote is code for
 	// the caller, so it applies to the quote only and ends with it.
 	var quoteAliases map[string]string
-	var quoteInjectors map[string]injector
+	var quoteInjectors injectorSet
 	// Both the ordinary walk and the line reader (declaration heads and
 	// module attributes) must recognize a quote before entering its body.
 	markQuote := func(at int) {
@@ -367,7 +372,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 		cm := currentModule()
 		arity, line := argsUnread, 0
 		var kind string
-		for mod, filter := range injectors {
+		for key, filter := range injectors {
 			if arity == argsUnread && filter.Kind == "only" && !filter.Allows(name, -1) {
 				continue
 			}
@@ -395,7 +400,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 				refKind = filter.kind
 			}
 			injected = append(injected, injectedRef{len(refs), cm, arity})
-			refs = append(refs, Reference{Module: mod, Function: name, Arity: arity, Line: line, FilePath: path, Kind: refKind})
+			refs = append(refs, Reference{Module: key.module, Function: name, Arity: arity, Line: line, FilePath: path, Kind: refKind})
 		}
 	}
 
@@ -774,11 +779,12 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 					// of the key, and brings in only the names of the list;
 					// except: brings in the others.
 					opts := ScanImportOptions(source, tokens, n, k)
+					key := injectorKey{module: resolved}
 					effective := opts
 					if opts.Kind == "except" {
-						effective = opts.After(injectors[resolved].ImportOptions)
+						effective = opts.After(injectors[key].ImportOptions)
 					}
-					injectors[resolved] = injector{ImportOptions: effective, kind: effective.ReferenceKind()}
+					injectors[key] = injector{ImportOptions: effective, kind: effective.ReferenceKind()}
 					if opts.Kind == "only" {
 						for _, key := range opts.Keys {
 							refs = append(refs, Reference{Module: resolved, Function: key.Name, Arity: key.Arity, Line: key.Line, FilePath: path, Kind: "import_only"})
@@ -805,7 +811,7 @@ func parseTextFromTokens(path string, source []byte, tokens, interp []Token, int
 					} else {
 						saveBodyScope(tok.Kind)
 						refs = append(refs, Reference{Module: resolved, Line: useLine, FilePath: path, Kind: "use"})
-						injectors[resolved] = injector{kind: RefCallUsing}
+						injectors[injectorKey{module: resolved, viaUse: true}] = injector{kind: RefCallUsing}
 					}
 				}
 			}

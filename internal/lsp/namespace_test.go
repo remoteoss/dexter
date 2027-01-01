@@ -369,6 +369,104 @@ func TestNavigationArityMismatchReferences(t *testing.T) {
 	}
 }
 
+func TestNavigationKernelBeforeFallbacks(t *testing.T) {
+	kernel := bbFile{"stdlib/kernel.ex", "defmodule Kernel do\n  def length(list), do: :erlang.length(list)\nend\n"}
+	tools := bbFile{"lib/tools.ex", "defmodule SharedLib.Tools do\n  def length(x, y), do: {x, y}\nend\n"}
+	f := bbFile{"lib/worker.ex", `defmodule MyApp.Sibling do
+  def length(x), do: {:other, x}
+end
+defmodule MyApp.Worker do
+  def run(x), do: x |> length()
+end
+defmodule MyApp.Typed do
+  @type length() :: integer()
+  def run(x), do: length(x)
+end
+defmodule MyApp.Local do
+  def length(x, y), do: {x, y}
+  def run(x), do: length(x)
+  def explicit(x), do: Kernel.length(x)
+end
+`}
+	imported := bbFile{"lib/imported.ex", `defmodule MyApp.Imported do
+  import SharedLib.Tools
+  def run(x), do: length(x)
+end
+`}
+	s, cleanup := bbServer(t, kernel, tools, f, imported)
+	defer cleanup()
+	s.SetStdlibRoot(filepath.Join(s.projectRoot, "stdlib"))
+	bbOpen(t, s, tools)
+	for _, tc := range []struct {
+		file   bbFile
+		module string
+		line   int
+	}{{f, "MyApp.Worker", 5}, {f, "MyApp.Typed", 9}, {f, "MyApp.Local", 13}, {imported, "MyApp.Imported", 3}} {
+		doc := bbOpen(t, s, tc.file)
+		l := uint32(tc.line - 1)
+		text, _ := nthLine(tc.file.src, int(l))
+		c := uint32(strings.Index(text, "length") + 1)
+		if got := bbLines(definitionAt(t, s, doc, l, c), s.projectRoot); !slices.Equal(got, []string{"stdlib/kernel.ex:2"}) {
+			t.Errorf("%s definition: %v", tc.module, got)
+		}
+		if h := hoverAt(t, s, doc, l, c); h == nil || !strings.Contains(h.Contents.Value, "def length(list)") {
+			t.Errorf("%s hover: %v", tc.module, h)
+		}
+		p := protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(doc)}, Position: protocol.Position{Line: l, Character: c}}
+		items, err := s.PrepareCallHierarchy(t.Context(), &protocol.CallHierarchyPrepareParams{TextDocumentPositionParams: p})
+		target := hierarchyNode{kernel, "Kernel", "length", 1, 2}
+		if err != nil || len(items) != 1 || !target.matches(s, items[0], false) {
+			t.Errorf("%s hierarchy: %v, %v", tc.module, items, err)
+		}
+		if refs := bbLines(referencesAt(t, s, doc, l, c), s.projectRoot); !slices.Contains(refs, "lib/worker.ex:14") {
+			t.Errorf("%s missing explicit Kernel.length reference: %v", tc.module, refs)
+		}
+		if tc.module != "MyApp.Worker" {
+			args := p
+			args.Position.Character += uint32(len("length"))
+			sig, err := s.SignatureHelp(t.Context(), &protocol.SignatureHelpParams{TextDocumentPositionParams: args})
+			if err != nil || sig == nil || int(sig.ActiveSignature) >= len(sig.Signatures) || sig.Signatures[sig.ActiveSignature].Label != "length(list)" {
+				t.Errorf("%s signature: %v, %v", tc.module, sig, err)
+			}
+		}
+		if r := prepareRenameAt(t, s, doc, l, c); r != nil {
+			t.Errorf("%s offered stdlib rename: %v", tc.module, r)
+		}
+		if edit, err := s.RenameEdit(t.Context(), &protocol.RenameParams{TextDocumentPositionParams: p, NewName: "execute"}); edit != nil {
+			t.Errorf("%s renamed another binding: %v, %v", tc.module, edit, err)
+		}
+	}
+	// A different-arity import remains only an editor hint when the
+	// matching Kernel export is explicitly excluded.
+	excluded := bbFile{"lib/excluded.ex", `defmodule MyApp.Excluded do
+  import Kernel, except: [length: 1]
+  import SharedLib.Tools
+  def editing(x), do: length(x)
+end
+`}
+	indexFile(t, s.store, s.projectRoot, excluded.rel, excluded.src)
+	hierarchyNode{name: "length"}.check(t, s, excluded, "do: length(x)", "", nil, nil)
+	t.Run("Elixir", func(t *testing.T) {
+		checkElixir(t, tools.src+f.src+imported.src+`for mod <- [MyApp.Typed, MyApp.Worker, MyApp.Local, MyApp.Imported], do: (2 = mod.run([1, 2]))`)
+	})
+}
+
+func TestNavigationKernelExcluded(t *testing.T) {
+	const src = `defmodule MyApp.Other do
+  def length(x), do: x
+end
+defmodule MyApp.Worker do
+  import Kernel, except: [length: 1]
+  def length(x), do: {:local, x}
+  def run(x), do: length(x)
+end
+`
+	renamed := checkNavigation(t, src, "length", []int{6, 7})
+	t.Run("Elixir", func(t *testing.T) {
+		checkElixir(t, src+"{:local, 2} = MyApp.Worker.run(2)\n"+renamed+"{:local, 2} = MyApp.Worker.run(2)\n")
+	})
+}
+
 func TestNavigationHoverVisibility(t *testing.T) {
 	provider := bbFile{"lib/provider.ex", `defmodule SharedLib.Provider do
   defp work(secret), do: secret

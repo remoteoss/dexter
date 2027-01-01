@@ -516,12 +516,13 @@ func (s *Server) hoverFromGenerated(module, beamPath, functionName string) *prot
 		return nil
 	}
 
-	// functions is sorted by name, so every arity of one function is contiguous.
-	start := sort.Search(len(functions), func(i int) bool { return functions[i].Name >= functionName })
+	return s.hoverGeneratedFunctions(module, generatedFunctionsNamed(functions, functionName))
+}
+
+func (s *Server) hoverGeneratedFunctions(module string, functions []beam.Function) *protocol.Hover {
 	var signatures []string
 	docIndex := -1
-	for i := start; i < len(functions) && functions[i].Name == functionName; i++ {
-		function := functions[i]
+	for i, function := range functions {
 		keyword := "def"
 		if function.Kind == "defmacro" {
 			keyword = "defmacro"
@@ -540,7 +541,7 @@ func (s *Server) hoverFromGenerated(module, beamPath, functionName string) *prot
 
 	entry, _ := s.generatedCache.get(module)
 	doc := generatedFunctionDoc(&entry, functions, docIndex)
-	s.debugf("Hover: generated function module=%s function=%s signatures=%d beam=%s docs=%t", module, functionName, len(signatures), entry.beamPath, doc != "")
+	s.debugf("Hover: generated function module=%s function=%s signatures=%d beam=%s docs=%t", module, functions[0].Name, len(signatures), entry.beamPath, doc != "")
 
 	content := formatHoverContent(doc, "", strings.Join(signatures, "\n"))
 	if content == "" {
@@ -828,7 +829,7 @@ func (s *Server) prewarmGeneratedFunctions(path, text string) {
 	// Walk aliases, imports, and uses together in one lexical pass so opening
 	// a document warms the shared __using__ cache alongside compiled modules.
 	var directives []scopedImport
-	aliases := readBindings(tf.source, tf.tokens, -1, -1, false, &directives, s)
+	aliases := readBindings(tf.source, tf.tokens, -1, -1, bindingOptions{server: s, imports: &directives})
 
 	modules := make(map[string]bool, len(aliases)+len(directives)+4)
 	for _, module := range aliases {

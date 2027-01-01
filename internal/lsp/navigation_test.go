@@ -82,7 +82,7 @@ func checkNavigationSites(t *testing.T, src, name string, sites navigationSites)
 			// just once, before rename temporarily changes the index.
 			target.checkHierarchy(t, s, item, sites.lines[1:], heads)
 		} else if strings.HasPrefix(text[line-1][cols[line]+len(name):], "(") && target.arity > 0 {
-			target.checkArguments(t, s, doc, l, c, heads[line].module, text[line-1])
+			target.checkArguments(t, s, doc, l, c, heads[line].module, text[line-1], path)
 		}
 		var got []int
 		for _, ref := range referencesAt(t, s, string(doc), l, c) {
@@ -270,7 +270,7 @@ func (target navigationHead) checkHierarchy(t *testing.T, s *Server, item protoc
 	}
 }
 
-func (h navigationHead) checkArguments(t *testing.T, s *Server, doc protocol.DocumentURI, l, c uint32, module, line string) {
+func (h navigationHead) checkArguments(t *testing.T, s *Server, doc protocol.DocumentURI, l, c uint32, module, line, providerPath string) {
 	t.Helper()
 	args := strings.Split(h.params, ",")
 	for i := range args {
@@ -300,8 +300,8 @@ func (h navigationHead) checkArguments(t *testing.T, s *Server, doc protocol.Doc
 	}
 	item := matches[0]
 	if data, ok := item.Data.(map[string]any); ok {
-		if data["filePath"] != doc.Filename() || data["line"] != h.line {
-			t.Errorf("cursor line %d: completion %+v, want %s on line %d", l+1, item, h.identity(), h.line)
+		if data["filePath"] != providerPath || data["line"] != h.line {
+			t.Errorf("cursor line %d: completion %+v, want %s at %s:%d", l+1, item, h.identity(), providerPath, h.line)
 		}
 	} else if module != h.module || item.Detail != h.kind {
 		t.Errorf("cursor line %d: completion %+v, want %s", l+1, item, h.identity())

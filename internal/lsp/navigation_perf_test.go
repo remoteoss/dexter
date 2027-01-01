@@ -20,7 +20,9 @@ func navigationBenchmarks(run func(string, func(*testing.B))) {
 	for _, n := range []int{16, 128} {
 		run(fmt.Sprintf("Stable/%d", n), func(b *testing.B) { benchmarkBindings(b, n, false) })
 		run(fmt.Sprintf("Changed/%d", n), func(b *testing.B) { benchmarkBindings(b, n, true) })
-		run(fmt.Sprintf("References/%d", n), func(b *testing.B) { benchmarkQualifiedReferences(b, n) })
+		run(fmt.Sprintf("Rebound/%d", n), func(b *testing.B) { benchmarkAliasChanges(b, n) })
+		run(fmt.Sprintf("References/%d", n), func(b *testing.B) { benchmarkQualifiedReferences(b, n, false) })
+		run(fmt.Sprintf("UseReferences/%d", n), func(b *testing.B) { benchmarkQualifiedReferences(b, n, true) })
 		run(fmt.Sprintf("Rename/%d", n), func(b *testing.B) { benchmarkAliasRename(b, n) })
 	}
 }
@@ -134,8 +136,51 @@ func qualifiedWorker(module string, n int) string {
 		strings.Repeat("    "+module+".decorate(x)\n    MyApp.Other.decorate(x)\n", n) + "  end\nend\n"
 }
 
-func benchmarkQualifiedReferences(b *testing.B, n int) {
-	s, path := navigationPerfProject(b, qualifiedWorker("Tools", n))
+const aliasProvider = `defmodule SharedLib.Names do
+  defmacro __using__(_) do
+    quote do
+      alias SharedLib.More
+    end
+  end
+end
+`
+
+// Unlike Changed, the number of bindings scales with the number of calls.
+func benchmarkAliasChanges(b *testing.B, n int) {
+	const start = aliasProvider + "defmodule MyApp.Worker do\n  use SharedLib.Names\n  def run(x) do\n"
+	var src strings.Builder
+	src.WriteString(start)
+	first := strings.Count(start, "\n") + 2
+	want := make([]int, n)
+	for i := range n {
+		fmt.Fprintf(&src, "    alias SharedLib.Tools, as: T%d\n    T%d.decorate(x)\n", i, i)
+		want[i] = first + 2*i
+	}
+	src.WriteString("  end\nend\n")
+	s, _ := navigationPerfProject(b, src.String())
+	providers := filepath.Join(s.projectRoot, "providers.ex")
+	b.ReportAllocs()
+	for b.Loop() {
+		out, err := s.CalleesOf("MyApp.Worker", "run")
+		if err != nil || len(out) != 1 || out[0].Module != "SharedLib.Tools" || out[0].Function != "decorate" ||
+			out[0].FilePath != providers || out[0].Line != 2 || !slices.Equal(out[0].Calls, want) {
+			b.Fatalf("wrong callees: %+v, %v", out, err)
+		}
+	}
+}
+
+func benchmarkQualifiedReferences(b *testing.B, n int, use bool) {
+	var worker string
+	first, step := 4, 2
+	if use {
+		// An unrelated injected alias must not cause a prefix scan per call.
+		const start = aliasProvider + "defmodule MyApp.Worker do\n  use SharedLib.Names\n  def run(x) do\n"
+		worker = start + strings.Repeat("    SharedLib.Tools.decorate(x)\n", n) + "  end\nend\n"
+		first, step = strings.Count(start, "\n")+1, 1
+	} else {
+		worker = qualifiedWorker("Tools", n)
+	}
+	s, path := navigationPerfProject(b, worker)
 	opts := NameReferenceOptions{Kind: NameKindCallable, ExcludeStdlib: true, HasArity: true, Arity: 1}
 	b.ReportAllocs()
 	for b.Loop() {
@@ -144,7 +189,7 @@ func benchmarkQualifiedReferences(b *testing.B, n int) {
 			b.Fatalf("wrong references: %+v, %v", refs, err)
 		}
 		for i, ref := range refs {
-			if ref.FilePath != path || ref.Line != 4+2*i || ref.Kind != "call" || ref.IsDeclaration {
+			if ref.FilePath != path || ref.Line != first+step*i || ref.Kind != "call" || ref.IsDeclaration {
 				b.Fatalf("wrong reference %d: %+v", i, ref)
 			}
 		}

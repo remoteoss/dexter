@@ -61,8 +61,8 @@ type Reference struct {
 }
 
 // FileParser reuses token storage across files parsed by one worker. Its zero
-// value is ready to use. Results remain valid after the next call, but calls
-// on the same FileParser must not overlap.
+// value is ready to use. Calls on the same FileParser must not overlap.
+// Parsed definitions and references remain valid after the next call.
 type FileParser struct {
 	tokens []Token
 }
@@ -101,11 +101,18 @@ func (p *FileParser) parseBytes(path string, source []byte) (defs []Definition, 
 			defs, refs, err = nil, nil, fmt.Errorf("internal parser error: %v", value)
 		}
 	}()
+	result := p.Tokenize(source)
+	return parseTextFromTokens(path, source, result.Tokens, result.Interp, result.InterpSpans)
+}
+
+// Tokenize is TokenizeFull with scratch storage. The returned tokens are
+// borrowed until the next call to Tokenize or ParseFile on p.
+func (p *FileParser) Tokenize(source []byte) TokenResult {
 	result := tokenizeFull(source, p.tokens)
 	if cap(result.Tokens) <= maxRetainedTokens {
 		p.tokens = result.Tokens[:0]
 	}
-	return parseTextFromTokens(path, source, result.Tokens, result.Interp, result.InterpSpans)
+	return result
 }
 
 // ScanFuncName reads a function/type name ([a-z_][a-z0-9_?!]*) from the start of s.

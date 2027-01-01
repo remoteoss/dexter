@@ -200,6 +200,118 @@ end
 	hierarchyNode{caller, "MyApp.Caller", "missing", 0, 8}.check(t, s, caller, "def missing", "def", nil, nil)
 }
 
+func TestCallHierarchyBareGeneratedOverload(t *testing.T) {
+	elixirc, err := exec.LookPath("elixirc")
+	if err != nil || testing.Short() {
+		t.Skip("requires Elixir compiler")
+	}
+	worker := func(rel, module, binding string) bbFile {
+		return bbFile{rel, `defmodule ` + module + ` do
+  ` + binding + `
+  for name <- [:tag] do
+    @doc "Generated tag"
+    def unquote(name)(x), do: x
+  end
+  def run(x), do: tag(x)
+  def piped(x), do: x |> tag()
+  def remote(x), do: __MODULE__.tag(x)
+end
+`}
+	}
+	source := worker("lib/source.ex", "MyApp.Source", "def tag(), do: :none")
+	typed := worker("lib/typed.ex", "MyApp.Typed", "@type tag(a) :: a")
+	imported := bbFile{"lib/consumer.ex", `defmodule MyApp.Consumer do
+  import MyApp.Source, only: :functions
+  def consume(x), do: tag(x)
+end
+defmodule MyApp.Reader do
+  import MyApp.Source, only: :macros
+  import MyApp.Typed, only: :functions
+  def read(x), do: tag(x)
+end
+`}
+	s, cleanup := bbServer(t, source, typed, imported)
+	defer cleanup()
+	cmd := exec.Command(elixirc, "-o", "_build/dev/lib/my_app/ebin", source.rel, typed.rel, imported.rel)
+	cmd.Dir = s.projectRoot
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile generated functions: %v\n%s", err, output)
+	}
+	for _, tc := range []struct {
+		file     bbFile
+		module   string
+		consumer hierarchyNode
+		ref      string
+	}{
+		{source, "MyApp.Source", hierarchyNode{imported, "MyApp.Consumer", "consume", 1, 3}, "lib/consumer.ex:3"},
+		{typed, "MyApp.Typed", hierarchyNode{imported, "MyApp.Reader", "read", 1, 8}, "lib/consumer.ex:8"},
+	} {
+		f, mod := tc.file, tc.module
+		target := hierarchyNode{f, mod, "tag", 1, 5}
+		in := []hierarchyEdge{
+			{hierarchyNode{f, mod, "run", 1, 7}, 7},
+			{hierarchyNode{f, mod, "piped", 1, 8}, 8},
+			{hierarchyNode{f, mod, "remote", 1, 9}, 9},
+			{tc.consumer, tc.consumer.line},
+		}
+		wantRefs := []string{tc.ref, f.rel + ":5", f.rel + ":7", f.rel + ":8", f.rel + ":9"}
+		markers := []string{"do: tag(x)", "|> tag()", "__MODULE__.tag(x)", "def " + tc.consumer.name + "(x), do: tag(x)"}
+		for i, marker := range markers {
+			from := in[i].node
+			doc := bbOpen(t, s, from.file)
+			target.check(t, s, from.file, marker, "def", in, nil)
+			from.check(t, s, from.file, "def "+from.name, "def", nil, []hierarchyEdge{{target, from.line}})
+			l, c := bbPos(t, from.file.src, marker, "tag")
+			if got := bbLines(definitionAt(t, s, doc, l, c), s.projectRoot); !slices.Equal(got, []string{f.rel + ":5"}) {
+				t.Errorf("%s %s definition: %v", mod, marker, got)
+			}
+			if h := hoverAt(t, s, doc, l, c); h == nil || !strings.Contains(h.Contents.Value, "Generated tag") || strings.Contains(h.Contents.Value, "def tag()") {
+				t.Errorf("%s %s hover: %v", mod, marker, h)
+			}
+			p := protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(doc)}, Position: protocol.Position{Line: l, Character: c}}
+			refs, err := s.References(t.Context(), &protocol.ReferenceParams{TextDocumentPositionParams: p, Context: protocol.ReferenceContext{IncludeDeclaration: true}})
+			got := bbLines(refs, s.projectRoot)
+			slices.Sort(got)
+			if err != nil || !slices.Equal(got, wantRefs) {
+				t.Errorf("%s %s references: %v, %v", mod, marker, got, err)
+			}
+			if r := prepareRenameAt(t, s, doc, l, c); r != nil {
+				t.Errorf("%s %s offered rename of generated name: %v", mod, marker, r)
+			}
+			if edit, err := s.RenameEdit(t.Context(), &protocol.RenameParams{TextDocumentPositionParams: p, NewName: "execute"}); edit != nil {
+				t.Fatalf("%s %s renamed a generated name: %v, %v", mod, marker, edit, err)
+			}
+			if marker != "|> tag()" {
+				items := completionAt(t, s, doc, l, c+2)
+				if !slices.ContainsFunc(items, func(item protocol.CompletionItem) bool {
+					data, _ := item.Data.(map[string]any)
+					return item.Label == "tag/1" && data["generatedModule"] == mod
+				}) {
+					t.Errorf("%s %s missing generated tag/1 completion: %v", mod, marker, labelsOf(items))
+				}
+				p.Position.Character += uint32(len("tag("))
+				sig, err := s.SignatureHelp(t.Context(), &protocol.SignatureHelpParams{TextDocumentPositionParams: p})
+				if err != nil || sig == nil || int(sig.ActiveSignature) >= len(sig.Signatures) || len(sig.Signatures[sig.ActiveSignature].Parameters) != 1 {
+					t.Errorf("%s %s signature: %v, %v", mod, marker, sig, err)
+				}
+			}
+		}
+	}
+	hierarchyNode{source, "MyApp.Source", "tag", 0, 2}.check(t, s, source, "def tag()", "def", nil, nil)
+	hierarchyNode{name: "tag"}.check(t, s, typed, "@type tag", "", nil, nil)
+	// Rename covers every arity, including the qualified call of the
+	// computed head. It is unsafe even from the directly written tag/0.
+	doc := bbOpen(t, s, source)
+	l, c := bbPos(t, source.src, "def tag()", "tag")
+	if r := prepareRenameAt(t, s, doc, l, c); r != nil {
+		t.Errorf("source offered rename across a generated overload: %v", r)
+	}
+	p := protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentURI(doc)}, Position: protocol.Position{Line: l, Character: c}}
+	if edit, err := s.RenameEdit(t.Context(), &protocol.RenameParams{TextDocumentPositionParams: p, NewName: "execute"}); edit != nil || err == nil || !strings.Contains(err.Error(), "generated") {
+		t.Fatalf("unsafe source rename: %v, %v", edit, err)
+	}
+}
+
 // Without debug info the module line is the destination, but the identity
 // still comes from the selected export, including on a bare call.
 func TestCallHierarchyGeneratedFallbackIdentity(t *testing.T) {

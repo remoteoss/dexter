@@ -18,6 +18,7 @@ type scopedImport struct {
 	use             *UseCall             // recorded in the same lexical frame as an import
 	opts            parser.ImportOptions // written options and positions, for edits
 	filter          parser.ImportOptions // effective selection, including earlier imports
+	dynamicKey      *dynamicImportKey    // unresolved receiver; only its literal keys are usable
 }
 
 func (imp *scopedImport) inScope(offset int) bool {
@@ -30,7 +31,7 @@ func scopedImports(src []byte, tokens []parser.Token, limit int, server *Server)
 		return nil
 	}
 	var imports []scopedImport
-	readBindings(src, tokens, limit-1, -1, false, &imports, server)
+	readBindings(src, tokens, limit-1, -1, bindingOptions{server: server, imports: &imports})
 	return imports
 }
 
@@ -47,19 +48,24 @@ func (q quotedDefs) visible(d inlineDef) bool {
 // bindings expands each use at its directive. The expansion inherits the
 // same lifetime as a written import, including pipe targets and siblings.
 // A negative offset asks for all the intervals, for references and rename.
-func (s *Server) bindings(directives []scopedImport, offset int) useExpansion {
+func (s *Server) bindings(directives []scopedImport, offset int, owner string) useExpansion {
 	var expansion useExpansion
 	if offset >= 0 {
 		for _, imp := range directives {
 			if imp.start > offset {
 				break
 			}
-			if !imp.inScope(offset) {
+			if imp.dynamicKey != nil || !imp.inScope(offset) {
 				continue
 			}
-			if imp.use != nil {
-				uc := imp.use
-				expansion.expand(s, imp, uc.Module, uc.dispatchAtom(), uc.Opts, map[string]bool{})
+			if uc := imp.use; uc != nil {
+				before := len(expansion.inline)
+				expansion.expand(s, imp, uc.Module, uc.dispatchAtom(), uc.Opts, &usePath{})
+				if uc.owner != owner {
+					// A nested module inherits lexical imports, not the
+					// functions its parent's use defined on the parent.
+					expansion.inline = expansion.inline[:before]
+				}
 				continue
 			}
 			imp.filter = imp.opts
@@ -69,13 +75,14 @@ func (s *Server) bindings(directives []scopedImport, offset int) useExpansion {
 		return expansion
 	}
 	for i, imp := range directives {
-		if imp.use != nil {
+		if imp.use != nil || imp.dynamicKey != nil {
 			if expansion.imports == nil {
 				expansion.imports = make([]scopedImport, i, len(directives))
 				copy(expansion.imports, directives[:i])
 			}
-			uc := imp.use
-			expansion.expand(s, imp, uc.Module, uc.dispatchAtom(), uc.Opts, map[string]bool{})
+			if uc := imp.use; uc != nil {
+				expansion.expand(s, imp, uc.Module, uc.dispatchAtom(), uc.Opts, &usePath{})
+			}
 			continue
 		}
 		imp.filter = imp.opts
@@ -95,14 +102,14 @@ func (s *Server) bindings(directives []scopedImport, offset int) useExpansion {
 // visibleImportsAt resolves active imports at offset from pre-parsed file
 // directives and the enclosing module's top-level uses, avoiding per-call
 // full-file token walks in multi-module files.
-func (s *Server) visibleImportsAt(directives []scopedImport, ownerUses []UseCall, line, offset int) useExpansion {
-	e := s.bindings(directives, offset)
+func (s *Server) visibleImportsAt(tf *TokenizedFile, directives []scopedImport, ownerUses []UseCall, owner string, offset int) useExpansion {
+	e := s.bindings(directives, offset, owner)
 	var later useExpansion
 	for _, call := range ownerUses {
-		if call.line <= line {
+		if call.owner != owner || tf.tokens[call.token].Start <= offset {
 			continue
 		}
-		later.expand(s, scopedImport{}, call.Module, call.dispatchAtom(), call.Opts, map[string]bool{})
+		later.expand(s, scopedImport{}, call.Module, call.dispatchAtom(), call.Opts, &usePath{})
 	}
 	for _, q := range later.inline {
 		q.later = true
@@ -147,47 +154,17 @@ func (tf *TokenizedFile) hasLaterUse(offset int) bool {
 	return false
 }
 
-func (s *Server) visibleImports(tf *TokenizedFile, line, offset int) useExpansion {
-	limit := line + 1
+func (s *Server) visibleImports(tf *TokenizedFile, line, offset int, owner string) useExpansion {
 	if tf.hasLaterUse(offset) {
-		limit = 0
+		// Later module-level uses contribute functions, never imports or macros.
+		directives := scopedImports(tf.source, tf.tokens, 0, s)
+		return s.visibleImportsAt(tf, directives, moduleLevelUsesFrom(tf, directives), owner, offset)
 	}
-	// Resolve each use and its options with the aliases at that directive,
-	// and retain the active aliases at offset from the same binding pass.
 	var directives []scopedImport
-	var aliases map[string]string
-	if bytes.Contains(tf.source, []byte("import")) || bytes.Contains(tf.source, []byte("use")) || bytes.Contains(tf.source, []byte("alias")) || bytes.Contains(tf.source, []byte("require")) || bytes.Contains(tf.source, []byte("defmodule")) {
-		aliases = readBindings(tf.source, tf.tokens, limit-1, offset, false, &directives, s)
+	if bytes.Contains(tf.source, []byte("import")) || bytes.Contains(tf.source, []byte("use")) {
+		readBindings(tf.source, tf.tokens, line, offset, bindingOptions{server: s, imports: &directives})
 	}
-	end := sort.Search(len(directives), func(i int) bool { return directives[i].start > offset })
-	e := s.bindings(directives[:end], offset)
-	e.aliases = aliases
-	if limit == 0 {
-		// A later module-level use supplies functions to the whole module,
-		// but its imports and macros are not yet visible.
-		var later useExpansion
-		owners := newModuleWalker(tf.source, tf.tokens)
-		module := owners.atLine(line + 1)
-		bodies := bodySpansBefore(tf.source, tf.tokens, len(tf.tokens))
-		for _, d := range directives[end:] {
-			call := d.use
-			if call == nil || module == "" || owners.atLine(call.line) != module {
-				continue
-			}
-			for len(bodies) > 0 && bodies[0][1] <= call.token {
-				bodies = bodies[1:]
-			}
-			if len(bodies) > 0 && call.token > bodies[0][0] {
-				continue
-			}
-			later.expand(s, scopedImport{}, call.Module, call.dispatchAtom(), call.Opts, map[string]bool{})
-		}
-		for _, q := range later.inline {
-			q.later = true
-			e.inline = append(e.inline, q)
-		}
-	}
-	return e.activeAt(offset)
+	return s.bindings(directives, offset, owner).activeAt(offset)
 }
 
 // Pick the latest directive for each module before testing its filters.
@@ -234,7 +211,7 @@ type importScanFile struct {
 func (s *Server) scanImports(p *parsedSource) *importScanFile {
 	directives := scopedImports(p.src, p.tokens, 0, s)
 	return &importScanFile{
-		p: p, directives: directives, imports: s.bindings(directives, -1).imports,
+		p: p, directives: directives, imports: s.bindings(directives, -1, "").imports,
 		calls: make(map[string][]bareCallHit),
 	}
 }

@@ -3,6 +3,7 @@ package lsp
 import (
 	"slices"
 
+	"github.com/remoteoss/dexter/internal/beam"
 	"github.com/remoteoss/dexter/internal/parser"
 	"github.com/remoteoss/dexter/internal/store"
 )
@@ -21,8 +22,9 @@ type callTarget struct {
 // A known module with no rows can still name a generated or unfinished call.
 type resolvedCall struct {
 	callTarget
-	rows     []store.LookupResult
-	injector string
+	rows      []store.LookupResult
+	injector  string
+	generated []beam.Function // selected exports, backed by the BEAM cache
 }
 
 func (c resolvedCall) declarationModule() string {
@@ -182,41 +184,68 @@ func (s *Server) resolveBareCall(path string, tf *TokenizedFile, quotes *quoteSp
 		}
 	}
 	if scope == nil {
-		visible := s.visibleImports(tf, line, offset)
+		visible := s.visibleImports(tf, line, offset, enclosing)
 		scope = &visible
 	}
 	match := scope.importedCall(s, k)
 	if match.exact() {
 		return match
 	}
-	if len(local) > 0 {
-		return resolvedCall{callTarget: k, rows: local}
-	}
-	// Neither a sibling module nor an incomplete call should displace
-	// an exact visible import at another arity.
-	if mod, ok := s.store.LookupFunctionInFile(path, name, line+1); ok {
-		return resolvedCall{callTarget: callTarget{mod, name, arity}}
-	}
-	if match.module != "" {
-		return match
-	}
 	if kernel := scope.lookupKernel(s, name, arity); len(kernel.rows) > 0 {
 		return kernel
 	}
-	// An imported module may have exports only in its compiled BEAM.
-	for _, imp := range scope.imports {
-		if !imp.filter.Allows(name, arity) {
-			continue
-		}
-		if generated, found := s.generatedSymbol(imp.module, "", name); found {
-			for _, fn := range generated {
-				if (arity < 0 || fn.Arity == arity) && imp.filter.AllowsKind(fn.Kind) {
-					return resolvedCall{callTarget: callTarget{imp.module, name, arity}}
-				}
-			}
+	// A different arity or a sibling is only an editor hint. A macro
+	// can have emitted the requested overload alongside a source head.
+	if len(local) > 0 {
+		match = resolvedCall{callTarget: k, rows: local}
+	} else if mod, ok := s.store.LookupFunctionInFile(path, name, line+1); ok {
+		match = resolvedCall{callTarget: callTarget{mod, name, arity}}
+	}
+	// With no competing source binding, callers already search the
+	// enclosing module and any DSL providers together on a miss.
+	if match.module == "" {
+		k.module = ""
+	}
+	if compiled := scope.generatedCall(s, k); len(compiled.generated) > 0 {
+		return compiled
+	}
+	return match
+}
+
+func (s *Server) generatedOverload(k callTarget) []beam.Function {
+	functions, _ := s.generatedSymbol(k.module, "", k.function)
+	if k.arity >= 0 {
+		return generatedAtArity(functions, k.arity)
+	}
+	return functions
+}
+
+func importedExport(functions []beam.Function, arity int, filter parser.ImportOptions) []beam.Function {
+	for i, fn := range functions {
+		if (arity < 0 || fn.Arity == arity) && filter.AllowsKind(fn.Kind) && filter.Allows(fn.Name, fn.Arity) {
+			return functions[i : i+1]
 		}
 	}
-	return resolvedCall{callTarget: callTarget{"", name, arity}}
+	return nil
+}
+
+func (e useExpansion) generatedCall(s *Server, k callTarget) resolvedCall {
+	if k.module != "" && k.arity >= 0 {
+		if exact := s.generatedOverload(k); len(exact) > 0 {
+			return resolvedCall{callTarget: k, generated: exact}
+		}
+	}
+	for _, imp := range e.imports {
+		if !imp.filter.Allows(k.function, k.arity) {
+			continue
+		}
+		functions, _ := s.generatedSymbol(imp.module, "", k.function)
+		if selected := importedExport(functions, k.arity, imp.filter); len(selected) > 0 {
+			k.module = imp.module
+			return resolvedCall{callTarget: k, generated: selected}
+		}
+	}
+	return resolvedCall{}
 }
 
 func hasCallable(results []store.LookupResult, arity int, opts *parser.ImportOptions) bool {
@@ -228,8 +257,14 @@ func hasCallable(results []store.LookupResult, arity int, opts *parser.ImportOpt
 	return false
 }
 
+func (s *Server) hasProjectDefinition(rows []store.LookupResult) bool {
+	return slices.ContainsFunc(rows, func(r store.LookupResult) bool {
+		return !s.isStdlibPath(r.FilePath) && !s.isDepsFile(r.FilePath)
+	})
+}
+
 // A name-wide rename cannot change the consumer's direct arities without
-// also rewriting references to arities supplied by the quote.
+// also rewriting references to arities supplied by a quote or generated code.
 func (s *Server) renameCall(path string, tf *TokenizedFile, line, col int, qualifier, name string) (resolvedCall, bool) {
 	// A qualified rename needs all heads, not a second arity-filtered
 	// lookup of the same module. A bare name must first choose its owner.
@@ -239,7 +274,7 @@ func (s *Server) renameCall(path string, tf *TokenizedFile, line, col int, quali
 	} else {
 		c.callTarget = callTarget{s.resolveCursorModule(tf, qualifier, path, line, col, true), name, -1}
 	}
-	if c.module == "" || c.injector != "" {
+	if c.module == "" || c.injector != "" || len(c.generated) > 0 {
 		return c, false
 	}
 	direct, err := s.store.LookupFunction(c.module, name)
@@ -247,8 +282,23 @@ func (s *Server) renameCall(path string, tf *TokenizedFile, line, col int, quali
 		return c, false
 	}
 	c.rows = filterCallables(direct)
+	// Clients can issue rename without preparing it first. Never edit
+	// the project's callers of a definition we cannot change.
+	if len(c.rows) > 0 && !s.hasProjectDefinition(c.rows) {
+		return resolvedCall{}, false
+	}
 	quoted := s.injectedCall(callTarget{c.module, name, -1}, false)
-	return c, !hasUnoverriddenQuotedCallable(c.rows, quoted.rows)
+	if hasUnoverriddenQuotedCallable(c.rows, quoted.rows) {
+		return c, false
+	}
+	functions, _ := s.generatedSymbol(c.module, "", name)
+	for i, fn := range functions {
+		if !hasCallable(c.rows, fn.Arity, nil) {
+			c.generated = functions[i : i+1]
+			return c, false
+		}
+	}
+	return c, true
 }
 
 // Only declarations, not imports in a use chain, belong to the consumer.
@@ -272,11 +322,11 @@ func (s *Server) lookupUseDefinition(k callTarget, opts NameLookupOptions) (reso
 
 func (s *Server) lookupUseCalls(calls []UseCall, k callTarget, opts NameLookupOptions) (resolvedCall, int) {
 	c := resolvedCall{callTarget: k}
-	visited := make(map[string]bool)
+	var path usePath
 	var unknownLine int
 	for _, call := range slices.Backward(calls) {
 		var expansion useExpansion
-		expansion.expand(s, scopedImport{}, call.Module, call.dispatchAtom(), call.Opts, visited)
+		expansion.expand(s, scopedImport{}, call.Module, call.dispatchAtom(), call.Opts, &path)
 		if opts.Kind == NameKindAny && !opts.External {
 			// Name-only search also describes imported helpers behind
 			// generated declarations. Actual calls never take this fallback.
@@ -309,7 +359,7 @@ func (s *Server) lookupUseCalls(calls []UseCall, k callTarget, opts NameLookupOp
 				}
 			}
 		}
-		if unknownLine == 0 && visited[unknownChainKey] {
+		if unknownLine == 0 && path.unknown {
 			unknownLine = call.line
 		}
 	}

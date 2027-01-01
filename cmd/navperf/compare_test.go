@@ -12,7 +12,10 @@ func TestBenchmarkMedians(t *testing.T) {
 	// Different samples supply the median in each column. Each value is
 	// a total, not a per-op metric, in testing.BenchmarkResult.
 	raw := map[string][]testing.BenchmarkResult{}
-	for _, name := range []string{"Stable/16", "Stable/128", "Changed/16", "Changed/128", "References/16", "References/128", "Rename/16", "Rename/128"} {
+	for _, name := range []string{
+		"Stable/16", "Stable/128", "Changed/16", "Changed/128", "Rebound/16", "Rebound/128",
+		"References/16", "References/128", "UseReferences/16", "UseReferences/128", "Rename/16", "Rename/128",
+	} {
 		for i, ns := range []int{10, 999, 40, 20, 30} {
 			raw[name] = append(raw[name], testing.BenchmarkResult{
 				N: 20, T: time.Duration(ns * 20), MemBytes: uint64(2000 + i*20),

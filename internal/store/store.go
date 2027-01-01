@@ -2018,8 +2018,8 @@ func (s *Store) UseLines(filePath string) (map[int]bool, error) {
 }
 
 // AliasUseLines returns the earliest potentially shadowing use in each file
-// calling modules.function. Start from the covering module/function index,
-// then probe only the matching files via idx_refs_file_id.
+// calling modules.function. Reduce the covering index to one row per file
+// before probing idx_refs_file_id, not one probe per call in the file.
 func (s *Store) AliasUseLines(modules []string, function string, providers []string) (map[string]int, error) {
 	var lines map[string]int
 	const chunk = 500
@@ -2036,9 +2036,10 @@ func (s *Store) AliasUseLines(modules []string, function string, providers []str
 				args = append(args, m)
 			}
 			rows, err := s.db.Query(
-				"SELECT f.path, min(u.line) FROM refs r JOIN files f ON f.id=r.file_id CROSS JOIN refs u ON u.file_id=r.file_id "+
-					"WHERE r.module IN (?"+strings.Repeat(",?", len(mods)-1)+") AND r.function=? AND r.kind='call' "+
-					"AND u.kind='use' AND u.line<=r.line AND u.module IN (?"+strings.Repeat(",?", len(uses)-1)+") GROUP BY r.file_id", args...)
+				"SELECT f.path, min(u.line) FROM (SELECT file_id, max(line) AS last_call FROM refs "+
+					"WHERE module IN (?"+strings.Repeat(",?", len(mods)-1)+") AND function=? AND kind='call' GROUP BY file_id) r "+
+					"JOIN files f ON f.id=r.file_id CROSS JOIN refs u ON u.file_id=r.file_id "+
+					"WHERE u.kind='use' AND u.line<=r.last_call AND u.module IN (?"+strings.Repeat(",?", len(uses)-1)+") GROUP BY r.file_id", args...)
 			if err != nil {
 				return nil, err
 			}

@@ -9,7 +9,7 @@ import (
 )
 
 // A workload skipped on both sides must still fail the gate.
-var workloads = [...]string{"Stable", "Changed", "References", "Rename"}
+var workloads = [...]string{"Stable", "Changed", "Rebound", "References", "UseReferences", "Rename"}
 
 const (
 	small = "/16"

@@ -330,7 +330,7 @@ end
 			indexFile(t, s.store, s.projectRoot, "lib/shared.ex", "defmodule MyApp.Shared do\n  def helper, do: :ok\nend")
 			indexFile(t, s.store, s.projectRoot, "lib/hidden.ex", "defmodule MyApp.Hidden do\n  def helper, do: :hidden\nend")
 			indexFile(t, s.store, s.projectRoot, "lib/provider.ex", tc.src)
-			match := s.lookupUsing("MyApp.Provider", "helper", "", nil, map[string]bool{}, -1, s.followDelegates)
+			match := s.lookupUsing("MyApp.Provider", "helper", "", nil, -1, s.followDelegates)
 			if match.module != "MyApp.Shared" {
 				t.Errorf("helper resolves to %q, want MyApp.Shared", match.module)
 			}

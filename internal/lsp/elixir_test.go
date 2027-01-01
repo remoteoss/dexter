@@ -1140,7 +1140,7 @@ func ExtractAliasesInScope(text string, targetLine int) map[string]string {
 }
 
 func (s *Server) importsFor(tf *TokenizedFile, name string, arity, line, offset int) []scopedImport {
-	imports := s.visibleImports(tf, line, offset).imports
+	imports := s.visibleImports(tf, line, offset, extractEnclosingModuleFromTokens(tf.source, tf.tokens, line)).imports
 	return slices.DeleteFunc(imports, func(imp scopedImport) bool { return !imp.filter.Allows(name, arity) })
 }
 

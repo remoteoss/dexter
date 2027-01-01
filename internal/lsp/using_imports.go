@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"bytes"
 	"context"
 	"slices"
 	"sort"
@@ -64,13 +65,35 @@ func appendHelperImports(out, helper []usingImport, calls, bindings int) []using
 type useExpansion struct {
 	imports []scopedImport
 	inline  []quotedDefs
-	aliases map[string]string
 }
 
-func (e *useExpansion) expand(s *Server, scope scopedImport, module, which string, opts map[string]string, visited map[string]bool) {
-	if !beginUsingVisit(visited, usingVisitKey(module, which, opts)) {
+// Ordered expansions can revisit a provider after another directive changes
+// its bindings. Only an active ancestor is a cycle. Count completed visits
+// too, so an acyclic graph with exponential fan-out is still bounded.
+type usePath struct {
+	active  map[string]bool
+	visits  int
+	unknown bool
+}
+
+func (p *usePath) enter(key string) bool {
+	if p.visits >= maxUseChainVisits || p.active[key] {
+		return false
+	}
+	if p.active == nil {
+		p.active = make(map[string]bool)
+	}
+	p.active[key] = true
+	p.visits++
+	return true
+}
+
+func (e *useExpansion) expand(s *Server, scope scopedImport, module, which string, opts map[string]string, path *usePath) {
+	key := usingVisitKey(module, which, opts)
+	if !path.enter(key) {
 		return
 	}
+	defer delete(path.active, key)
 	entry := s.cachedUsing(module)
 	if entry == nil {
 		return
@@ -85,16 +108,16 @@ func (e *useExpansion) expand(s *Server, scope scopedImport, module, which strin
 			if binding == bindings || call < body.optBindings[binding].callsBefore {
 				uc := body.transCalls[call]
 				call++
-				e.expand(s, scope, uc.Module, uc.dispatchAtom(), callOpts(uc, opts), visited)
+				e.expand(s, scope, uc.Module, uc.dispatchAtom(), callOpts(uc, opts), path)
 				continue
 			}
 			b := body.optBindings[binding]
 			binding++
 			if bindingUnknown(b, opts) {
-				visited[unknownChainKey] = true
+				path.unknown = true
 			}
 			if mod, ok := bindingModule(b, opts); ok {
-				e.expand(s, scope, mod, "", bindingOpts(b, opts), visited)
+				e.expand(s, scope, mod, "", bindingOpts(b, opts), path)
 			}
 		}
 	}
@@ -103,7 +126,7 @@ func (e *useExpansion) expand(s *Server, scope scopedImport, module, which strin
 		mod := imp.module
 		if b := imp.binding; b != nil {
 			if bindingUnknown(*b, opts) {
-				visited[unknownChainKey] = true
+				path.unknown = true
 			}
 			mod, _ = bindingModule(*b, opts)
 			if mod == "" {
@@ -213,24 +236,55 @@ func (imp usingImport) keyModule() string {
 	return mod
 }
 
-// An option-bound import has no literal module token under the cursor.
-// Use the same parsed quote as consumer lookup to find its default.
-func defaultKeyModule(src []byte, owner string, line int) string {
+// A required option has no receiver until the consumers agree on one.
+// Retain the binding without making it a lexical import in the macro.
+type dynamicImportKey struct {
+	owner   string
+	binding *optBinding
+}
+
+func defaultKeyModule(src []byte, owner string, first parser.ImportKey) (string, *dynamicImportKey) {
 	text, ok := sourceForModule(string(src), owner)
 	if !ok {
-		return ""
+		return "", nil
 	}
-	for _, imp := range newHelperSource(text).parseUsingBodyClause(false, nil).imports {
-		if imp.binding == nil {
+	hs := newHelperSource(text)
+	for _, imp := range hs.parseUsingBodyClause(false, nil).imports {
+		if imp.binding == nil || len(imp.filter.Keys) == 0 {
 			continue
 		}
-		for _, key := range imp.filter.Keys {
-			if key.Line == line {
-				return imp.keyModule()
-			}
+		// The module slice preserves line numbers but not byte offsets.
+		key := imp.filter.Keys[0]
+		if key.Line != first.Line || key.Offset-bytes.LastIndexByte(hs.source[:key.Offset], '\n') != first.Offset-bytes.LastIndexByte(src[:first.Offset], '\n') {
+			continue
+		}
+		if mod := imp.keyModule(); mod != "" {
+			return mod, nil
+		}
+		return "", &dynamicImportKey{owner, imp.binding}
+	}
+	return "", nil
+}
+
+func (s *Server) requiredKeyModule(owner string, binding *optBinding) string {
+	users, err := s.store.LookupReferences(owner, "")
+	if err != nil {
+		return ""
+	}
+	users = s.withInjectedAliasReferences(owner, "", users, users)
+	mod, _ := newSiteCollector(s).importKeyProvider(owner, "", binding, users)
+	return mod
+}
+
+func (s *Server) expressionAtCursor(tf *TokenizedFile, line, col int) CursorContext {
+	ctx := tf.ExpressionAtCursor(line, col)
+	if key := ctx.dynamicKey; key != nil {
+		ctx.ModuleRef = s.requiredKeyModule(key.owner, key.binding)
+		if ctx.ModuleRef == "" {
+			return CursorContext{}
 		}
 	}
-	return ""
+	return ctx
 }
 
 // For a static injector the provider can be checked once per arity. A
@@ -285,7 +339,7 @@ func (m *usingMatcher) filter(injector string, refs []store.ReferenceResult) []s
 		if static && !m.direct[r.FilePath] && !m.multi[r.FilePath] || len(m.defs) == 0 {
 			ok, known := matched[r.Arity]
 			if !known {
-				match := m.s.lookupUsing(injector, m.name, "", nil, map[string]bool{}, r.Arity, false)
+				match := m.s.lookupUsing(injector, m.name, "", nil, r.Arity, false)
 				ok = match.module == m.module && match.injector == "" && match.exact()
 				matched[r.Arity] = ok
 			}
@@ -300,13 +354,21 @@ func (m *usingMatcher) filter(injector string, refs []store.ReferenceResult) []s
 	}
 	for _, body := range entry.bodies() {
 		for _, imp := range body.imports {
-			if !imp.unquoted || imp.filter.Kind != "only" || imp.keyModule() != m.module {
+			if !imp.unquoted || imp.filter.Kind != "only" {
 				continue
 			}
+			provider := imp.keyModule()
 			for _, key := range imp.filter.Keys {
-				if key.Name == m.name {
-					out = append(out, store.ReferenceResult{FilePath: entry.filePath, Line: key.Line, Arity: key.Arity, Kind: "import_only"})
+				if key.Name != m.name {
+					continue
 				}
+				if provider == "" && imp.binding != nil {
+					provider = m.s.requiredKeyModule(injector, imp.binding)
+				}
+				if provider != m.module {
+					break
+				}
+				out = append(out, store.ReferenceResult{FilePath: entry.filePath, Line: key.Line, Arity: key.Arity, Kind: "import_only"})
 			}
 		}
 	}
@@ -577,7 +639,7 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 			}
 			if enclosing := p.moduleAt(tok.Line); enclosing != owner || tok.Start >= until {
 				owner = enclosing
-				scope = s.visibleImportsAt(directives, byOwner[owner], tok.Line, tok.Start)
+				scope = s.visibleImportsAt(tf, directives, byOwner[owner], owner, tok.Start)
 				until = nextImportChange(directives, tok.Start, len(tf.source))
 				clear(matches)
 			}

@@ -318,6 +318,7 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		injectors = s.findModulesWhoseUsingImports(module)
 	}
 
+	var requiredUsers map[string][]store.ReferenceResult
 	for _, mod := range injectors {
 		users, err := s.store.LookupReferences(mod, "")
 		if err != nil {
@@ -338,10 +339,21 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 				if !imp.unquoted || !slices.ContainsFunc(imp.filter.Keys, func(k parser.ImportKey) bool { return k.Name == functionName }) {
 					continue
 				}
-				if imp.binding != nil && c.sharedImportKey(mod, module, imp, users) {
-					return s.renameRefusal(fmt.Sprintf("Dexter: cannot rename %s.%s because a shared import in %s names the same function on multiple modules.", module, functionName, mod))
+				provider := imp.keyModule()
+				if imp.binding != nil {
+					if provider == "" {
+						if requiredUsers == nil {
+							requiredUsers = make(map[string][]store.ReferenceResult)
+						}
+						requiredUsers[mod] = users
+						importFiles[entry.filePath] = imp.filter.Keys[0].Line
+						continue
+					}
+					if _, shared := c.importKeyProvider(mod, module, imp.binding, users); shared {
+						return c.sharedKeyRefusal(module, functionName, mod)
+					}
 				}
-				if imp.keyModule() == module {
+				if provider == module {
 					importFiles[entry.filePath] = imp.filter.Keys[0].Line
 				}
 			}
@@ -429,13 +441,22 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		if f == nil {
 			continue
 		}
-		for _, imp := range f.imports {
-			if imp.module != module {
+		for _, imp := range f.directives {
+			if key := imp.dynamicKey; key != nil {
+				users, ok := requiredUsers[key.owner]
+				if !ok || !slices.ContainsFunc(imp.opts.Keys, func(k parser.ImportKey) bool { return k.Name == functionName }) {
+					continue
+				}
+				provider, shared := c.importKeyProvider(key.owner, module, key.binding, users)
+				if shared {
+					return c.sharedKeyRefusal(module, functionName, key.owner)
+				}
+				if provider != module {
+					continue
+				}
+			} else if imp.module != module {
 				continue
 			}
-			opts := imp.filter
-			// The function's key in an only: or except: list is renamed with
-			// it, on whatever line of the list it stands.
 			kind := siteImportOnly
 			if imp.opts.Kind == "except" {
 				kind = siteImportExcept
@@ -446,6 +467,12 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 					c.add(renameSite{module: module, filePath: path, line: key.Line, importCols: []int{col}, kind: kind})
 				}
 			}
+		}
+		for _, imp := range f.imports {
+			if imp.module != module {
+				continue
+			}
+			opts := imp.filter
 			var arities map[int]bool
 			for _, def := range defResults {
 				a := def.Arity
@@ -522,18 +549,16 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 	return nil
 }
 
-// A literal only: or except: key in import unquote(mod) changes for
-// every consumer. Editing it for just one module would break the others.
-func (c *siteCollector) sharedImportKey(injector, module string, imp usingImport, users []store.ReferenceResult) bool {
-	target, other := false, false
-	record := func(mod string) {
-		if mod == module {
-			target = true
-		} else if mod != "" {
-			other = true
-		}
-	}
-	record(imp.keyModule())
+func (c *siteCollector) sharedKeyRefusal(module, name, injector string) error {
+	return c.s.renameRefusal(fmt.Sprintf("Dexter: cannot rename %s.%s because a shared import in %s names the same function on multiple modules.", module, name, injector))
+}
+
+// A literal key is shared by the default and all consumers. Return its
+// unique provider, or flag an unsafe rename if the target is among them.
+func (c *siteCollector) importKeyProvider(injector, target string, binding *optBinding, users []store.ReferenceResult) (string, bool) {
+	provider, _ := bindingModule(*binding, nil)
+	matched := provider == target
+	ambiguous := false
 	var last string
 	for _, user := range users {
 		if user.Kind != "use" || last == user.FilePath {
@@ -542,20 +567,28 @@ func (c *siteCollector) sharedImportKey(injector, module string, imp usingImport
 		last = user.FilePath
 		p := c.source(last)
 		if p == nil {
+			ambiguous = true
 			continue
 		}
 		for _, d := range scopedImports(p.src, p.tokens, 0, c.s) {
-			if d.use != nil && d.use.Module == injector {
-				if mod, ok := bindingModule(*imp.binding, d.use.Opts); ok {
-					record(mod)
-				} else {
-					other = true
-				}
-				if target && other {
-					return true
-				}
+			if d.use == nil || d.use.Module != injector {
+				continue
+			}
+			mod, ok := bindingModule(*binding, d.use.Opts)
+			if !ok || provider != "" && mod != provider {
+				ambiguous = true
+			}
+			if provider == "" {
+				provider = mod
+			}
+			matched = matched || mod == target
+			if ambiguous && matched {
+				return "", true
 			}
 		}
 	}
-	return false
+	if ambiguous {
+		return "", matched
+	}
+	return provider, false
 }

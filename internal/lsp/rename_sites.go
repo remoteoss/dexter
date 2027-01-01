@@ -411,17 +411,13 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 			return len(sf.quotes.local(s, sf.tf, site.module, offset).lookup(token, arity)) > 0
 		})
 	}
-	if len(cols) > 0 && (site.kind == siteSpec || site.kind == siteTypespec || site.kind == "typespec") {
-		// A type of the function's name is not the function: in a
-		// typespec, only the name of a @spec or @callback head is.
+	// A use wins when siteCollector merges a typespec and a call on
+	// one line. Filter the actual columns even when the line is a call.
+	if len(cols) > 0 && (site.kind == siteSpec || site.kind == siteTypespec || len(sf.typeName) != 0) {
 		sf.ensureTokens()
-		kept := cols[:0:0]
-		for _, c := range cols {
-			if !sf.typeName[sf.lineStarts[site.line-1]+c] {
-				kept = append(kept, c)
-			}
-		}
-		cols = kept
+		cols = slices.DeleteFunc(cols, func(col int) bool {
+			return sf.typeName[sf.lineStarts[site.line-1]+col]
+		})
 	}
 	if site.localArities != nil && len(cols) > 0 {
 		sf.ensureTokens()

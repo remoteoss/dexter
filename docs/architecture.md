@@ -71,7 +71,9 @@ that need an explicit body range use `ScanDeclarationBody` on the same tokens.
 For an unqualified call, a parser worker can check an import's name and
 arity list before the provider has been indexed. It stores the matching
 candidates as `bare`, `bare:functions` or `bare:macros`. A bare call through
-`use` has kind `via_use`, distinct from a qualified call to the injector. `ReferenceNames` checks
+`use` has kind `via_use`, distinct from a qualified call to the injector.
+An `import` and a `use` of the same module contribute independent candidates
+in either order. `ReferenceNames` checks
 the provider's visibility and kind before exposing candidates as calls.
 `CalleesOf` resolves those calls in its source walk. Rename checks the same
 filters at each call's byte offset. Two calls on a single line can refer to
@@ -113,7 +115,7 @@ replace daemons serving the previous index.
 
 `TestCallHierarchyMatchesElixir` and `TestCallHierarchyBindingMatrix` compile fixtures with an Elixir tracer and compare each hierarchy direction independently by caller, target, arity and line. The matrix changes import order, filters, aliases, nested uses and lexical scopes, with providers indexed separately. A missing edge in both directions is still a failure. `checkNavigation` checks the editor's answers from each occurrence, including hover, references, the full rename, prepared hierarchy items and, for calls with arguments, signatures and completions.
 
-`go run ./cmd/navperf <base-ref>` runs the same benchmarks on a local revision and the working tree without switching branches. It checks targets and edits at two input sizes. CI compares the prospective PR merge against its base, gating allocation counts, memory and allocation growth. Timings are diagnostic. Use `go run ./cmd/navperf -json HEAD` for machine-readable medians and regressions against the current commit.
+`go run ./cmd/navperf <base-ref>` runs the same benchmarks on a local revision and the working tree without switching branches. It checks targets and edits at two input sizes, including an alias change per call and repeated references after a `use` that supplies aliases. CI compares the prospective PR merge against its base, gating allocation counts, memory and allocation growth. Timings are diagnostic. Use `go run ./cmd/navperf -json HEAD` for machine-readable medians and regressions against the current commit.
 
 ## Core resolution flow
 
@@ -130,7 +132,9 @@ When a caller imports a module that exports a quoted function, both a qualified 
 
 Elixir rejects ambiguous calls. While editing, Dexter prefers a quoted local definition over an import and searches imports newest first. If no arity matches, a same-file definition can serve as a fallback for an incomplete call.
 
-A function injected by a module-level `use` can be called earlier in the module. Imports and macros take effect at the directive. A bare call inside the quote can name the injected function, while a call inside `unquote` runs in the injector. Dexter keeps the quote's declaration location so a same-named export of the injector stays separate. The editor declines a rename of the injected definition because an edit by module and name alone can change the injector's export.
+A function injected by a module-level `use` can be called earlier in the module, even on the same line. Imports and macros take effect at the directive. Nested modules inherit imports and aliases, not functions defined on the parent. Repeating a `use` replays its bindings in order unless the expansion would form a cycle.
+
+A call inside a quoted function belongs to that function, even when the target is a regular export. A call inside `unquote` belongs to the injector. Dexter keeps the quote's declaration location so a same-named export of the injector stays separate. The editor declines a rename of the injected definition because an edit by module and name alone can change the injector's export.
 
 For **module references** (e.g. `Foo.bar`, `__MODULE__.bar`, `Elixir.Foo.bar`), `resolveCursorModule` resolves `__MODULE__` directly, without reapplying aliases, and skips it in `quote` blocks outside `unquote(...)`. Written receivers use explicit and `use`-injected aliases and implicit aliases from nested `defmodule` (`resolveModuleWithNesting`). `injectedCall` considers declarations in `__using__` quotes, not their imports: Elixir does not export those imports on the consumer.
 
@@ -249,6 +253,8 @@ dispatch, another injector or a direct import can change the answer, it
 checks the consumer’s scoped imports. Rename uses the same scoped directives
 to authorize individual columns. A literal key in `import unquote(mod)`
 shared by different providers cannot safely be renamed for just one of them.
+When the option has no default, Dexter checks the consumers to identify the
+provider before editing the key.
 
 ## Variable scoping (tree-sitter)
 

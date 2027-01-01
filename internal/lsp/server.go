@@ -2219,7 +2219,7 @@ func (s *Server) definition(ctx context.Context, params *protocol.DefinitionPara
 		return []protocol.Location{{URI: pathToURI(loc.FilePath), Range: lineRange(loc.Line - 1)}}, nil
 	}
 
-	exprCtx := tf.ExpressionAtCursor(lineNum, col)
+	exprCtx := s.expressionAtCursor(tf, lineNum, col)
 	if exprCtx.Empty() {
 		return nil, nil
 	}
@@ -2276,6 +2276,10 @@ func (s *Server) definition(ctx context.Context, params *protocol.DefinitionPara
 		fullModule := call.module
 		if call.injector != "" {
 			return storeResultsToLocations(call.rows), nil
+		}
+		if len(call.generated) > 0 {
+			results, _ := s.generatedNameResults(fullModule, call.generated, NameLookupOptions{})
+			return storeResultsToLocations(results), nil
 		}
 		s.debugf("Definition: resolved bare %q -> %q", functionName, fullModule)
 		if fullModule == "" {
@@ -3444,7 +3448,7 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 			return completionList(items), nil
 		}
 
-		scope := s.visibleImports(tf, lineNum, offset)
+		scope := s.visibleImports(tf, lineNum, offset, enclosing)
 		for _, defs := range scope.inline {
 			defs.addCompletions(funcPrefix, seen, &items, inPipe, s.snippetSupport)
 		}
@@ -3732,10 +3736,6 @@ func (s *Server) unknownUseLocation(tf *TokenizedFile, lineNum int, functionName
 	return []protocol.Location{{URI: pathToURI(use.FilePath), Range: lineRange(use.Line - 1)}}, true
 }
 
-// unknownChainKey marks, in the visited set of a use-chain lookup, that the
-// lookup met an option whose value it cannot read (see unknownOpt).
-const unknownChainKey = "\x00unknown-option"
-
 // unknownChainCanInject reports whether a use chain whose module Dexter cannot
 // read can inject name: a __using__ body of the workspace defines it, or a
 // module that one imports defines it as public. The names are cached for each
@@ -3809,9 +3809,9 @@ func beginUsingVisit(visited map[string]bool, key string) bool {
 
 // lookupUsing returns the provider and its matching definitions together.
 // A name can be imported from two different modules at different arities.
-func (s *Server) lookupUsing(moduleName, functionName, which string, consumerOpts map[string]string, visited map[string]bool, arity int, follow bool) resolvedCall {
+func (s *Server) lookupUsing(moduleName, functionName, which string, consumerOpts map[string]string, arity int, follow bool) resolvedCall {
 	var expansion useExpansion
-	expansion.expand(s, scopedImport{}, moduleName, which, consumerOpts, visited)
+	expansion.expand(s, scopedImport{}, moduleName, which, consumerOpts, &usePath{})
 	applyImportFilters(expansion.imports)
 	return expansion.activeAt(0).lookup(s, callTarget{moduleName, functionName, arity}, follow)
 }
@@ -4456,6 +4456,10 @@ func (s *Server) filterOverriddenDirectCallRefs(module, function string, refs []
 	return s.filterOverriddenDirectCallRefsInModules([]string{module}, function, refs)
 }
 
+// Token storage is borrowed only for one file at a time. No editor buffer
+// or document cache retains it, and FileParser drops oversized buffers.
+var referenceParsers = sync.Pool{New: func() any { return new(parser.FileParser) }}
+
 func (s *Server) filterOverriddenDirectCallRefsInModules(modules []string, function string, refs []store.ReferenceResult) []store.ReferenceResult {
 	if function == "" || !slices.ContainsFunc(refs, func(r store.ReferenceResult) bool { return r.Kind == "call" }) {
 		return refs
@@ -4466,69 +4470,90 @@ func (s *Server) filterOverriddenDirectCallRefsInModules(modules []string, funct
 	if err == nil && len(lines) == 0 {
 		return refs
 	}
-	var path string
-	var tf *TokenizedFile
-	var quotes quoteSpans
+	worker := referenceParsers.Get().(*parser.FileParser)
+	defer referenceParsers.Put(worker)
 	kept := refs[:0]
-	for _, r := range refs {
-		if first := lines[r.FilePath]; r.Kind != "call" || err == nil && (first == 0 || first > r.Line) {
-			kept = append(kept, r)
+	var sites []qualifiedSite
+	for len(refs) > 0 {
+		path := refs[0].FilePath
+		first := lines[path]
+		end := 1
+		// Batched module lookups sort each SQL chunk independently.
+		for end < len(refs) && refs[end].FilePath == path && refs[end].Line >= refs[end-1].Line {
+			end++
+		}
+		file := refs[:end]
+		refs = refs[end:]
+		if first == 0 && err == nil {
+			kept = append(kept, file...)
 			continue
 		}
-		if path != r.FilePath {
-			path, tf, quotes = r.FilePath, nil, nil
-			if text, _, found := s.readFileText(path); found {
-				tf = NewTokenizedFile(text)
+		var src []byte
+		if text, open := s.docs.GetIfOpen(string(pathToURI(path))); open {
+			src = []byte(text)
+		} else {
+			data, readErr := os.ReadFile(path)
+			if readErr != nil {
+				kept = append(kept, file...)
+				continue
+			}
+			src = data
+		}
+		tokens := worker.Tokenize(src)
+		tf := NewTokenizedFileFromCache(tokens.Tokens, src, tokens.LineStarts, tokens.Interp)
+		tf.interpSpans = tokens.InterpSpans
+		var quotes quoteSpans
+		sites = slices.Grow(sites[:0], len(file))
+		last := 0
+		for _, r := range file {
+			if r.Kind == "call" && r.Line >= first && r.Line != last {
+				sites = appendQualifiedSites(sites, tf, &quotes, r.Line, function)
+				last = r.Line
 			}
 		}
-		if tf == nil || s.lineHasQualifiedCallToModules(tf, &quotes, r.Line, modules, function, r.Arity) {
-			kept = append(kept, r)
+		s.resolveQualifiedSites(tf, sites)
+		i := 0
+		for _, r := range file {
+			if r.Kind != "call" || r.Line < first {
+				kept = append(kept, r)
+				continue
+			}
+			for i < len(sites) && sites[i].line < r.Line {
+				i++
+			}
+			for _, site := range sites[i:] {
+				if site.line != r.Line {
+					break
+				}
+				if (r.Arity < 0 || site.arity < 0 || r.Arity == site.arity) && slices.Contains(modules, site.module) {
+					kept = append(kept, r)
+					break
+				}
+			}
 		}
 	}
 	return kept
 }
 
-func (s *Server) lineHasQualifiedCallToModules(tf *TokenizedFile, quotes *quoteSpans, line int, modules []string, function string, arity int) bool {
-	enclosing := extractEnclosingModuleFromTokens(tf.source, tf.tokens, line-1)
-	checkStream := func(toks []parser.Token, isInterp bool) bool {
-		n := len(toks)
-		start := sort.Search(n, func(k int) bool { return toks[k].Line >= line })
-		for i := start; i < n && toks[i].Line == line; i++ {
-			if toks[i].Kind != parser.TokIdent || parser.TokenText(tf.source, toks[i]) != function {
+// A reference row records a line, but two calls there can have different
+// receivers or arities. Resolve each written occurrence at its byte offset.
+func appendQualifiedSites(sites []qualifiedSite, tf *TokenizedFile, quotes *quoteSpans, line int, function string) []qualifiedSite {
+	for k, toks := range [][]parser.Token{tf.tokens, tf.interp} {
+		w := parser.NewTokenWalker(tf.source, toks)
+		w.SetPos(sort.Search(len(toks), func(i int) bool { return toks[i].Line >= line }))
+		for ; w.More() && w.Current().Line == line; w.Advance() {
+			if w.CurrentKind() != parser.TokIdent || w.CurrentText() != function {
 				continue
 			}
-			q, qualified := splitCallQualifier(tf.source, toks, i)
-			if !qualified || q == "" {
+			q, qualified := splitCallQualifier(tf.source, toks, w.Pos())
+			if !qualified || q == "" || strings.HasPrefix(q, "__MODULE__") && quotes.inCallerQuote(tf.source, tf.tokens, tf.interpSpans, w.Current().Start) {
 				continue
 			}
-			var resolved string
-			if rest, ok := strings.CutPrefix(q, "__MODULE__"); ok {
-				if quotes.inCallerQuote(tf.source, tf.tokens, tf.interpSpans, toks[i].Start) {
-					continue
-				}
-				if enclosing != "" {
-					resolved = enclosing + rest
-				}
-			} else {
-				col := toks[i].Start - tf.lineStarts[line-1]
-				if isInterp {
-					col = toks[i].Start - bytes.LastIndexByte(tf.source[:toks[i].Start], '\n') - 1
-				}
-				resolved = parser.ResolveModuleRef(q, s.aliasesAt(tf, line-1, col), enclosing)
-			}
-			if slices.Contains(modules, resolved) {
-				if arity >= 0 {
-					actual := qualifiedCallArity(tf, toks, i, isInterp)
-					if actual >= 0 && actual != arity {
-						continue
-					}
-				}
-				return true
-			}
+			arity := qualifiedCallArity(tf, toks, w.Pos(), k == 1)
+			sites = append(sites, qualifiedSite{callTarget{q, function, arity}, w.Current().Start, line})
 		}
-		return false
 	}
-	return checkStream(tf.tokens, false) || len(tf.interp) > 0 && checkStream(tf.interp, true)
+	return sites
 }
 
 func qualifiedCallArity(tf *TokenizedFile, tokens []parser.Token, pos int, interp bool) int {
@@ -4655,7 +4680,7 @@ func (s *Server) injectedAliasRefsVisited(targetModule, functionName string, tar
 		p := &parsedSource{src: tf.source, tokens: tf.tokens, lineStarts: tf.lineStarts, interp: tf.interp, interpSpans: tf.interpSpans}
 		dirs := slices.Clone(directivesAt(path))
 		file := &importScanFile{
-			p: p, directives: dirs, imports: s.bindings(dirs, -1).imports,
+			p: p, directives: dirs, imports: s.bindings(dirs, -1, "").imports,
 			calls: make(map[string][]bareCallHit),
 		}
 		importsByPath[path] = file
@@ -5094,13 +5119,15 @@ func (s *Server) expandUseAliases(uc UseCall, record func(short, full string)) {
 	if s == nil || s.store == nil {
 		return
 	}
-	s.collectUseAliases(uc.Module, uc.dispatchAtom(), uc.Opts, record, make(map[string]bool))
+	s.collectUseAliases(uc.Module, uc.dispatchAtom(), uc.Opts, record, &usePath{})
 }
 
-func (s *Server) collectUseAliases(moduleName, which string, consumerOpts map[string]string, record func(short, full string), visited map[string]bool) {
-	if !beginUsingVisit(visited, usingVisitKey(moduleName, which, consumerOpts)) {
+func (s *Server) collectUseAliases(moduleName, which string, consumerOpts map[string]string, record func(short, full string), path *usePath) {
+	key := usingVisitKey(moduleName, which, consumerOpts)
+	if !path.enter(key) {
 		return
 	}
+	defer delete(path.active, key)
 
 	entry := s.cachedUsing(moduleName)
 	if entry == nil {
@@ -5117,14 +5144,14 @@ func (s *Server) collectUseAliases(moduleName, which string, consumerOpts map[st
 			if binding == bindings || call < body.optBindings[binding].callsBefore {
 				uc := body.transCalls[call]
 				call++
-				s.collectUseAliases(uc.Module, uc.dispatchAtom(), callOpts(uc, consumerOpts), record, visited)
+				s.collectUseAliases(uc.Module, uc.dispatchAtom(), callOpts(uc, consumerOpts), record, path)
 				continue
 			}
 			b := body.optBindings[binding]
 			binding++
 			if b.kind == "use" {
 				if mod, ok := bindingModule(b, consumerOpts); ok && mod != "" {
-					s.collectUseAliases(mod, "", bindingOpts(b, consumerOpts), record, visited)
+					s.collectUseAliases(mod, "", bindingOpts(b, consumerOpts), record, path)
 				}
 			}
 		}
@@ -5136,7 +5163,7 @@ func (s *Server) collectUseAliases(moduleName, which string, consumerOpts map[st
 	expandTo(len(body.transCalls), len(body.optBindings))
 	for _, transModule := range body.transUses {
 		if !body.hasTransCall(transModule) {
-			s.collectUseAliases(transModule, "", nil, record, visited)
+			s.collectUseAliases(transModule, "", nil, record, path)
 		}
 	}
 }
@@ -6455,7 +6482,7 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 		tf = NewTokenizedFile(text)
 	}
 
-	exprCtx := tf.ExpressionAtCursor(lineNum, col)
+	exprCtx := s.expressionAtCursor(tf, lineNum, col)
 	if exprCtx.Empty() {
 		return nil, nil
 	}
@@ -6509,6 +6536,9 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 		fullModule := call.module
 		if call.injector != "" {
 			return s.hoverFromFile(functionName, call.rows[0])
+		}
+		if len(call.generated) > 0 {
+			return s.hoverGeneratedFunctions(fullModule, call.generated), nil
 		}
 
 		if fullModule != "" {
@@ -6589,6 +6619,11 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 				arity = -1
 			}
 			call, _ := s.selectMember(callTarget{fullModule, functionName, arity}, results, NameLookupOptions{Kind: NameKindCallable, publicOnly: true})
+			if arity >= 0 && len(call.rows) > 0 && !call.exact() {
+				if exact := s.generatedOverload(call.callTarget); len(exact) > 0 {
+					return s.hoverGeneratedFunctions(fullModule, exact), nil
+				}
+			}
 			results = call.rows
 		}
 		if err == nil && len(results) > 0 {
@@ -6641,7 +6676,7 @@ func (s *Server) Implementation(ctx context.Context, params *protocol.Implementa
 	if tf == nil {
 		tf = NewTokenizedFile(text)
 	}
-	exprCtx := tf.ExpressionAtCursor(lineNum, col)
+	exprCtx := s.expressionAtCursor(tf, lineNum, col)
 	functionName := exprCtx.FunctionName
 	if functionName == "" {
 		// On a protocol's name: its defimpl blocks and derives.
@@ -6746,7 +6781,7 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 	if tf == nil {
 		tf = NewTokenizedFile(text)
 	}
-	exprCtx := tf.ExpressionAtCursor(lineNum, col)
+	exprCtx := s.expressionAtCursor(tf, lineNum, col)
 	moduleRef, functionName := exprCtx.ModuleRef, exprCtx.FunctionName
 	exprStart := exprCtx.ExprStart
 	isType := functionName != "" && tf.typeNameAt(lineNum, col)
@@ -6799,51 +6834,18 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 		}
 
 		var tokenName string
-		var fullModule string
-		var direct []store.LookupResult
 		found := false
-
 		if functionName != "" {
 			tokenName = functionName
-			call, ok := s.renameCall(uriToPath(params.TextDocument.URI), tf, lineNum, col, moduleRef, functionName)
-			if !ok {
-				return nil, nil
-			}
-			fullModule, direct, found = call.module, call.rows, true
+			_, found = s.renameCall(uriToPath(params.TextDocument.URI), tf, lineNum, col, moduleRef, functionName)
 		} else if moduleRef != "" {
 			tokenName = moduleLastSegment(moduleRef)
-			fullModule = s.resolveCursorModule(tf, moduleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, false)
-			if defResults, err := s.store.LookupModule(fullModule); err == nil && len(defResults) > 0 {
-				found = true
-			}
+			fullModule := s.resolveCursorModule(tf, moduleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, false)
+			defResults, err := s.store.LookupModule(fullModule)
+			found = err == nil && s.hasProjectDefinition(defResults)
 		}
 
 		if found {
-			// Reject stdlib and dependency symbols
-			var defPaths []string
-			if functionName != "" {
-				for _, r := range direct {
-					defPaths = append(defPaths, r.FilePath)
-				}
-			} else {
-				if results, err := s.store.LookupModule(fullModule); err == nil {
-					for _, r := range results {
-						defPaths = append(defPaths, r.FilePath)
-					}
-				}
-			}
-			hasFirstPartyDef := false
-			for _, p := range defPaths {
-				if s.isStdlibPath(p) || s.isDepsFile(p) {
-					continue
-				}
-				hasFirstPartyDef = true
-				break
-			}
-			if len(defPaths) > 0 && !hasFirstPartyDef {
-				return nil, nil
-			}
-
 			exprInLine := lines[lineNum][exprStart:]
 			tokenOffset := findTokenColumn(exprInLine, tokenName)
 			if tokenOffset >= 0 {
@@ -6890,7 +6892,7 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 		tf = NewTokenizedFile(text)
 	}
 
-	cursorCtx := tf.ExpressionAtCursor(lineNum, col)
+	cursorCtx := s.expressionAtCursor(tf, lineNum, col)
 	if cursorCtx.Empty() {
 		s.debugf("References: no expression at cursor")
 		return nil, nil
@@ -7134,7 +7136,7 @@ func (s *Server) renameEdit(ctx context.Context, params *protocol.RenameParams) 
 	if tf == nil {
 		tf = NewTokenizedFile(text)
 	}
-	renameCtx := tf.ExpressionAtCursor(lineNum, col)
+	renameCtx := s.expressionAtCursor(tf, lineNum, col)
 	moduleRef, functionName := renameCtx.ModuleRef, renameCtx.FunctionName
 	isType := functionName != "" && tf.typeNameAt(lineNum, col)
 	if isType && (moduleRef != "" || !tf.typeParameterAt(lineNum, col, functionName)) {
@@ -7215,6 +7217,9 @@ func (s *Server) renameEdit(ctx context.Context, params *protocol.RenameParams) 
 			call, safe := s.renameCall(uriToPath(params.TextDocument.URI), tf, lineNum, col, moduleRef, functionName)
 			if fullModule := call.module; fullModule != "" {
 				if !safe {
+					if len(call.generated) > 0 {
+						return nil, fmt.Errorf("cannot safely rename %s: %s.%s/%d is generated", functionName, fullModule, functionName, call.generated[0].Arity)
+					}
 					return nil, fmt.Errorf("cannot safely rename %s inside a use quote", functionName)
 				}
 				if !isValidFunctionName(params.NewName) {
@@ -9853,6 +9858,14 @@ func (s *Server) findBareCallRefs(module, functionName string, withArity bool, d
 		defFilePaths[r.FilePath] = true
 		own[r.Arity] = true
 	}
+	checkedExports := false
+	addExports := func() {
+		checkedExports = true
+		generated, _ := s.generatedSymbol(module, "", functionName)
+		for _, fn := range generated {
+			own[fn.Arity] = true
+		}
+	}
 	if len(defResults) == 0 {
 		// A function that a `use` injects has its def in a quote of another
 		// module; the module's own files hold its bare calls. The index
@@ -9862,11 +9875,7 @@ func (s *Server) findBareCallRefs(module, functionName string, withArity bool, d
 			own[r.Arity] = true
 		}
 		if len(own) == 0 {
-			// A generated local can be present only in the compiled module.
-			generated, _ := s.generatedSymbol(module, "", functionName)
-			for _, fn := range generated {
-				own[fn.Arity] = true
-			}
+			addExports()
 		}
 		if len(own) > 0 {
 			if mods, err := s.store.LookupModule(module); err == nil {
@@ -9889,11 +9898,17 @@ func (s *Server) findBareCallRefs(module, functionName string, withArity bool, d
 		// Filter each call at its token, before combining references on
 		// the same line. An import can share the name at another arity.
 		walkBareCalls(p.src, p.tokens, p.interp, p.interpSpans, functionName, true, func(tok parser.Token, a int) {
-			if len(own) > 0 && a >= 0 && !own[a] {
-				return
-			}
 			if enclosing := p.moduleAt(tok.Line); enclosing != "" && enclosing != module {
 				return
+			}
+			if len(own) > 0 && a >= 0 && !own[a] {
+				// Check the BEAM only if a call needs another overload.
+				if !checkedExports {
+					addExports()
+				}
+				if !own[a] {
+					return
+				}
 			}
 			if len(quotes.local(s, tf, module, tok.Start).lookup(functionName, a)) > 0 {
 				return
@@ -9954,6 +9969,12 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 	if moduleRef != "" {
 		fullModule := s.resolveCursorModule(tf, moduleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, true)
 		call := s.resolveQualifiedCall(callTarget{fullModule, functionName, arity})
+		if arity >= 0 && !call.exact() {
+			functions, _ := s.generatedSymbol(fullModule, "", functionName)
+			if exact := generatedAtArity(functions, arity); len(exact) > 0 {
+				return s.generatedSignature(exact, fullModule, argIndex), nil
+			}
+		}
 		if len(call.rows) == 0 && arity >= 0 {
 			call = s.injectedCall(callTarget{fullModule, functionName, -1}, true)
 		}
@@ -9987,7 +10008,7 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 			}, nil
 		}
 
-		scope := s.visibleImports(tf, lineNum, tok.Start)
+		scope := s.visibleImports(tf, lineNum, tok.Start, enclosing)
 
 		// While typing an unfinished call, prefer a matching arity, then
 		// offer another visible head. Never drop the import's selection.
@@ -10002,6 +10023,9 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 			}
 			if arity < 0 {
 				break
+			}
+			if compiled := scope.generatedCall(s, callTarget{enclosing, functionName, arity}); len(compiled.generated) > 0 {
+				return s.generatedSignature(compiled.generated, compiled.module, argIndex), nil
 			}
 			arity = -1
 			if line, ok := localDefinition(arity); ok {
@@ -10203,7 +10227,7 @@ func (s *Server) PrepareCallHierarchy(ctx context.Context, params *protocol.Call
 	if tf == nil {
 		tf = NewTokenizedFile(text)
 	}
-	callCtx := tf.ExpressionAtCursor(lineNum, col)
+	callCtx := s.expressionAtCursor(tf, lineNum, col)
 	functionName := callCtx.FunctionName
 	if functionName == "" || tf.InTypespecAt(lineNum, col) {
 		return nil, nil
@@ -10335,8 +10359,7 @@ func (s *Server) IncomingCalls(ctx context.Context, params *protocol.CallHierarc
 
 	type callerKey struct {
 		filePath string
-		line     int
-		name     string
+		caller   Caller
 	}
 	index := make(map[callerKey]int)
 	var calls []protocol.CallHierarchyIncomingCall
@@ -10352,12 +10375,11 @@ func (s *Server) IncomingCalls(ctx context.Context, params *protocol.CallHierarc
 		if len(quoted) > 0 && r.FilePath == quoted[0].FilePath {
 			callers = quotedCallers[r.Line]
 		}
-		inQuote := len(callers) > 0
-		if !inQuote {
+		if len(callers) == 0 {
 			callers = resolver.CallersOf(r.FilePath, r.Line, module, functionName, arity, hasArity)
 		}
 		for _, caller := range callers {
-			k := callerKey{r.FilePath, caller.Line, caller.Name()}
+			k := callerKey{r.FilePath, caller}
 			callRange := lineRange(r.Line - 1)
 			if at, ok := index[k]; ok {
 				calls[at].FromRanges = append(calls[at].FromRanges, callRange)
@@ -10365,7 +10387,7 @@ func (s *Server) IncomingCalls(ctx context.Context, params *protocol.CallHierarc
 			}
 			index[k] = len(calls)
 			calls = append(calls, protocol.CallHierarchyIncomingCall{
-				From:       s.callerItem(r.FilePath, caller, inQuote),
+				From:       s.callerItem(r.FilePath, caller),
 				FromRanges: []protocol.Range{callRange},
 			})
 		}
@@ -10375,12 +10397,12 @@ func (s *Server) IncomingCalls(ctx context.Context, params *protocol.CallHierarc
 
 // callerItem is the call hierarchy item of a caller: a function, which can be
 // expanded further, or a block or module body, which cannot.
-func (s *Server) callerItem(filePath string, caller Caller, quoted bool) protocol.CallHierarchyItem {
+func (s *Server) callerItem(filePath string, caller Caller) protocol.CallHierarchyItem {
 	lineText, _ := s.getFileLine(filePath, caller.Line)
 	token := caller.Function
 	kind := protocol.SymbolKindFunction
 	data := map[string]string{"module": caller.Module, "function": caller.Function, "arity": strconv.Itoa(caller.Arity)}
-	if quoted {
+	if caller.quoted {
 		data["quoted"] = "true"
 	}
 	if caller.Function == "" {

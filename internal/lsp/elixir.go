@@ -322,11 +322,11 @@ func (tf *TokenizedFile) ExtractAliasesInScope(targetLine int) map[string]string
 // An alias can change or leave scope between two calls on the same line.
 // Keep the complete stream for finding the ends of grouped bodies.
 func (tf *TokenizedFile) aliasesAt(line, col int) map[string]string {
-	return readBindings(tf.source, tf.tokens, line, parser.LineColToOffset(tf.lineStarts, line, col), false, nil, nil)
+	return readBindings(tf.source, tf.tokens, line, parser.LineColToOffset(tf.lineStarts, line, col), bindingOptions{})
 }
 
 func (s *Server) aliasesAt(tf *TokenizedFile, line, col int) map[string]string {
-	return readBindings(tf.source, tf.tokens, line, parser.LineColToOffset(tf.lineStarts, line, col), false, nil, s)
+	return readBindings(tf.source, tf.tokens, line, parser.LineColToOffset(tf.lineStarts, line, col), bindingOptions{server: s})
 }
 
 // ExtractAliases parses all alias declarations from the tokenized file.
@@ -493,7 +493,8 @@ type CursorContext struct {
 	// For a receiver on a previous line they cover just the function name.
 	ExprStart int
 	// ExprEnd is the 0-based column one past the end of the expression.
-	ExprEnd int
+	ExprEnd    int
+	dynamicKey *dynamicImportKey
 }
 
 // Expr returns the combined dotted expression string (e.g. "Foo.Bar.baz").
@@ -678,7 +679,7 @@ func expressionAtCursorImpl(tokens []parser.Token, source []byte, lineStarts []i
 		for _, imp := range scopedImports(source, tokens, line+1, nil) {
 			for _, key := range imp.opts.Keys {
 				if key.Offset == start {
-					return CursorContext{ModuleRef: imp.written, FunctionName: key.Name, ExprStart: key.Offset - lineStarts[line], ExprEnd: tok.End - lineStarts[line]}
+					return CursorContext{ModuleRef: imp.written, FunctionName: key.Name, ExprStart: key.Offset - lineStarts[line], ExprEnd: tok.End - lineStarts[line], dynamicKey: imp.dynamicKey}
 				}
 			}
 		}
@@ -1197,14 +1198,40 @@ func extractAliasesFromTokens(source []byte, tokens []parser.Token, targetLine i
 // A provider resolves its helpers against module-level aliases. Aliases
 // introduced by each quote are read separately while parsing that body.
 func readAliases(source []byte, tokens []parser.Token, targetLine int, providerOnly bool) map[string]string {
-	return readBindings(source, tokens, targetLine, -1, providerOnly, nil, nil)
+	return readBindings(source, tokens, targetLine, -1, bindingOptions{providerOnly: providerOnly})
+}
+
+// Resolve receivers in the live alias map rather than replaying the file
+// prefix (or cloning that map) at every call. Interpolations are collected
+// separately and can interleave with ordinary calls.
+type qualifiedSite struct {
+	callTarget
+	offset, line int
+}
+
+func (s *Server) resolveQualifiedSites(tf *TokenizedFile, sites []qualifiedSite) {
+	if len(sites) == 0 {
+		return
+	}
+	if len(tf.interp) != 0 {
+		slices.SortStableFunc(sites, func(a, b qualifiedSite) int { return a.offset - b.offset })
+	}
+	readBindings(tf.source, tf.tokens, sites[len(sites)-1].line-1, -1, bindingOptions{server: s, sites: sites})
+}
+
+type bindingOptions struct {
+	server       *Server         // expand use aliases when a workspace is available
+	providerOnly bool            // ignore function and quote bodies
+	imports      *[]scopedImport // collect import and use directives
+	sites        []qualifiedSite // resolve these receivers in offset order
 }
 
 // Scan aliases and imports together. A receiver binds at the import token,
 // before any later rebindings. Only a block that actually introduces a
 // directive needs its own frame. Parentheses alone never open a scope.
-func readBindings(source []byte, tokens []parser.Token, targetLine, offset int, providerOnly bool, imports *[]scopedImport, server *Server) map[string]string {
+func readBindings(source []byte, tokens []parser.Token, targetLine, offset int, opts bindingOptions) map[string]string {
 	n := len(tokens)
+	server, imports, sites := opts.server, opts.imports, opts.sites
 
 	type moduleFrame struct {
 		name         string
@@ -1235,8 +1262,6 @@ func readBindings(source []byte, tokens []parser.Token, targetLine, offset int, 
 	if collectAll {
 		allAliases = make(map[string]string)
 	}
-	var snapshotAliases map[string]string
-	hasSnapshot := false
 	targetLine1 := targetLine + 1
 
 	currentModule := func() string {
@@ -1259,7 +1284,7 @@ func readBindings(source []byte, tokens []parser.Token, targetLine, offset int, 
 	}
 
 	record := func(short, full string) {
-		if providerOnly && len(stack) > 1 {
+		if opts.providerOnly && len(stack) > 1 {
 			return
 		}
 		if collectAll {
@@ -1329,13 +1354,16 @@ func readBindings(source []byte, tokens []parser.Token, targetLine, offset int, 
 		i, tok, blockDepth, bracketDepth := w.Pos(), w.Current(), w.BlockDepth(), w.Depth()
 		w.Advance()
 
+		for len(sites) > 0 && sites[0].offset <= tok.Start {
+			at = sites[0].offset
+			sites[0].module = parser.ResolveModuleRef(sites[0].module, curAliases(), currentModule())
+			sites = sites[1:]
+			if len(sites) == 0 {
+				return nil
+			}
+		}
 		if targetLine >= 0 && (tok.Line > targetLine1 || tok.Line == targetLine1 && (tok.Kind == parser.TokEOL || offset >= 0 && tok.Start > offset)) {
 			break
-		}
-		if targetLine < 0 && offset >= 0 && !hasSnapshot && tok.Start > offset {
-			at = offset
-			snapshotAliases = maps.Clone(curAliases())
-			hasSnapshot = true
 		}
 		at = tok.Start
 		for len(stack) > 0 && stack[len(stack)-1].end > 0 && i >= stack[len(stack)-1].end {
@@ -1362,7 +1390,7 @@ func readBindings(source []byte, tokens []parser.Token, targetLine, offset int, 
 				}
 			}
 		}
-		if providerOnly {
+		if opts.providerOnly {
 			if end := bodyEndAt(source, tokens, i); end > i {
 				w.AdvanceWithDepthTracking(end)
 				continue
@@ -1397,7 +1425,11 @@ func readBindings(source []byte, tokens []parser.Token, targetLine, offset int, 
 					w.AdvanceWithDepthTracking(end)
 				} else if end := matchingBracket(tokens, n, w.Pos()+1); end > 0 {
 					if opts := parser.ScanImportOptions(source, tokens, n, end+1); len(opts.Keys) > 0 {
-						mod = defaultKeyModule(source, currentModule(), opts.Keys[0].Line)
+						var key *dynamicImportKey
+						mod, key = defaultKeyModule(source, currentModule(), opts.Keys[0])
+						if key != nil {
+							*imports = append(*imports, scopedImport{dynamicKey: key, opts: opts, start: tok.Start, line: tok.Line})
+						}
 						w.AdvanceWithDepthTracking(end + 1)
 					}
 				}
@@ -1417,7 +1449,7 @@ func readBindings(source []byte, tokens []parser.Token, targetLine, offset int, 
 				if tok.Kind == parser.TokImport {
 					imp.opts = parser.ScanImportOptions(source, tokens, n, w.Pos())
 				} else {
-					call := &UseCall{Module: resolved, line: tok.Line, token: i}
+					call := &UseCall{Module: resolved, line: tok.Line, token: i, owner: currentModule()}
 					if k := tokNextSig(tokens, n, w.Pos()); k < n && tokens[k].Kind == parser.TokComma {
 						call.Opts = useCallOpts(source, tokens, n, k+1, optScope{aliases: curAliases()})
 						call.Which, call.WhichKey = tokCollectDispatchAtom(source, tokens, n, k+1)
@@ -1460,12 +1492,6 @@ func readBindings(source []byte, tokens []parser.Token, targetLine, offset int, 
 
 	if collectAll {
 		return allAliases
-	}
-	if targetLine < 0 && offset >= 0 && hasSnapshot {
-		if snapshotAliases != nil {
-			return snapshotAliases
-		}
-		return make(map[string]string)
 	}
 	if aliases := curAliases(); aliases != nil {
 		return aliases
@@ -1578,7 +1604,7 @@ type UseCall struct {
 	Opts   map[string]string // keyword args: opt_key → module name (alias-resolved)
 	line   int               // 1-based source line; zero for synthesized transitive calls
 	token  int               // TokUse position; zero for synthesized transitive calls
-	owner  string            // enclosing module of a module-level use
+	owner  string            // module receiving the injected declarations
 
 	// Which is the literal atom passed as the second argument, e.g. "controller"
 	// for `use MyAppWeb, :controller`. WhichKey is the first keyword key, e.g.

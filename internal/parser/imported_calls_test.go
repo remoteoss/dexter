@@ -43,6 +43,39 @@ end`,
 			notWant: []string{"SharedLib.One.run:3:bare", "SharedLib.Two.run:4:bare"},
 		},
 		{
+			name: "local use preserves the direct import and its filter",
+			src: `defmodule MyApp.Worker do
+  alias SharedLib.Tools, as: T
+  import T, only: [tag: 1]
+  def run(x) do
+    use SharedLib.Tools
+    {tag(x), extra(x)}
+    import T, except: [tag: 1]
+    {tag(x), extra(x)}
+  end
+  def next(x), do: tag(x)
+end`,
+			want: []string{
+				"SharedLib.Tools.tag:6:bare", "SharedLib.Tools.tag:6:via_use", "SharedLib.Tools.extra:6:via_use",
+				"SharedLib.Tools.tag:8:via_use", "SharedLib.Tools.extra:8:via_use", "SharedLib.Tools.tag:10:bare",
+			},
+			notWant: []string{
+				"SharedLib.Tools.extra:6:bare", "SharedLib.Tools.tag:8:bare", "SharedLib.Tools.extra:8:bare",
+				"SharedLib.Tools.tag:10:via_use",
+			},
+		},
+		{
+			name: "local import preserves use of the same module",
+			src: `defmodule MyApp.Worker do
+  alias SharedLib.Tools, as: T
+  use T
+  def run(x), do: (import SharedLib.Tools, only: :functions; tag(x))
+  def next(x), do: tag(x)
+end`,
+			want:    []string{"SharedLib.Tools.tag:4:bare:functions", "SharedLib.Tools.tag:4:via_use", "SharedLib.Tools.tag:5:via_use"},
+			notWant: []string{"SharedLib.Tools.tag:5:bare:functions"},
+		},
+		{
 			name: "an except narrows the previous import and only resets it",
 			src: `defmodule MyApp.Worker do
   import SharedLib.One, only: [run: 1, run: 2]
