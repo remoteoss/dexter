@@ -21,6 +21,23 @@ jobs:
           go-version-file: go.mod
       - run: go test ./...
 
+  navigation-perf:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Compare navigation allocations with the PR target
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: go run ./cmd/navperf "$BASE_SHA"
+
   test-race:
     runs-on: ubuntu-latest
     steps:
@@ -86,7 +103,9 @@ jobs:
         run: go test ./internal/parser/ -run 'TestCallArity_MatchesElixir' -v -timeout 600s
 
       - name: Check navigation, rename, call hierarchy and provider scope in Elixir
-        run: go test ./internal/lsp/ -run '^Test(NavigationVariations|Using_DeclarationBoundaries|ImportBinding.*|CallHierarchy.*)$' -v -timeout 600s
+        run: >-
+          go test ./internal/lsp/ -v -timeout 600s
+          -run '^Test(Navigation.*|Using_DeclarationBoundaries|ImportBinding.*|CallHierarchy.*|ReviewFindingsUnifiedRegressions|GroupedCase.*|ParenthesizedDirectives.*|UseOptsStopAt.*|CleanupUnifications|ReferenceNamesMultipleQuotedProviders|DelegateReferencesUnrestrictedFacadeImport)$'
 
   lint:
     runs-on: ubuntu-latest

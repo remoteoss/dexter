@@ -101,29 +101,17 @@ func (s *Server) LookupName(module, function string, opts NameLookupOptions) ([]
 	if err != nil {
 		return nil, err
 	}
-	results = filterLookupKind(results, opts.Kind)
-	if opts.External {
-		results = filterOutPrivate(results)
+	arity := -1
+	if opts.HasArity {
+		arity = opts.CallArity
 	}
-	direct := results
-	results = filterArity(results, opts)
+	call, unknownUse := s.selectMember(callTarget{module, function, arity}, results, opts)
+	results = call.rows
+	needCallableArity := opts.Kind == NameKindCallable && !call.exact()
 	var also []store.LookupResult
-	var unknownUse store.LookupResult
-	var hasUnknown bool
-	needCallableArity := opts.Kind == NameKindCallable && !hasDirectCallable(direct, opts.CallArity, opts.HasArity)
-	if len(results) == 0 || needCallableArity {
-		arity := -1
-		if opts.HasArity {
-			arity = opts.CallArity
-		}
-		_, injected, unknown := s.lookupUseDefinition(module, function, arity, opts)
-		unknownUse, hasUnknown = unknown, unknown.Line > 0 && s.unknownChainCanInject(function)
-		if len(injected) > 0 && opts.Kind != NameKindType {
-			results = injected
-			needCallableArity = false
-			if declared := s.declaredLineOfInjected(module, function); len(declared) > 0 {
-				results, also = declared, results
-			}
+	if call.injector != "" {
+		if declared := s.declaredLineOfInjected(module, function); len(declared) > 0 {
+			results, also = declared, results
 		}
 	}
 	if (len(results) == 0 || needCallableArity) && opts.Kind != NameKindType {
@@ -139,7 +127,7 @@ func (s *Server) LookupName(module, function string, opts NameLookupOptions) ([]
 	if len(results) == 0 && opts.Kind != NameKindType {
 		// A use chain that reads an option Dexter cannot know: its `use`
 		// line, not a default that can be wrong.
-		if hasUnknown {
+		if unknownUse.Line > 0 && s.unknownChainCanInject(function) {
 			results = []store.LookupResult{unknownUse}
 		}
 	}
@@ -280,15 +268,15 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 		}
 		if opts.Kind != NameKindType && opts.GeneratedProvider == "" {
 			if opts.HasArity {
-				if !hasDirectCallable(defs, opts.Arity, true) {
-					if injMod, qRows := s.lookupQuotedThroughUseOf(module, function, opts.Arity); len(qRows) > 0 {
-						opts.quoted = qRows
-						return s.quotedReferences(ctx, injMod, function, opts)
+				if !hasCallable(defs, opts.Arity, nil) {
+					if call := s.injectedCall(callTarget{module, function, opts.Arity}, false); len(call.rows) > 0 {
+						opts.quoted = call.rows
+						return s.quotedReferences(ctx, call.injector, function, opts)
 					}
 				}
 			} else if len(s.usingProviders().unique) > 0 {
-				_, extraQuotedRows = s.lookupQuotedThroughUseOf(module, function, -1)
-				if len(extraQuotedRows) > 0 && !hasDirectCallable(defs, -1, false) {
+				extraQuotedRows = s.injectedCall(callTarget{module, function, -1}, false).rows
+				if len(extraQuotedRows) > 0 && !hasCallable(defs, -1, nil) {
 					return s.appendQuotedReferences(ctx, function, opts, nil, extraQuotedRows, nil)
 				}
 			}
@@ -479,11 +467,11 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 func (s *Server) appendQuotedReferences(ctx context.Context, name string, opts NameReferenceOptions, direct, quoted []store.LookupResult, locs []NameLocation) ([]NameLocation, error) {
 	var seen map[nameLocationKey]struct{}
 	for i, q := range quoted {
-		if !parser.IsFunctionKind(q.Kind) || hasDirectCallable(direct, q.Arity, true) {
+		if !parser.IsFunctionKind(q.Kind) || hasCallable(direct, q.Arity, nil) {
 			continue
 		}
 		// Default arguments produce consecutive rows for the same head.
-		if i > 0 && quoted[i-1].FilePath == q.FilePath && quoted[i-1].Line == q.Line && !hasDirectCallable(direct, quoted[i-1].Arity, true) {
+		if i > 0 && quoted[i-1].FilePath == q.FilePath && quoted[i-1].Line == q.Line && !hasCallable(direct, quoted[i-1].Arity, nil) {
 			continue
 		}
 		opts.quoted = quoted[i : i+1]
@@ -739,9 +727,9 @@ func (s *Server) nameLocations(module, function string, refResults []store.Refer
 // is one function. Unrestricted imports can still have other arities.
 func (s *Server) aritySet(module, function string, arity int) (set map[int]bool, whole bool) {
 	defs, err := s.store.LookupFunction(module, function)
-	if err != nil || !hasDirectCallable(defs, arity, arity >= 0) {
-		_, injected := s.lookupQuotedThroughUseOf(module, function, -1)
-		defs = append(defs, injected...)
+	if err != nil || !hasCallable(defs, arity, nil) {
+		injected := s.injectedCall(callTarget{module, function, -1}, false)
+		defs = append(defs, injected.rows...)
 	}
 	return declarationArities(defs, function, arity)
 }
@@ -823,16 +811,13 @@ func filterArity(results []store.LookupResult, opts NameLookupOptions) []store.L
 	if !opts.HasArity || len(results) < 2 {
 		return results
 	}
-	var kept []store.LookupResult
 	for _, r := range results {
 		if r.Arity == opts.CallArity {
-			kept = append(kept, r)
+			// Like filterPublic, the lookup slice belongs to this request.
+			return slices.DeleteFunc(results, func(r store.LookupResult) bool { return r.Arity != opts.CallArity })
 		}
 	}
-	if len(kept) == 0 {
-		return results
-	}
-	return kept
+	return results
 }
 
 func filterLookupKind(results []store.LookupResult, kind NameKind) []store.LookupResult {

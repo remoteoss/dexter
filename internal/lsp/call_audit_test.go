@@ -247,6 +247,10 @@ defmodule MyApp.Worker do
 		"MyApp.Worker.valid/1", "SharedLib.Tools.valid/2", "MyApp.Worker.wrapped/0")
 }
 
+// A fixture can put its providers in a separate index file so a same-file
+// fallback cannot hide a missing import. Elixir sees a single compilation.
+const hierarchyWorkerFile = "# --- lib/worker.ex ---\n"
+
 // Ask the compiler independently of Dexter. Include unused names to detect
 // spurious incoming calls even when the trace has no edge to that target.
 func checkHierarchyAgainstElixir(t *testing.T, src, checks string, unused []string, required ...string) {
@@ -289,6 +293,11 @@ func checkHierarchyAgainstElixir(t *testing.T, src, checks string, unused []stri
 	}
 	s, cleanup := setupTestServer(t)
 	defer cleanup()
+	if providers, workers, split := strings.Cut(src, hierarchyWorkerFile); split {
+		indexFile(t, s.store, s.projectRoot, "lib/providers.ex", providers)
+		// Preserve the compiler's line numbers for the worker calls.
+		src = strings.Repeat("\n", strings.Count(providers, "\n")+1) + workers
+	}
 	indexFile(t, s.store, s.projectRoot, "lib/worker.ex", src)
 	ctx := context.Background()
 	outgoing, incoming := map[edge]bool{}, map[edge]bool{}

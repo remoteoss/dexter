@@ -1570,13 +1570,7 @@ func callArity(source []byte, tokens []Token, n, pos int) int {
 	if a := captureSlashArity(source, tokens, n, start, pos); a >= 0 {
 		return a
 	}
-	// Parentheses around the pipe target do not change its arity.
-	prev, groups := prevSigToken(tokens, start-1), 0
-	for prev >= 0 && tokens[prev].Kind == TokOpenParen {
-		groups++
-		prev = prevSigToken(tokens, prev-1)
-	}
-	piped := prev >= 0 && tokens[prev].Kind == TokPipe && pipeReceiverEnd(tokens, n, pos, groups) < 0
+	piped := IsPipeTarget(tokens[:n], start, pos)
 	open := pos + 1
 	// `f (x)`, with a space, is a call without parentheses of `(x)`.
 	if open >= n || tokens[open].Kind != TokOpenParen || tokens[open].Start != tokens[pos].End {
@@ -1604,6 +1598,18 @@ func callArity(source []byte, tokens []Token, n, pos int) int {
 		args++
 	}
 	return args
+}
+
+// IsPipeTarget reports whether the call at pos, including any qualifier
+// starting at start, receives a piped argument. Completion uses the same
+// rule as arity counting, including for unfinished and wrapped calls.
+func IsPipeTarget(tokens []Token, start, pos int) bool {
+	prev, groups := prevSigToken(tokens, start-1), 0
+	for prev >= 0 && tokens[prev].Kind == TokOpenParen {
+		groups++
+		prev = prevSigToken(tokens, prev-1)
+	}
+	return prev >= 0 && tokens[prev].Kind == TokPipe && pipeReceiverEnd(tokens, len(tokens), pos, groups) < 0
 }
 
 // pipeReceiverEnd returns the last token of a receiver before a dot, or -1.

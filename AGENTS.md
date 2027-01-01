@@ -20,10 +20,14 @@ go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.4
 - Our guiding principles for all code written are: We want maximum performance and speed, but without sacrificing
   correctness of results. It's okay to sacrifice some readability in the name of performance, but be mindful of the
   tradeoffs.
-- When fixing reported bugs, write the regression test first, verify the failure, and then write the fix.
-- For function navigation fixes, exercise definition, references, prepare rename, and rename from the declaration and each affected call.
-  Include another module with the same name and arity for the function. Check the full edited source so unrelated calls stay untouched.
-  See `checkNavigation` and `TestNavigationVariations` in `internal/lsp/navigation_test.go` for examples that also run the original and renamed code in Elixir.
+- Reproduce reported bugs with a failing regression test before changing production code. Add a nearby syntax variation
+  and a competing binding, not just the exact spelling that failed. Keep unrelated refactors out of the fix.
+- For function navigation, use `checkNavigation` or `checkNavigationSites` in `internal/lsp/navigation_test.go`.
+  Exercise the declaration and every affected call: definition, hover, references, prepare rename, full edited source,
+  prepared hierarchy and both directions, plus signature help and completion where applicable. Include another module
+  with the same name and arity. See `TestNavigationVariations` for running the original and renamed code in Elixir.
+- Before handing off a navigation change, run `make test` and `make lint` with Elixir available. Report any skips
+  or unavailable integrations explicitly. Keep tests and their fix together, separate from structural changes.
 - When given real code causing bugs, use fake/generic module and function names in tests (e.g. `MyApp.Accounts`, `SharedLib.Worker`) — never use
   real names from the user's codebase, even for regression tests
 - When writing code that affects the in-document runtime parsing that is similar to the index parsing (or vice versa),
@@ -50,12 +54,16 @@ go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.4
   keyword body followed by a comparison or pipeline. Check the pipe target and its arguments separately.
   Include wrapped targets and anonymous receivers. Try the cursor inside the token as well as at its start.
 - Add the smallest useful combinations to `TestCallHierarchyImportBindings` or `TestCallHierarchyMatchesElixir`.
+  For interacting binding rules extend `TestCallHierarchyBindingMatrix`: vary one dimension at a time and keep
+  provider and caller in separate index files. Do not derive expected targets from Dexter's resolver.
   Use `checkHierarchyAgainstElixir` for a compiler comparison independent of Dexter's scanners.
   Run `go test ./internal/lsp -run '^TestCallHierarchy' -count=1` with Elixir available.
 - On a hot path, vary how often the same work repeats. Compare a stable scope with a changed scope,
   e.g. `go test ./internal/lsp -run '^$' -bench BenchmarkCalleesOfImports -benchmem -count=5`.
-  Check allocations and result identity alongside latency. Use the large fixture for end-to-end
-  comparisons and keep small reproductions here so CI exercises them.
+  Run `go run ./cmd/navperf <parent-commit>` against the pre-change commit (HEAD for an uncommitted change).
+  CI compares with the PR target. Check result identity, allocations and growth as well as median latency; investigate
+  regressions rather than relaxing the gate. Use the large fixture for end-to-end comparisons and keep small
+  reproductions here so CI exercises them.
 
 ## Version numbers
 
@@ -81,7 +89,7 @@ index again, the next start tells the user that two Dexter versions use the proj
 | Area changed | Also check |
 |---|---|
 |`parseUsingBodyClause` / use-chain logic|`useExpansion.expand`, `visibleImports`, `useExpansion.lookup`, `lookupUsing`, `findModulesWhoseUsingImports`|
-| `resolveBareFunctionModule` | Pass the line for `LookupFunctionInFile` to prefer the enclosing module and the call's byte position to select the visible imports |
+|`resolveBareCall` / `selectMember`|Use `resolvedCall` for owner, arity and declaration, keeping the injector distinct. Pass the line for `LookupFunctionInFile` and byte offset for visible imports. A different-arity fallback is not a hierarchy edge.|
 | Rename and references sites (`siteCollector` in `function_sites.go`) | References list the same sites. In `rename_sites.go`, `findFunctionTokenColumns` skips keyword keys, `importCols` records exact columns of imported calls and `only:` and `except:` keys, and sites with `includeKeyword` (`defoverridable`, callbacks) use `findAllTokenColumns`. `tokenArity` must count arity as the parser does (`parser.CallArity`) |
 | Variable scoping (`variables.go`) | Pin operator handling, `with` multi-clause, stab body rebinds |
 | Tokenizer string/heredoc/sigil scanning | `TokenResult.Interp` (the `#{}` token stream), `flushInterpRefs`, `TokenizedFile.ExpressionAtCursor` |

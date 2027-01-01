@@ -298,6 +298,10 @@ type CompletionContext struct {
 	Prefix   string
 	AfterDot bool
 	StartCol int
+	InPipe   bool
+	// Module text edits must stay on the cursor line. Leave an earlier
+	// receiver, including its line breaks and comments, untouched.
+	keepPrefix string
 }
 
 // Empty returns true if no completion should be offered at the cursor.
@@ -309,7 +313,11 @@ func (c CompletionContext) Empty() bool {
 // line/column using the cached token stream. Unlike ExtractCompletionContext,
 // this ignores strings/comments/heredocs and treats `::` distinctly from `:atom`.
 func (tf *TokenizedFile) CompletionContextAtCursor(line, col int) CompletionContext {
-	return CompletionContextAtCursor(tf.tokens, tf.source, tf.lineStarts, line, col)
+	ctx := CompletionContextAtCursor(tf.tokens, tf.source, tf.lineStarts, line, col)
+	if ctx.Empty() && len(tf.interp) > 0 {
+		return CompletionContextAtCursor(tf.interp, tf.source, tf.lineStarts, line, col)
+	}
+	return ctx
 }
 
 // CompletionContextAtCursor extracts the token-aware completion context at the
@@ -342,52 +350,38 @@ func CompletionContextAtCursor(tokens []parser.Token, source []byte, lineStarts 
 		return CompletionContext{}
 	}
 
-	tok := tokens[idx]
-	if tok.Kind == parser.TokDot {
-		exprIdx := idx - 1
-		if exprIdx < 0 || !isCompletionSegmentToken(tokens[exprIdx].Kind) {
+	afterDot := tokens[idx].Kind == parser.TokDot
+	if afterDot {
+		offset = tokens[idx].Start
+		idx = prevSigTokenIndex(tokens, idx-1)
+		if idx < 0 || !parser.OnlyTriviaBetween(source, tokens[idx].End, offset) {
 			return CompletionContext{}
-		}
-		startIdx := completionChainStart(tokens, exprIdx)
-		prefix := buildCompletionPrefix(source, tokens, startIdx, exprIdx, tok.Start)
-		if prefix == "" {
-			return CompletionContext{}
-		}
-		return CompletionContext{
-			Prefix:   prefix,
-			AfterDot: true,
-			StartCol: tokens[startIdx].Start - lineStart,
 		}
 	}
-
-	if !isCompletionSegmentToken(tok.Kind) {
+	if !isCompletionSegmentToken(tokens[idx].Kind) {
 		return CompletionContext{}
 	}
-
-	startIdx := completionChainStart(tokens, idx)
-	prefix := buildCompletionPrefix(source, tokens, startIdx, idx, offset)
+	start := staticChainStart(source, tokens, idx, true)
+	if start < 0 {
+		return CompletionContext{}
+	}
+	prefix := buildCompletionPrefix(source, tokens, start, idx, offset)
 	if prefix == "" {
 		return CompletionContext{}
 	}
-	return CompletionContext{
-		Prefix:   prefix,
-		AfterDot: false,
-		StartCol: tokens[startIdx].Start - lineStart,
+	if afterDot {
+		// A trailing dot asks for the target, not the receiver itself.
+		tokens = tokens[:idx+1]
 	}
-}
-
-func completionChainStart(tokens []parser.Token, idx int) int {
-	startIdx := idx
-	for startIdx >= 2 {
-		dotIdx := startIdx - 1
-		prevIdx := startIdx - 2
-		if tokens[dotIdx].Kind == parser.TokDot && isCompletionModuleToken(tokens[prevIdx].Kind) {
-			startIdx = prevIdx
-			continue
-		}
-		break
+	ctx := CompletionContext{
+		Prefix: prefix, AfterDot: afterDot, StartCol: tokens[start].Start - lineStart,
+		InPipe: parser.IsPipeTarget(tokens, start, idx),
 	}
-	return startIdx
+	if ctx.StartCol < 0 {
+		ctx.StartCol = max(0, tokens[idx].Start-lineStart)
+		ctx.keepPrefix = prefix[:strings.LastIndexByte(prefix, '.')+1]
+	}
+	return ctx
 }
 
 func buildCompletionPrefix(source []byte, tokens []parser.Token, startIdx, endIdx, endOffset int) string {
@@ -395,6 +389,8 @@ func buildCompletionPrefix(source []byte, tokens []parser.Token, startIdx, endId
 	for i := startIdx; i <= endIdx; i++ {
 		tok := tokens[i]
 		switch tok.Kind {
+		case parser.TokComment, parser.TokEOL:
+			continue
 		case parser.TokDot:
 			b.WriteByte('.')
 		default:
@@ -544,32 +540,39 @@ func (tf *TokenizedFile) arityRangeAt(line, col int, name string) (lo, hi int, o
 	return 0, 0, false
 }
 
+// Dots can have trivia on either side. Check the actual bytes because
+// interpolation tokens can omit punctuation. A dynamic receiver (-1) must
+// not turn its suffix into a shorter module name or a bare call.
+func staticChainStart(source []byte, tokens []parser.Token, name int, allowAtom bool) int {
+	start := name
+	for start > 0 {
+		dot := prevSigTokenIndex(tokens, start-1)
+		if dot < 0 || tokens[dot].Kind != parser.TokDot || !parser.OnlyTriviaBetween(source, tokens[dot].End, tokens[start].Start) {
+			break
+		}
+		prev := prevSigTokenIndex(tokens, dot-1)
+		if prev < 0 || !parser.OnlyTriviaBetween(source, tokens[prev].End, tokens[dot].Start) {
+			return -1
+		}
+		if tokens[prev].Kind != parser.TokModule && (!allowAtom || tokens[prev].Kind != parser.TokAtom) {
+			return -1
+		}
+		start = prev
+	}
+	return start
+}
+
 // splitCallQualifier reads the static receiver of a call split on either
 // side of the dot. A dot without a module still marks a qualified call.
 func splitCallQualifier(source []byte, tokens []parser.Token, name int) (string, bool) {
-	dot := prevSigTokenIndex(tokens, name-1)
-	if dot < 0 || tokens[dot].Kind != parser.TokDot || !parser.OnlyTriviaBetween(source, tokens[dot].End, tokens[name].Start) {
+	start := staticChainStart(source, tokens, name, false)
+	if start == name {
 		return "", false
 	}
-	start := prevSigTokenIndex(tokens, dot-1)
-	if start < 0 || tokens[start].Kind != parser.TokModule || !parser.OnlyTriviaBetween(source, tokens[start].End, tokens[dot].Start) {
+	if start < 0 {
 		return "", true
 	}
-	for {
-		prev := prevSigTokenIndex(tokens, start-1)
-		if prev < 0 || tokens[prev].Kind != parser.TokDot || !parser.OnlyTriviaBetween(source, tokens[prev].End, tokens[start].Start) {
-			break
-		}
-		prevMod := prevSigTokenIndex(tokens, prev-1)
-		if prevMod < 0 || !parser.OnlyTriviaBetween(source, tokens[prevMod].End, tokens[prev].Start) {
-			break
-		}
-		if tokens[prevMod].Kind != parser.TokModule {
-			return "", true
-		}
-		start = prevMod
-	}
-	mod, _ := parser.CollectModuleName(source, tokens, dot, start)
+	mod, _ := parser.CollectModuleName(source, tokens, prevSigTokenIndex(tokens, name-1), start)
 	return mod, true
 }
 
@@ -1061,20 +1064,6 @@ func FindModuleAttributeDefinitionTokenized(text string, attrName string) (int, 
 		return tok.Line, true
 	}
 	return 0, false
-}
-
-// IsPipeContext returns true if the text before prefixStartCol on this line
-// contains a pipe operator (|>), meaning the first argument is supplied by the
-// pipe and should be omitted from the completion snippet.
-//
-// Theoretically, this could cause false positives for pipes within strings. If
-// this becomes an annoying problem (I don't think it will) then we can fix.
-func IsPipeContext(line string, prefixStartCol int) bool {
-	before := line
-	if prefixStartCol < len(line) {
-		before = line[:prefixStartCol]
-	}
-	return strings.Contains(strings.TrimSpace(before), "|>")
 }
 
 type BufferFunction struct {
@@ -3585,26 +3574,17 @@ func tokenAtOrBeforeOffset(tokens []parser.Token, offset int) int {
 // collectDotChain walks backward from tokens[j] collecting a dotted identifier
 // chain (e.g. Module.SubModule.func). Returns the expression string or "".
 func collectDotChain(tokens []parser.Token, source []byte, j int) string {
-	var parts []string
-	for j >= 0 {
-		t := tokens[j]
-		if isCallableToken(t.Kind) {
-			parts = append(parts, parser.TokenText(source, t))
-			if j-1 >= 0 && tokens[j-1].Kind == parser.TokDot {
-				j -= 2
-				continue
-			}
-			break
-		}
-		break
-	}
-	if len(parts) == 0 {
+	if j < 0 || !isCallableToken(tokens[j].Kind) {
 		return ""
 	}
-	for l, r := 0, len(parts)-1; l < r; l, r = l+1, r-1 {
-		parts[l], parts[r] = parts[r], parts[l]
+	name := parser.TokenText(source, tokens[j])
+	if q, qualified := splitCallQualifier(source, tokens, j); qualified {
+		if q == "" {
+			return ""
+		}
+		return q + "." + name
 	}
-	return strings.Join(parts, ".")
+	return name
 }
 
 // callContextParen scans backward from startIdx looking for an unmatched open

@@ -119,19 +119,16 @@ func (e *useExpansion) expand(s *Server, scope scopedImport, module, which strin
 	}
 }
 
-type bindingMatch struct {
-	module   string
-	rows     []store.LookupResult
-	quoted   bool
-	fallback string // an allowed head at another arity, for incomplete calls
-}
-
 // A definition injected into the consumer is local to it. Check these
 // before the imported heads, in the same order completion uses.
-func (e useExpansion) lookup(s *Server, name string, arity int, follow bool) bindingMatch {
+func (e useExpansion) lookup(s *Server, k callTarget, follow bool) resolvedCall {
+	name, arity := k.function, k.arity
 	for _, q := range e.inline {
 		if rows := q.lookup(name, arity); len(rows) > 0 {
-			return bindingMatch{module: q.module, rows: rows, quoted: true}
+			if k.module == "" {
+				k.module = q.module
+			}
+			return resolvedCall{callTarget: k, rows: rows, injector: q.module}
 		}
 	}
 	var fallback string
@@ -152,9 +149,18 @@ func (e useExpansion) lookup(s *Server, name string, arity int, follow bool) bin
 				continue
 			}
 		}
-		return bindingMatch{module: imp.module, rows: rows}
+		return resolvedCall{callTarget: callTarget{imp.module, name, arity}, rows: rows}
 	}
-	return bindingMatch{fallback: fallback}
+	// An allowed head of another arity is only a hint for incomplete calls.
+	return resolvedCall{callTarget: callTarget{fallback, name, arity}}
+}
+
+func (e useExpansion) lookupKernel(s *Server, name string, arity int) resolvedCall {
+	if hasKernelImport(e.imports) {
+		return resolvedCall{}
+	}
+	rows := s.lookupImport("Kernel", name, parser.ImportOptions{}, arity, false)
+	return resolvedCall{callTarget: callTarget{"Kernel", name, arity}, rows: rows}
 }
 
 func (s *Server) lookupImport(module, name string, filter parser.ImportOptions, arity int, follow bool) []store.LookupResult {
@@ -259,7 +265,7 @@ func (m *usingMatcher) filter(injector string, refs []store.ReferenceResult) []s
 			ok, known := matched[r.Arity]
 			if !known {
 				match := m.s.lookupUsing(injector, m.name, "", nil, map[string]bool{}, r.Arity, false)
-				ok = match.module == m.module && !match.quoted
+				ok = match.module == m.module && match.injector == "" && len(match.rows) > 0
 				matched[r.Arity] = ok
 			}
 			if !ok {
@@ -473,12 +479,12 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 					continue
 				}
 				seenConsumers[owner] = true
-				_, qRows, _ := s.lookupUseCalls(byOwner[owner], name, selectedArity, NameLookupOptions{Kind: NameKindCallable})
-				if len(qRows) == 0 || qRows[0].FilePath != opts.quoted[0].FilePath || qRows[0].Line != opts.quoted[0].Line {
+				call, _ := s.lookupUseCalls(byOwner[owner], callTarget{owner, name, selectedArity}, NameLookupOptions{Kind: NameKindCallable})
+				if !call.matchesQuote(module, opts.quoted[0]) {
 					continue
 				}
 				direct, _ := s.store.LookupFunction(owner, name)
-				if !hasUnoverriddenQuotedCallable(direct, qRows) {
+				if !hasUnoverriddenQuotedCallable(direct, call.rows) {
 					continue
 				}
 				for _, d := range direct {
@@ -492,7 +498,7 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 						consumerDirectArities[owner][d.Arity] = true
 					}
 				}
-				if !parser.IsPrivateFunctionKind(qRows[0].Kind) {
+				if !call.private() {
 					consumers = append(consumers, owner)
 				}
 			}
@@ -508,8 +514,8 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 				}
 				enclosing := p.moduleAt(tok.Line)
 				scope := s.visibleImportsAt(directives, byOwner[enclosing], tok.Line, tok.Start)
-				_, rows, isQuoted := s.resolveBareFunctionInScope(path, tf, &quotes, enclosing, &scope, tok.Line-1, tok.Start, name, arity)
-				if isQuoted && len(rows) > 0 && rows[0].FilePath == opts.quoted[0].FilePath && rows[0].Line == opts.quoted[0].Line {
+				call := s.resolveBareCall(path, tf, &quotes, enclosing, &scope, tok.Line-1, tok.Start, name, arity)
+				if call.matchesQuote(module, opts.quoted[0]) {
 					appendNameLocation(&out, seen, NameLocation{FilePath: path, Line: tok.Line, Kind: "call"})
 					if opts.quotedCallers != nil && path == opts.quoted[0].FilePath {
 						if caller, ok := quotes.caller(tf, module, tok); ok && !slices.Contains(opts.quotedCallers[tok.Line], caller) {

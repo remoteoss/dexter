@@ -828,7 +828,7 @@ func (q *quoteSpans) at(src []byte, tokens []parser.Token, offset int) (quoteSpa
 					Span:         parser.Span{Start: tokens[start].Start, End: tokens[end-1].End},
 					from:         start,
 					limit:        end,
-					allowUnquote: allow,
+					allowUnquote: allow && bytes.Contains(src[tokens[start].Start:tokens[end-1].End], []byte("unquote")),
 				})
 				w.AdvanceTo(end)
 			}

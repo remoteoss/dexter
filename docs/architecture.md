@@ -106,16 +106,18 @@ replace daemons serving the previous index.
 | `textDocument/signatureHelp` | `SignatureHelp` | Resolves call context then looks up function |
 | `textDocument/codeAction` | `CodeAction` | Add alias quick-fix |
 | `callHierarchy/incomingCalls` | `IncomingCalls` | `ReferenceNames` (the same sites as references, the CLI, and MCP), grouped by `CallerResolver`: the enclosing def, or the `test "..."`/`describe`/other macro block, or the module body |
-| `callHierarchy/outgoingCalls` | `OutgoingCalls` | `CalleesOf`: indexed calls and the same unqualified calls and captures as references (`walkBareCalls`) across defaults, guards and bodies, resolved as definition resolves them; each callee located with `LookupName` (use chain, generated), stdlib left out |
+| `callHierarchy/outgoingCalls` | `OutgoingCalls` | `CalleesOf`: qualified calls and the same unqualified calls and captures as references (`walkBareCalls`) across defaults, guards and bodies. Require a matching arity and exclude stdlib. Quoted bodies belong to the consumer; unquotes belong to the macro. |
 | `workspace/symbol` | `Symbols` | `SearchNames` (shared with MCP search): one row per function, injected and generated members for a `Module.function` query |
 
 ### Testing call hierarchy
 
-When adding a call form, exercise it in `TestCallHierarchyMatchesElixir` in `internal/lsp/call_audit_test.go`. The test compiles a self-contained fixture with an Elixir tracer and compares both hierarchy directions independently by caller, resolved target, arity and line. It checks for unexpected edges as well as missing ones. This catches omissions shared by both directions that the parser's argument-count comparison cannot detect. Use `checkNavigation` for definition, references and the full rename from each occurrence, including a same-named function in another module. The Elixir integration job runs both checks.
+`TestCallHierarchyMatchesElixir` and `TestCallHierarchyBindingMatrix` compile fixtures with an Elixir tracer and compare each hierarchy direction independently by caller, target, arity and line. The matrix changes import order, filters, aliases, nested uses and lexical scopes, with providers indexed separately. A missing edge in both directions is still a failure. `checkNavigation` checks the editor's answers from each occurrence, including hover, references, the full rename, prepared hierarchy items and, for calls with arguments, signatures and completions.
+
+`go run ./cmd/navperf <base-ref>` runs the same benchmarks on a local revision and the working tree without switching branches. It checks targets and edits at two input sizes. CI compares allocations and their growth with the PR target; elapsed times are diagnostic, not a pass/fail threshold. Use `go run ./cmd/navperf -json HEAD` for machine-readable medians and regressions against the current commit.
 
 ## Core resolution flow
 
-All navigation features share the same bare-function resolution priority via `resolveBareFunctionModule`:
+`resolvedCall` pairs the caller's module, function and arity with the selected declaration rows (including visibility) and the module that supplied a `quote`, if any. `selectMember` prefers an exact injected declaration over a direct declaration of a different arity. A different arity can still help with incomplete editor input but must not create a hierarchy edge. `resolveBareCall` uses this search order:
 
 1. **Enclosing module** — check its callable definitions at the call's arity
 2. **Inline definitions** — the selected quotes supply local functions and macros. Outgoing calls retain the source location inside the quote.
@@ -126,7 +128,7 @@ Elixir rejects ambiguous calls. While editing, Dexter prefers a quoted local def
 
 A function injected by a module-level `use` can be called earlier in the module. Imports and macros take effect at the directive. A bare call inside the quote can name the injected function, while a call inside `unquote` runs in the injector. Dexter keeps the quote's declaration location so a same-named export of the injector stays separate. The editor declines a rename of the injected definition because an edit by module and name alone can change the injector's export.
 
-For **module references** (e.g. `Foo.bar`, `__MODULE__.bar`, `Elixir.Foo.bar`), `resolveCursorModule` resolves `__MODULE__` (skipping `quote` blocks outside `unquote(...)`), written and `use`-injected aliases, and implicit aliases from nested `defmodule` (`resolveModuleWithNesting`). Qualified calls to `quote`-injected functions resolve through `lookupQuotedThroughUseOf` (which excludes imports inside `__using__`, since Elixir does not export those on the consumer module).
+For **module references** (e.g. `Foo.bar`, `__MODULE__.bar`, `Elixir.Foo.bar`), `resolveCursorModule` resolves `__MODULE__` directly, without reapplying aliases, and skips it in `quote` blocks outside `unquote(...)`. Written receivers use explicit and `use`-injected aliases and implicit aliases from nested `defmodule` (`resolveModuleWithNesting`). `injectedCall` considers declarations in `__using__` quotes, not their imports: Elixir does not export those imports on the consumer.
 
 ## Use-chain resolution
 

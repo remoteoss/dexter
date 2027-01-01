@@ -2260,13 +2260,10 @@ func (s *Server) definition(ctx context.Context, params *protocol.DefinitionPara
 			}
 		}
 
-		enclosingModule := extractEnclosingModuleFromTokens(tf.source, tf.tokens, lineNum)
-		if enclosingModule == "" {
-			enclosingModule = tf.FirstDefmodule()
-		}
-		fullModule, quoted := s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), tf, lineNum, col, functionName)
-		if len(quoted) > 0 {
-			return storeResultsToLocations(quoted), nil
+		call, enclosing := s.resolveBareCursor(uriToPath(params.TextDocument.URI), tf, lineNum, col, functionName)
+		fullModule := call.module
+		if call.injector != "" {
+			return storeResultsToLocations(call.rows), nil
 		}
 		s.debugf("Definition: resolved bare %q -> %q", functionName, fullModule)
 		if fullModule == "" {
@@ -2286,35 +2283,21 @@ func (s *Server) definition(ctx context.Context, params *protocol.DefinitionPara
 			return nil, nil
 		}
 
-		// Current module — return buffer location directly (works before indexing).
-		// In a typespec the bare name is the type, everywhere else the function.
-		if fullModule == enclosingModule {
-			find := func(name string) (int, bool) { return tf.findDefinitionInModule(name, fullModule, false) }
-			if tf.InTypespecAt(lineNum, col) {
-				find = func(name string) (int, bool) { return tf.findDefinitionInModule(name, fullModule, true) }
-			} else if arity, ok := tf.callArityAt(lineNum, col, functionName); ok {
-				// The heads of the module the call resolved to.
-				find = func(name string) (int, bool) { return tf.FindFunctionDefinitionArity(name, fullModule, arity) }
-			}
-			if line, found := find(functionName); found {
-				return []protocol.Location{{
-					URI:   params.TextDocument.URI,
-					Range: lineRange(line - 1),
-				}}, nil
-			}
+		if line, found := call.bufferLine(tf, enclosing, lineNum, col); found {
+			return []protocol.Location{{URI: params.TextDocument.URI, Range: lineRange(line - 1)}}, nil
 		}
-
 		kind := NameKindCallable
 		if tf.InTypespecAt(lineNum, col) {
 			kind = NameKindType
+		} else if call.exact() && (!s.followDelegates || !allDelegates(call.rows)) {
+			return storeResultsToLocations(call.rows), nil
 		}
-		arity, hasArity := tf.callArityAt(lineNum, col, functionName)
 		results, err := s.LookupName(fullModule, functionName, NameLookupOptions{
 			Kind:            kind,
 			FollowDelegates: s.followDelegates,
-			External:        fullModule != extractEnclosingModuleFromTokens(tf.source, tf.tokens, lineNum),
-			CallArity:       arity,
-			HasArity:        hasArity,
+			External:        fullModule != enclosing,
+			CallArity:       call.arity,
+			HasArity:        call.arity >= 0,
 		})
 		if err == nil && len(results) > 0 {
 			s.debugf("Definition: found %d semantic result(s) for %s.%s", len(results), fullModule, functionName)
@@ -2456,14 +2439,6 @@ func filterCallables(results []store.LookupResult) []store.LookupResult {
 	return slices.DeleteFunc(results, func(r store.LookupResult) bool { return !parser.IsFunctionKind(r.Kind) })
 }
 
-func filterPublicCallables(results []store.LookupResult) []store.LookupResult {
-	return slices.DeleteFunc(results, func(r store.LookupResult) bool {
-		return !parser.IsFunctionKind(r.Kind) || parser.IsPrivateFunctionKind(r.Kind)
-	})
-}
-
-// byKindForContext picks the definitions that match how the name is written:
-// types inside a typespec, everything else outside one.
 // byArityAt keeps the results of the arity of the call of name at the
 // cursor, or all of them when it cannot be read or none has it: the hover on
 // `|> Oban.insert!()` is the one of the insert!/1 head, not of insert!/2.
@@ -2475,6 +2450,8 @@ func byArityAt(tf *TokenizedFile, lineNum, col int, name string, results []store
 	return filterArity(results, NameLookupOptions{CallArity: arity, HasArity: true})
 }
 
+// byKindForContext picks the definitions that match how the name is written:
+// types inside a typespec, everything else outside one.
 func byKindForContext(tf *TokenizedFile, lineNum, col int, results []store.LookupResult) []store.LookupResult {
 	if tf.InTypespecAt(lineNum, col) {
 		return filterToTypes(results)
@@ -3252,7 +3229,7 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 		Start: s.outPos(lines, lineNum, prefixStartCol),
 		End:   s.outPos(lines, lineNum, col),
 	}
-	inPipe := IsPipeContext(lines[lineNum], prefixStartCol)
+	inPipe := completionCtx.InPipe
 
 	// Erlang module/function completions (prefix starts with ":")
 	if strings.HasPrefix(prefix, ":") {
@@ -3387,7 +3364,7 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 				Detail: detail,
 				TextEdit: &protocol.TextEdit{
 					Range:   prefixRange,
-					NewText: label,
+					NewText: strings.TrimPrefix(label, completionCtx.keepPrefix),
 				},
 			})
 		}
@@ -3690,105 +3667,6 @@ func definesOnlyModule(text, moduleName string) bool {
 	return m != nil && strings.TrimPrefix(m[1], "Elixir.") == moduleName
 }
 
-// Only declarations, not imports in a use chain, belong to the consumer.
-// Pass -1 for a name-wide lookup (notably rename safety).
-func (s *Server) lookupQuotedThroughUseOf(module, name string, arity int) (string, []store.LookupResult) {
-	injector, rows, _ := s.lookupUseDefinition(module, name, arity, NameLookupOptions{Kind: NameKindCallable})
-	return injector, rows
-}
-
-// lookupPublicQuotedThroughUseOf restricts consumer lookup to exported quoted
-// declarations, matching Elixir remote call visibility (Mod.fun).
-func (s *Server) lookupPublicQuotedThroughUseOf(module, name string, arity int) (string, []store.LookupResult) {
-	injector, rows, _ := s.lookupUseDefinition(module, name, arity, NameLookupOptions{Kind: NameKindCallable, publicOnly: true})
-	return injector, rows
-}
-
-func (s *Server) lookupUseDefinition(module, name string, arity int, opts NameLookupOptions) (string, []store.LookupResult, store.LookupResult) {
-	path, mtime, ok := s.store.ModuleFile(module)
-	if !ok {
-		return "", nil, store.LookupResult{}
-	}
-	calls := usesOfModule(s.fileUseCalls(path, mtime), module)
-	injector, rows, unknownLine := s.lookupUseCalls(calls, name, arity, opts)
-	var unknown store.LookupResult
-	if len(rows) == 0 && unknownLine > 0 {
-		unknown = store.LookupResult{FilePath: path, Line: unknownLine, Kind: "use"}
-	}
-	return injector, rows, unknown
-}
-
-func (s *Server) lookupUseCalls(calls []UseCall, name string, arity int, opts NameLookupOptions) (injector string, rows []store.LookupResult, unknownLine int) {
-	visited := make(map[string]bool)
-	for _, call := range slices.Backward(calls) {
-		var expansion useExpansion
-		expansion.expand(s, scopedImport{}, call.Module, call.dispatchAtom(), call.Opts, visited)
-		// Name-only search also describes imported helpers behind generated
-		// declarations. A qualified call must resolve to an actual declaration.
-		if opts.Kind == NameKindAny && !opts.External {
-			applyImportFilters(expansion.imports)
-			if match := expansion.activeAt(0).lookup(s, name, arity, opts.FollowDelegates); len(match.rows) > 0 {
-				return match.module, match.rows, 0
-			}
-		}
-		for _, q := range slices.Backward(expansion.inline) {
-			matches := q.lookup(name, arity)
-			if opts.publicOnly {
-				matches = filterPublic(matches)
-			} else if opts.External {
-				matches = filterOutPrivate(matches)
-			}
-			if len(matches) == 0 {
-				continue
-			}
-			if arity >= 0 {
-				return q.module, matches, 0
-			}
-			if len(rows) == 0 {
-				injector, rows = q.module, matches
-			} else {
-				rows = append(rows, matches...)
-			}
-		}
-		if unknownLine == 0 && visited[unknownChainKey] {
-			unknownLine = call.line
-		}
-	}
-	return injector, rows, unknownLine
-}
-
-func hasDirectCallable(defs []store.LookupResult, arity int, hasArity bool) bool {
-	for _, d := range defs {
-		if parser.IsFunctionKind(d.Kind) && (!hasArity || d.Arity == arity) {
-			return true
-		}
-	}
-	return false
-}
-
-// hasUnoverriddenQuotedCallable reports whether quoted injects at least one
-// callable arity that direct does not explicitly define as a callable.
-func hasUnoverriddenQuotedCallable(direct, quoted []store.LookupResult) bool {
-	if len(quoted) == 0 {
-		return false
-	}
-	var directArities map[int]bool
-	for _, d := range direct {
-		if parser.IsFunctionKind(d.Kind) {
-			if directArities == nil {
-				directArities = make(map[int]bool, len(direct))
-			}
-			directArities[d.Arity] = true
-		}
-	}
-	for _, q := range quoted {
-		if parser.IsFunctionKind(q.Kind) && !directArities[q.Arity] {
-			return true
-		}
-	}
-	return false
-}
-
 // bodyFor picks the injected body for a `use` call. An ordinary __using__ has a
 // single body. An atom-dispatch entrypoint has one per target, selected by the
 // literal atom; an atom that names no target injects nothing, because guessing
@@ -3827,7 +3705,7 @@ func (s *Server) unknownUseLocation(tf *TokenizedFile, lineNum int, functionName
 	if enclosing == "" {
 		return nil, false
 	}
-	_, _, use := s.lookupUseDefinition(enclosing, functionName, -1, NameLookupOptions{Kind: NameKindCallable})
+	_, use := s.lookupUseDefinition(callTarget{enclosing, functionName, -1}, NameLookupOptions{Kind: NameKindCallable})
 	if use.Line == 0 || !s.unknownChainCanInject(functionName) {
 		return nil, false
 	}
@@ -3911,11 +3789,11 @@ func beginUsingVisit(visited map[string]bool, key string) bool {
 
 // lookupUsing returns the provider and its matching definitions together.
 // A name can be imported from two different modules at different arities.
-func (s *Server) lookupUsing(moduleName, functionName, which string, consumerOpts map[string]string, visited map[string]bool, arity int, follow bool) bindingMatch {
+func (s *Server) lookupUsing(moduleName, functionName, which string, consumerOpts map[string]string, visited map[string]bool, arity int, follow bool) resolvedCall {
 	var expansion useExpansion
 	expansion.expand(s, scopedImport{}, moduleName, which, consumerOpts, visited)
 	applyImportFilters(expansion.imports)
-	return expansion.activeAt(0).lookup(s, functionName, arity, follow)
+	return expansion.activeAt(0).lookup(s, callTarget{moduleName, functionName, arity}, follow)
 }
 
 func (q quotedDefs) lookup(name string, arity int) []store.LookupResult {
@@ -5163,149 +5041,26 @@ func (s *Server) addImportCompletions(mod string, filter parser.ImportOptions, f
 	s.addFilteredGeneratedCompletions(mod, "", filter, funcPrefix, seen, items, inPipe, useSnippets)
 }
 
-func (tf *TokenizedFile) bareArity(line, col int, name string) int {
-	if a, ok := tf.callArityAt(line, col, name); ok {
-		return a
-	}
-	return -1
-}
-
-// resolveBareFunctionModule returns the provider at the cursor and, for a
-// quoted definition, its source rows. Looking up just the provider again
-// could select its own export with the same name and arity.
-func (s *Server) resolveBareFunctionModule(filePath string, tf *TokenizedFile, lineNum, col int, functionName string) (string, []store.LookupResult) {
-	arity := tf.bareArity(lineNum, col, functionName)
-	offset := parser.LineColToOffset(tf.lineStarts, lineNum, col)
-	return s.resolveBareFunctionModuleWithOrigin(filePath, tf, lineNum, offset, functionName, arity)
-}
-
-// hasCallable ignores types and checks the arity when known.
-func hasCallable(results []store.LookupResult, arity int, opts *parser.ImportOptions) bool {
-	for _, r := range results {
-		if (arity < 0 || r.Arity == arity) && parser.IsFunctionKind(r.Kind) && (opts == nil || opts.AllowsKind(r.Kind)) {
-			return true
-		}
-	}
-	return false
-}
-
-// A quoted definition has no indexed declaration in the provider.
-// Keep its location alongside the module for outgoing calls and references.
-func (s *Server) resolveBareFunctionModuleWithOrigin(filePath string, tf *TokenizedFile, lineNum, offset int, functionName string, arity int) (module string, quoted []store.LookupResult) {
-	// The module around the cursor, read from the tokens: the index has no
-	// module end lines, so after a nested module's end it would name the
-	// nested module. A bare call there is a call of the outer module's.
-	enclosing := extractEnclosingModuleFromTokens(tf.source, tf.tokens, lineNum)
-	var quotes quoteSpans
-	mod, rows, isQuoted := s.resolveBareFunctionInScope(filePath, tf, &quotes, enclosing, nil, lineNum, offset, functionName, arity)
-	if isQuoted {
-		return mod, rows
-	}
-	return mod, nil
-}
-
-// Outgoing hierarchy can supply a scope shared by consecutive calls. Cursor
-// queries leave it nil so a local match never needs an import scan.
-func (s *Server) resolveBareFunctionInScope(filePath string, tf *TokenizedFile, quotes *quoteSpans, enclosing string, scope *useExpansion, lineNum, offset int, functionName string, arity int) (module string, rows []store.LookupResult, quoted bool) {
-	var localDefs []store.LookupResult
-	if enclosing != "" {
-		if qRows := quotes.local(s, tf, enclosing, offset).lookup(functionName, arity); len(qRows) > 0 {
-			return enclosing, qRows, true
-		}
-		if defs, err := s.store.LookupFunction(enclosing, functionName); err == nil {
-			localDefs = filterCallables(defs)
-			if len(localDefs) > 0 && (arity < 0 || hasCallable(localDefs, arity, nil)) {
-				if arity >= 0 {
-					localDefs = slices.DeleteFunc(localDefs, func(r store.LookupResult) bool { return r.Arity != arity })
-				}
-				return enclosing, localDefs, false
-			}
-		}
-	}
-
-	// A sibling definition in this file is only a fallback. Two imports
-	// can supply the same name at different arities, even from this file.
-	if scope == nil {
-		visible := s.visibleImports(tf, lineNum, offset)
-		scope = &visible
-	}
-	match := scope.lookup(s, functionName, arity, false)
-	if match.module != "" {
-		return match.module, match.rows, match.quoted
-	}
-	if len(localDefs) > 0 {
-		return enclosing, localDefs, false
-	}
-	if mod, ok := s.store.LookupFunctionInFile(filePath, functionName, lineNum+1); ok {
-		return mod, nil, false
-	}
-	if match.fallback != "" {
-		return match.fallback, nil, false
-	}
-
-	// An explicit Kernel import replaces the implicit selection.
-	if !hasKernelImport(scope.imports) {
-		if kRows := s.lookupImport("Kernel", functionName, parser.ImportOptions{}, arity, false); len(kRows) > 0 {
-			return "Kernel", kRows, false
-		}
-	}
-
-	// An imported module can export a function that a macro generated, which
-	// only its BEAM knows about.
-	for _, imp := range scope.imports {
-		if !imp.filter.Allows(functionName, arity) {
-			continue
-		}
-		if generated, found := s.generatedSymbol(imp.module, "", functionName); found {
-			for _, fn := range generated {
-				if (arity < 0 || fn.Arity == arity) && imp.filter.AllowsKind(fn.Kind) {
-					return imp.module, nil, false
-				}
-			}
-		}
-	}
-
-	// Slow fallback: the imported module may itself use a provider.
-	for _, imp := range scope.imports {
-		if !imp.filter.Allows(functionName, arity) {
-			continue
-		}
-		if _, results := s.lookupPublicQuotedThroughUseOf(imp.module, functionName, arity); hasCallable(results, arity, &imp.filter) {
-			return imp.module, nil, false
-		}
-	}
-
-	return "", nil, false
-}
-
 func resolveModule(moduleRef string, aliases map[string]string) string {
 	return parser.ExpandAliasPrefix(moduleRef, aliases)
 }
 
-func (s *Server) resolveModuleExprAt(tf *TokenizedFile, expr string, lineNum, offset int) string {
-	if !strings.Contains(expr, "__MODULE__") {
-		return expr
-	}
-	if offset >= 0 {
+func (s *Server) resolveCursorModule(tf *TokenizedFile, moduleRef, filePath string, lineNum, col int, withNesting bool) string {
+	if moduleRef == "__MODULE__" || strings.HasPrefix(moduleRef, "__MODULE__.") {
 		var quotes quoteSpans
+		offset := parser.LineColToOffset(tf.lineStarts, lineNum, col)
 		if quotes.inCallerQuote(tf.source, tf.tokens, tf.interpSpans, offset) {
 			return ""
 		}
-	}
-	return tf.ResolveModuleExpr(expr, lineNum)
-}
-
-func (s *Server) resolveCursorModule(tf *TokenizedFile, moduleRef, filePath string, lineNum, col int, withNesting bool) string {
-	offset := parser.LineColToOffset(tf.lineStarts, lineNum, col)
-	resolvedRef := s.resolveModuleExprAt(tf, moduleRef, lineNum, offset)
-	if resolvedRef == "" {
-		return ""
+		// __MODULE__ is already canonical. Its first segment need not
+		// mean the same thing as a written alias at this cursor.
+		return tf.ResolveModuleExpr(moduleRef, lineNum)
 	}
 	aliases := s.aliasesAt(tf, lineNum, col)
 	if withNesting {
-		return s.resolveModuleWithNesting(resolvedRef, aliases, filePath, lineNum)
+		return s.resolveModuleWithNesting(moduleRef, aliases, filePath, lineNum)
 	}
-	return resolveModule(resolvedRef, aliases)
+	return resolveModule(moduleRef, aliases)
 }
 
 func (s *Server) expandUseAliases(uc UseCall, record func(short, full string)) {
@@ -6708,29 +6463,18 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 			}
 		}
 
-		currentModule := extractEnclosingModuleFromTokens(tf.source, tf.tokens, lineNum)
-		if currentModule == "" {
-			currentModule = tf.FirstDefmodule()
-		}
-		fullModule, quoted := s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), tf, lineNum, col, functionName)
-		if len(quoted) > 0 {
-			return s.hoverFromFile(functionName, quoted[0])
+		call, currentModule := s.resolveBareCursor(uriToPath(params.TextDocument.URI), tf, lineNum, col, functionName)
+		fullModule := call.module
+		if call.injector != "" {
+			return s.hoverFromFile(functionName, call.rows[0])
 		}
 
 		if fullModule != "" {
-			// Current module — hover from the buffer directly. In a typespec the
-			// bare name is the type, everywhere else the function.
-			if fullModule == currentModule {
-				find := func(name string) (int, bool) { return tf.findDefinitionInModule(name, fullModule, false) }
-				if tf.InTypespecAt(lineNum, col) {
-					find = func(name string) (int, bool) { return tf.findDefinitionInModule(name, fullModule, true) }
-				} else if arity, ok := tf.callArityAt(lineNum, col, functionName); ok {
-					// The heads of the module the call resolved to.
-					find = func(name string) (int, bool) { return tf.FindFunctionDefinitionArity(name, fullModule, arity) }
-				}
-				if line, found := find(functionName); found {
-					return s.hoverFromBuffer(tf, text, line-1)
-				}
+			if line, found := call.bufferLine(tf, currentModule, lineNum, col); found {
+				return s.hoverFromBuffer(tf, text, line-1)
+			}
+			if call.exact() && !tf.InTypespecAt(lineNum, col) && (!s.followDelegates || !allDelegates(call.rows)) {
+				return s.hoverFromFile(functionName, call.rows[0])
 			}
 
 			// Look up via store
@@ -6753,6 +6497,9 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 		enclosing := s.store.LookupEnclosingModule(uriToPath(protocol.DocumentURI(docURI)), lineNum+1)
 		if enclosing == "" {
 			enclosing = currentModule
+			if enclosing == "" {
+				enclosing = tf.FirstDefmodule()
+			}
 		}
 		if hover := s.hoverFromGeneratedModules(enclosing, func() []string {
 			return s.enclosingBlockPath(docURI, lineNum, col)
@@ -6793,13 +6540,12 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 			}
 		}
 		if err == nil && !tf.InTypespecAt(lineNum, col) {
-			results = filterPublic(results)
-			arity := tf.bareArity(lineNum, col, functionName)
-			if !hasCallable(results, arity, nil) {
-				if _, injected := s.lookupPublicQuotedThroughUseOf(fullModule, functionName, arity); len(injected) > 0 {
-					results = injected
-				}
+			arity, known := tf.callArityAt(lineNum, col, functionName)
+			if !known {
+				arity = -1
 			}
+			call, _ := s.selectMember(callTarget{fullModule, functionName, arity}, results, NameLookupOptions{Kind: NameKindCallable, publicOnly: true})
+			results = call.rows
 		}
 		if err == nil && len(results) > 0 {
 			hit := byArityAt(tf, lineNum, col, functionName, byKindForContext(tf, lineNum, col, results))[0]
@@ -7002,20 +6748,16 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 
 		var tokenName string
 		var fullModule string
+		var direct []store.LookupResult
 		found := false
 
 		if functionName != "" {
 			tokenName = functionName
-			if moduleRef != "" {
-				fullModule = s.resolveCursorModule(tf, moduleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, false)
-			} else {
-				var quoted []store.LookupResult
-				fullModule, quoted = s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), tf, lineNum, col, functionName)
-				if len(quoted) > 0 {
-					return nil, nil
-				}
+			call, ok := s.renameCall(uriToPath(params.TextDocument.URI), tf, lineNum, col, moduleRef, functionName)
+			if !ok {
+				return nil, nil
 			}
-			found = fullModule != ""
+			fullModule, direct, found = call.module, call.rows, true
 		} else if moduleRef != "" {
 			tokenName = moduleLastSegment(moduleRef)
 			fullModule = s.resolveCursorModule(tf, moduleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, false)
@@ -7028,16 +6770,8 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 			// Reject stdlib and dependency symbols
 			var defPaths []string
 			if functionName != "" {
-				direct, err := s.store.LookupFunction(fullModule, functionName)
-				if _, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName, -1); hasUnoverriddenQuotedCallable(direct, qRows) {
-					return nil, nil
-				}
-				if err == nil {
-					for _, r := range direct {
-						if parser.IsFunctionKind(r.Kind) {
-							defPaths = append(defPaths, r.FilePath)
-						}
-					}
+				for _, r := range direct {
+					defPaths = append(defPaths, r.FilePath)
 				}
 			} else {
 				if results, err := s.store.LookupModule(fullModule); err == nil {
@@ -7186,7 +6920,8 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 		}
 
 		// Bare function — resolve to its defining module
-		fullModule, quoted = s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), tf, lineNum, col, functionName)
+		call := s.resolveCursorCall(uriToPath(params.TextDocument.URI), tf, lineNum, col, "", functionName)
+		fullModule, quoted = call.declarationModule(), call.quotedRows()
 		s.debugf("References: resolved bare %q -> %q", functionName, fullModule)
 		if fullModule == "" {
 			currentModule := s.store.LookupEnclosingModule(uriToPath(protocol.DocumentURI(docURI)), lineNum+1)
@@ -7223,17 +6958,14 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 				fullModule = s.resolveCursorModule(tf, moduleRef, docPath, lineNum, col, false)
 			}
 		} else {
-			fullModule = s.resolveCursorModule(tf, moduleRef, docPath, lineNum, col, true)
-			if fullModule != "" && functionName != "" && !tf.InTypespecAt(lineNum, col) {
-				curArity := tf.bareArity(lineNum, col, functionName)
-				direct, _ := s.store.LookupFunction(fullModule, functionName)
-				if !hasCallable(filterPublic(direct), curArity, nil) {
-					if injMod, qRows := s.lookupPublicQuotedThroughUseOf(fullModule, functionName, curArity); len(qRows) > 0 {
-						fullModule, quoted = injMod, qRows
-					} else if _, privRows := s.lookupQuotedThroughUseOf(fullModule, functionName, curArity); len(privRows) > 0 {
-						return nil, nil
-					}
+			if functionName != "" && !tf.InTypespecAt(lineNum, col) {
+				call := s.resolveCursorCall(docPath, tf, lineNum, col, moduleRef, functionName)
+				if call.module != "" && !call.exact() && s.injectedCall(call.callTarget, false).private() {
+					return nil, nil
 				}
+				fullModule, quoted = call.declarationModule(), call.quotedRows()
+			} else {
+				fullModule = s.resolveCursorModule(tf, moduleRef, docPath, lineNum, col, true)
 			}
 		}
 		if fullModule == "" {
@@ -7417,19 +7149,9 @@ func (s *Server) renameEdit(ctx context.Context, params *protocol.RenameParams) 
 		}
 
 		if functionName != "" {
-			var fullModule string
-			if moduleRef != "" {
-				fullModule = s.resolveCursorModule(tf, moduleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, false)
-			} else {
-				var quoted []store.LookupResult
-				fullModule, quoted = s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), tf, lineNum, col, functionName)
-				if len(quoted) > 0 {
-					return nil, fmt.Errorf("cannot safely rename %s inside a use quote", functionName)
-				}
-			}
-			if fullModule != "" {
-				direct, _ := s.store.LookupFunction(fullModule, functionName)
-				if _, qRows := s.lookupQuotedThroughUseOf(fullModule, functionName, -1); hasUnoverriddenQuotedCallable(direct, qRows) {
+			call, safe := s.renameCall(uriToPath(params.TextDocument.URI), tf, lineNum, col, moduleRef, functionName)
+			if fullModule := call.module; fullModule != "" {
+				if !safe {
 					return nil, fmt.Errorf("cannot safely rename %s inside a use quote", functionName)
 				}
 				if !isValidFunctionName(params.NewName) {
@@ -10072,8 +9794,8 @@ func (s *Server) findBareCallRefs(module, functionName string, withArity bool, d
 		// A function that a `use` injects has its def in a quote of another
 		// module; the module's own files hold its bare calls. The index
 		// records them as calls of the module that the `use` names.
-		_, injected := s.lookupQuotedThroughUseOf(module, functionName, -1)
-		for _, r := range injected {
+		injected := s.injectedCall(callTarget{module, functionName, -1}, false)
+		for _, r := range injected.rows {
 			own[r.Arity] = true
 		}
 		if len(own) == 0 {
@@ -10165,17 +9887,12 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 	var generatedFunctions []beam.Function
 	if moduleRef != "" {
 		fullModule := s.resolveCursorModule(tf, moduleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, true)
-		results, _ := s.store.LookupFunction(fullModule, functionName)
-		results = filterPublicCallables(results)
-		if !hasCallable(results, arity, nil) {
-			if _, injected := s.lookupPublicQuotedThroughUseOf(fullModule, functionName, arity); len(injected) > 0 {
-				results = injected
-			} else if len(results) == 0 && arity >= 0 {
-				_, results = s.lookupPublicQuotedThroughUseOf(fullModule, functionName, -1)
-			}
+		call := s.resolveQualifiedCall(callTarget{fullModule, functionName, arity})
+		if len(call.rows) == 0 && arity >= 0 {
+			call = s.injectedCall(callTarget{fullModule, functionName, -1}, true)
 		}
-		if len(results) > 0 {
-			result = &filterArity(results, NameLookupOptions{CallArity: arity, HasArity: arity >= 0})[0]
+		if len(call.rows) > 0 {
+			result = &call.rows[0]
 		} else if functions, found := s.generatedSymbol(fullModule, "", functionName); found {
 			generatedModule, generatedFunctions = fullModule, functions
 		}
@@ -10209,16 +9926,15 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 		// While typing an unfinished call, prefer a matching arity, then
 		// offer another visible head. Never drop the import's selection.
 		for {
-			if match := scope.lookup(s, functionName, arity, false); len(match.rows) > 0 {
-				result = &match.rows[0]
+			call := scope.lookup(s, callTarget{enclosing, functionName, arity}, false)
+			if len(call.rows) == 0 {
+				call = scope.lookupKernel(s, functionName, arity)
+			}
+			if len(call.rows) > 0 {
+				result = &call.rows[0]
 				break
 			}
-			if !hasKernelImport(scope.imports) {
-				if rows := s.lookupImport("Kernel", functionName, parser.ImportOptions{}, arity, true); len(rows) > 0 {
-					result = &rows[0]
-				}
-			}
-			if result != nil || arity < 0 {
+			if arity < 0 {
 				break
 			}
 			arity = -1
@@ -10443,13 +10159,8 @@ func (s *Server) PrepareCallHierarchy(ctx context.Context, params *protocol.Call
 		return nil, nil
 	}
 
-	var fullModule string
-	var defResults []store.LookupResult
-	if callCtx.ModuleRef != "" {
-		fullModule = s.resolveCursorModule(tf, callCtx.ModuleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, true)
-	} else {
-		fullModule, defResults = s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), tf, lineNum, col, functionName)
-	}
+	call := s.resolveCursorCall(uriToPath(params.TextDocument.URI), tf, lineNum, col, callCtx.ModuleRef, functionName)
+	fullModule, defResults := call.module, call.rows
 	var generatedFunctions []beam.Function
 	if fullModule == "" {
 		currentModule := s.store.LookupEnclosingModule(uriToPath(protocol.DocumentURI(docURI)), lineNum+1)
@@ -10462,31 +10173,16 @@ func (s *Server) PrepareCallHierarchy(ctx context.Context, params *protocol.Call
 		}
 	}
 
-	// The function at the cursor is one arity of the name.
-	arity, _, hasArity := tf.arityRangeAt(lineNum, col, functionName)
-
-	displayModule := fullModule
-	dataModule := fullModule
-	quoted := len(defResults) > 0
-	var err error
-	if !quoted {
-		defResults, err = s.store.LookupFunction(fullModule, functionName)
+	arity, hasArity := call.arity, call.arity >= 0
+	displayModule, dataModule := fullModule, fullModule
+	quoted := call.injector != ""
+	if quoted {
+		dataModule = call.injector
 		if callCtx.ModuleRef == "" {
-			// Bare calls and declaration heads can target local private functions.
-			defResults = filterCallables(defResults)
-		} else {
-			defResults = filterPublicCallables(defResults)
+			displayModule = dataModule
 		}
 	}
-	if err == nil && !quoted && !hasDirectCallable(defResults, arity, hasArity) && len(generatedFunctions) == 0 {
-		if !hasArity {
-			arity = -1
-		}
-		if injMod, qRows := s.lookupPublicQuotedThroughUseOf(fullModule, functionName, arity); len(qRows) > 0 {
-			dataModule, defResults, quoted = injMod, qRows, true
-		}
-	}
-	if err != nil || len(defResults) == 0 {
+	if len(defResults) == 0 {
 		if len(generatedFunctions) == 0 {
 			generatedFunctions, _ = s.generatedSymbol(fullModule, "", functionName)
 		}

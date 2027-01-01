@@ -101,12 +101,12 @@ func (r *CallerResolver) CallersOf(filePath string, line int, module, name strin
 				}
 				// Resolve the written name, even for an imported facade
 				// whose `as:` option renames the forwarded function.
-				var origin bindingMatch
+				var origin resolvedCall
 				if call.written != "" {
 					aliases := r.s.aliasesAt(tf, line-1, call.offset-tf.lineStarts[line-1])
 					origin.module = parser.ResolveModuleRef(call.written, aliases, enclosing)
 				} else {
-					origin.module, origin.rows, origin.quoted = r.s.resolveBareFunctionInScope(filePath, tf, &quotes, enclosing, nil, line-1, call.offset, call.function, call.arity)
+					origin = r.s.resolveBareCall(filePath, tf, &quotes, enclosing, nil, line-1, call.offset, call.function, call.arity)
 					if origin.module == "" {
 						origin.module = enclosing
 					}
@@ -170,27 +170,19 @@ func (t *sharedCallTarget) hasDelegate(module string, call callTarget) bool {
 	return false
 }
 
-func (r *CallerResolver) sharedCallMatchesTarget(origin bindingMatch, call clauseCall, same bool) bool {
+func (r *CallerResolver) sharedCallMatchesTarget(origin resolvedCall, call clauseCall, same bool) bool {
 	if origin.module == "" {
 		return false
 	}
 	if len(r.quoted) > 0 {
 		// A consumer's injected function and the injector's own export
 		// can have the same name and arity. Match the selected quote.
-		if !origin.quoted {
-			if call.written == "" {
-				return false
-			}
-			direct, _ := r.s.store.LookupFunction(origin.module, call.function)
-			if hasDirectCallable(filterPublic(direct), call.arity, call.arity >= 0) {
-				return false
-			}
-			origin.module, origin.rows = r.s.lookupPublicQuotedThroughUseOf(origin.module, call.function, call.arity)
+		if call.written != "" {
+			origin = r.s.resolveQualifiedCall(callTarget{origin.module, call.function, call.arity})
 		}
-		q := r.quoted[0]
-		return origin.module == r.shared.module && len(origin.rows) > 0 && origin.rows[0].FilePath == q.FilePath && origin.rows[0].Line == q.Line
+		return origin.matchesQuote(r.shared.module, r.quoted[0])
 	}
-	return !origin.quoted && (same && origin.module == r.shared.module || r.shared.hasDelegate(origin.module, call.callTarget))
+	return origin.injector == "" && (same && origin.module == r.shared.module || r.shared.hasDelegate(origin.module, call.callTarget))
 }
 
 func (r *CallerResolver) callerAt(fc *fileCallers, filePath string, line int) Caller {
@@ -288,11 +280,6 @@ func (c *callerSpanCache) get(filePath string) *fileCallers {
 var blockFlowKeywords = map[string]bool{
 	"if": true, "unless": true, "case": true, "cond": true, "with": true, "for": true,
 	"try": true, "receive": true, "quote": true,
-}
-
-type callTarget struct {
-	module, function string
-	arity            int
 }
 
 type clauseCall struct {
@@ -479,15 +466,8 @@ func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error)
 		return nil, err
 	}
 	defs = filterCallables(defs)
-	if !hasDirectCallable(defs, arity, arity >= 0) {
-		// A function that a `use` injects: its def in the quote.
-		_, qRows := s.lookupQuotedThroughUseOf(module, function, arity)
-		qRows = filterCallables(qRows)
-		if arity >= 0 {
-			defs = qRows
-		} else {
-			defs = append(defs, qRows...)
-		}
+	if !hasCallable(defs, arity, nil) {
+		defs = s.injectedCall(callTarget{module, function, arity}, false).rows
 	}
 	return s.calleesFrom(module, function, arity, defs)
 }
@@ -498,7 +478,7 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 	}
 	var order []callTarget
 	var exports map[callTarget][]beam.Function
-	var resolvedRows map[callTarget]bindingMatch
+	var resolvedRows map[callTarget]resolvedCall
 	lines := make(map[callTarget][]int)
 	add := func(k callTarget, line int) {
 		prev := lines[k]
@@ -556,6 +536,17 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 			}
 			last := tf.tokens[clause.end-1]
 			endLine := last.EndLine(tf.source)
+			// Quoted definitions execute in the consumer; unquotes execute
+			// in the enclosing macro. They can share a line and even a name.
+			first := tf.tokens[clause.start].Start
+			inQuote := fi.quotes.inCallerQuote(tf.source, tf.tokens, tf.interpSpans, first)
+			crossesQuote := inQuote || slices.ContainsFunc(fi.quotes, func(q quoteSpan) bool {
+				return first <= q.Start && q.Start < last.End
+			})
+			owns := func(tok parser.Token) bool {
+				return !fi.parsed.inTypespecAt(tok.Start) && (!crossesQuote ||
+					fi.quotes.inCallerQuote(tf.source, tf.tokens, tf.interpSpans, tok.Start) == inQuote)
+			}
 			type clauseScope struct {
 				enclosing string
 				expansion useExpansion
@@ -576,14 +567,11 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 				cachedScopes[idx] = sc
 				return sc
 			}
-			if fi.hasUse {
+			if fi.hasUse || crossesQuote {
 				// The index cannot expand a use. Read the written receiver
 				// instead of expanding an already canonical index row twice.
 				walkQualifiedCalls(tf, clause.start, clause.end, 0, func(tok parser.Token, q string, a int) {
-					if fi.parsed.inTypespecAt(tok.Start) {
-						return
-					}
-					if strings.HasPrefix(q, "__MODULE__") && fi.quotes.inCallerQuote(tf.source, tf.tokens, tf.interpSpans, tok.Start) {
+					if !owns(tok) || inQuote && strings.HasPrefix(q, "__MODULE__") {
 						return
 					}
 					sc := scopeAt(tok)
@@ -610,7 +598,7 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 			var curScope clauseScope
 			hasScope := false
 			walkBareCalls(tf.source, tf.tokens[clause.start:clause.end], tf.interp, tf.interpSpans, "", true, func(tok parser.Token, a int) {
-				if fi.parsed.inTypespecAt(tok.Start) {
+				if !owns(tok) {
 					return
 				}
 				for len(changes) > 0 && changes[0] <= tok.Start {
@@ -637,19 +625,17 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 						curScope = scopeAt(tok)
 						hasScope = true
 					}
-					var rows []store.LookupResult
-					var isQuoted bool
-					mod, rows, isQuoted = s.resolveBareFunctionInScope(d.FilePath, tf, &fi.quotes, curScope.enclosing, &curScope.expansion, tok.Line-1, tok.Start, name, a)
-					if len(rows) > 0 {
+					origin := s.resolveBareCall(d.FilePath, tf, &fi.quotes, curScope.enclosing, &curScope.expansion, tok.Line-1, tok.Start, name, a)
+					if origin.injector != "" && origin.module == curScope.enclosing {
+						// A clause read from a provider's quote belongs to the consumer.
+						origin.module = module
+					}
+					mod = origin.module
+					if len(origin.rows) > 0 {
 						if resolvedRows == nil {
-							resolvedRows = make(map[callTarget]bindingMatch)
+							resolvedRows = make(map[callTarget]resolvedCall)
 						}
-						origin := bindingMatch{rows: rows}
-						if isQuoted {
-							// Keep the consumer's function separate from the injector's export.
-							origin.module, mod = mod, module
-						}
-						resolvedRows[callTarget{mod, name, a}] = origin
+						resolvedRows[origin.callTarget] = origin
 					}
 					// A macro can generate local helpers with computed names.
 					// Use the consumer BEAM only after source resolution fails.
@@ -680,17 +666,22 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 	for _, k := range order {
 		opts := NameLookupOptions{ExcludeStdlib: true, Kind: NameKindCallable, CallArity: k.arity, HasArity: k.arity >= 0}
 		var locs []NameLocation
-		origin := resolvedRows[k]
-		if len(origin.rows) > 0 {
-			locs = s.lookupLocations(origin.rows, opts.ExcludeStdlib)
-		} else if fns := exports[k]; len(fns) > 0 {
+		origin, known := resolvedRows[k]
+		fns := exports[k]
+		if !known && len(fns) == 0 {
+			origin = s.resolveQualifiedCall(k)
+			if !origin.exact() {
+				fns, _ = s.generatedSymbol(k.module, "", k.function)
+			}
+		}
+		if len(fns) > 0 {
 			results, err := s.generatedNameResults(k.module, fns, opts)
 			if err != nil {
 				continue
 			}
 			locs = s.lookupLocations(results, opts.ExcludeStdlib)
-		} else {
-			locs, origin.module = s.resolveQualifiedCallee(k, opts)
+		} else if origin.exact() {
+			locs = s.lookupLocations(origin.rows, opts.ExcludeStdlib)
 		}
 		if len(locs) == 0 {
 			continue
@@ -707,43 +698,11 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 		out = append(out, Callee{
 			Module: k.module, Function: k.function, Arity: k.arity,
 			FilePath: locs[0].FilePath, Line: locs[0].Line, Kind: locs[0].Kind,
-			Calls: slices.Compact(calls), quotedBy: origin.module,
+			Calls: slices.Compact(calls), quotedBy: origin.injector,
 		})
 	}
 	slices.SortStableFunc(out, func(a, b Callee) int { return cmp.Compare(a.Calls[0], b.Calls[0]) })
 	return out, nil
-}
-
-// resolveQualifiedCallee resolves Mod.fun for outgoing hierarchy without
-// treating imports inside Mod's __using__ chain as exports of Mod.
-func (s *Server) resolveQualifiedCallee(k callTarget, opts NameLookupOptions) (locs []NameLocation, quotedBy string) {
-	var results []store.LookupResult
-	var err error
-	if opts.FollowDelegates {
-		results, err = s.store.LookupFollowDelegate(k.module, k.function)
-	} else {
-		results, err = s.store.LookupFunction(k.module, k.function)
-	}
-	if err != nil {
-		return nil, ""
-	}
-	results = filterPublicCallables(results)
-	// A different direct arity is not a match: it must not hide an
-	// injected function with the requested arity.
-	if hasDirectCallable(results, opts.CallArity, opts.HasArity) {
-		results = filterArity(results, opts)
-		return s.lookupLocations(results, opts.ExcludeStdlib), ""
-	}
-	if injMod, qRows := s.lookupPublicQuotedThroughUseOf(k.module, k.function, k.arity); len(qRows) > 0 {
-		return s.lookupLocations(qRows, opts.ExcludeStdlib), injMod
-	}
-	if generated, found := s.generatedSymbol(k.module, "", k.function); found && len(generated) > 0 {
-		genResults, genErr := s.generatedNameResults(k.module, generated, opts)
-		if genErr == nil && len(genResults) > 0 {
-			return s.lookupLocations(genResults, opts.ExcludeStdlib), ""
-		}
-	}
-	return nil, ""
 }
 
 type clauseSpan struct {

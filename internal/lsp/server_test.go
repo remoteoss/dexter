@@ -3162,7 +3162,7 @@ end
 	bothURI := string(uri.File(bothPath))
 	server.docs.Set(bothURI, bothSrc)
 	tf := NewTokenizedFile(bothSrc)
-	if got, _ := server.resolveBareFunctionModule(bothPath, tf, 5, 6, "injected_action"); got != "SharedLib.SecondWorker" {
+	if got := server.resolveCursorCall(bothPath, tf, 5, 6, "", "injected_action").declarationModule(); got != "SharedLib.SecondWorker" {
 		t.Fatalf("later use should win resolution: got %q", got)
 	}
 
