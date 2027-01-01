@@ -131,7 +131,7 @@ func (e useExpansion) lookup(s *Server, k callTarget, follow bool) resolvedCall 
 			return resolvedCall{callTarget: k, rows: rows, injector: q.module}
 		}
 	}
-	var fallback string
+	fallback := resolvedCall{callTarget: callTarget{"", name, arity}}
 	for _, imp := range e.imports {
 		if !imp.filter.Allows(name, arity) {
 			continue
@@ -141,18 +141,39 @@ func (e useExpansion) lookup(s *Server, k callTarget, follow bool) resolvedCall 
 			continue
 		}
 		if arity >= 0 {
-			rows = slices.DeleteFunc(rows, func(r store.LookupResult) bool { return r.Arity != arity })
-			if len(rows) == 0 {
-				if fallback == "" {
-					fallback = imp.module
+			if !hasCallable(rows, arity, nil) {
+				// Keep the already-filtered public heads for editor hints,
+				// never for references or call edges.
+				if fallback.module == "" {
+					fallback.module, fallback.rows = imp.module, rows
 				}
 				continue
 			}
+			rows = slices.DeleteFunc(rows, func(r store.LookupResult) bool { return r.Arity != arity })
 		}
 		return resolvedCall{callTarget: callTarget{imp.module, name, arity}, rows: rows}
 	}
-	// An allowed head of another arity is only a hint for incomplete calls.
-	return resolvedCall{callTarget: callTarget{fallback, name, arity}}
+	return fallback
+}
+
+// A module can export a quoted function at one arity and a direct one
+// at another. Check those exports before accepting a different arity or
+// an unrelated sibling in the same file.
+func (e useExpansion) importedCall(s *Server, k callTarget) resolvedCall {
+	match := e.lookup(s, k, false)
+	if match.exact() {
+		return match
+	}
+	for _, imp := range e.imports {
+		if !imp.filter.Allows(k.function, k.arity) {
+			continue
+		}
+		injected := s.injectedCall(callTarget{imp.module, k.function, k.arity}, true)
+		if hasCallable(injected.rows, k.arity, &imp.filter) {
+			return injected
+		}
+	}
+	return match
 }
 
 func (e useExpansion) lookupKernel(s *Server, name string, arity int) resolvedCall {
@@ -265,7 +286,7 @@ func (m *usingMatcher) filter(injector string, refs []store.ReferenceResult) []s
 			ok, known := matched[r.Arity]
 			if !known {
 				match := m.s.lookupUsing(injector, m.name, "", nil, map[string]bool{}, r.Arity, false)
-				ok = match.module == m.module && match.injector == "" && len(match.rows) > 0
+				ok = match.module == m.module && match.injector == "" && match.exact()
 				matched[r.Arity] = ok
 			}
 			if !ok {
@@ -393,6 +414,56 @@ func (s *Server) quotedDeclaration(module, name, path string, line, arity int) [
 	return nil
 }
 
+// Keep the batched index query for both qualified calls and import
+// candidates. Alias expansion is specific to one module; do not apply one
+// consumer's import filters to the other consumers' rows.
+func (s *Server) quoteConsumerRefs(modules []string, name string, viaUse bool, files map[string]*importScanFile) ([]store.ReferenceResult, error) {
+	refs, err := s.store.LookupReferencesInModules(modules, name)
+	if err != nil {
+		return nil, err
+	}
+	if !viaUse {
+		refs = s.filterOverriddenDirectCallRefsInModules(modules, name, refs)
+	}
+	if len(s.optionInjectorGraph().aliasProviders) == 0 {
+		return refs, nil
+	}
+	if sites, _ := s.store.LookupReferencesInModules(modules, ""); len(sites) > 0 {
+		for _, mod := range modules {
+			if sites, _ := s.store.LookupReferences(mod, ""); len(sites) > 0 {
+				aliased, bindings := s.withInjectedAliasBindings(mod, name, sites, nil)
+				refs = append(refs, aliased...)
+				for path, file := range bindings {
+					files[path] = file
+				}
+			}
+		}
+	}
+	return refs, nil
+}
+
+// Calls are visited in source order. Reuse their resolution until an
+// import/use enters or leaves scope, including the temporary restoration
+// of the outer scope at a pipe target.
+func nextImportChange(directives []scopedImport, offset, end int) int {
+	for _, d := range directives {
+		if d.start > offset {
+			return min(end, d.start)
+		}
+		if d.limit > offset {
+			end = min(end, d.limit)
+		}
+		for _, target := range d.targets {
+			if target.Start > offset {
+				end = min(end, target.Start)
+			} else if target.End > offset {
+				end = min(end, target.End)
+			}
+		}
+	}
+	return end
+}
+
 // Bare calls of an injected definition are recorded under the use that
 // supplied it. Only the selected quote identifies the right declaration
 // when two dispatch branches or a public export share the name.
@@ -406,22 +477,134 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 		}
 	}
 	var arities map[int]bool
-	selectedArity := opts.quoted[0].Arity
 	if opts.HasArity {
-		selectedArity = opts.Arity
 		allDefs := s.quotedDeclaration(module, name, opts.quoted[0].FilePath, opts.quoted[0].Line, -1)
 		if len(allDefs) == 0 {
 			allDefs = opts.quoted
 		}
-		arities, _ = declarationArities(allDefs, name, opts.Arity)
+		arities = declarationArities(allDefs, name, opts.Arity)
+	} else {
+		arities = make(map[int]bool)
+		for _, d := range opts.quoted {
+			if d.Line == opts.quoted[0].Line {
+				arities[d.Arity] = true
+			}
+		}
 	}
-	// The same file can use several injectors, or call the same name
-	// repeatedly. Walk it once and check each call against the chosen quote.
-	scanned := make(map[string]bool)
+
+	// A consumer can override just one of the defaulted heads. Keep the
+	// public heads that select this declaration, not just the cursor arity.
 	var consumers []string
-	var consumerDirectArities map[string]map[int]bool
-	seenConsumers := make(map[string]bool)
-	injectors := s.closeOverUsingChain(s.loadUsingEntries(), []string{module}, map[string]bool{module: true})
+	exports := make(map[string]map[int]bool)
+	scanned := make(map[string]bool)
+	aliasFiles := make(map[string]*importScanFile)
+	type importKey struct {
+		path, module string
+		line, arity  int
+	}
+	var keys []importKey
+	scan := func(path string, discover bool) {
+		if scanned[path] || opts.ExcludeStdlib && s.isStdlibPath(path) {
+			return
+		}
+		scanned[path] = true
+		hasSites := true
+		var tf *TokenizedFile
+		var directives []scopedImport
+		if file := aliasFiles[path]; file != nil {
+			p := file.p
+			tf = NewTokenizedFileFromCache(p.tokens, p.src, p.lineStarts, p.interp)
+			tf.interpSpans = p.interpSpans
+			directives = file.directives
+		} else {
+			text, _, ok := s.readFileText(path)
+			if !ok {
+				return
+			}
+			hasSites = !discover || mayHoldImportSite(text, name)
+			tf = NewTokenizedFile(text)
+			directives = scopedImports(tf.source, tf.tokens, 0, s)
+		}
+		var byOwner map[string][]UseCall
+		for _, uc := range moduleLevelUsesFrom(tf, directives) {
+			if uc.owner == "" {
+				continue
+			}
+			if byOwner == nil {
+				byOwner = make(map[string][]UseCall)
+			}
+			byOwner[uc.owner] = append(byOwner[uc.owner], uc)
+		}
+		if discover {
+			for owner, uses := range byOwner {
+				if _, seen := exports[owner]; seen {
+					continue
+				}
+				for a := range arities {
+					call, _ := s.lookupUseCalls(uses, callTarget{owner, name, a}, NameLookupOptions{Kind: NameKindCallable})
+					if !call.matchesQuote(module, opts.quoted[0]) || call.private() {
+						continue
+					}
+					if exports[owner] == nil {
+						consumers = append(consumers, owner)
+						exports[owner] = make(map[int]bool)
+					}
+					exports[owner][a] = true
+				}
+			}
+		}
+		if !hasSites {
+			return
+		}
+		p := &parsedSource{src: tf.source, tokens: tf.tokens}
+		for _, imp := range directives {
+			if imp.opts.Kind == "only" {
+				for _, key := range imp.opts.Keys {
+					if key.Name == name && arities[key.Arity] {
+						keys = append(keys, importKey{path, imp.module, key.Line, key.Arity})
+					}
+				}
+			}
+		}
+		var quotes quoteSpans
+		var owner string
+		var scope useExpansion
+		var until int
+		matches := make(map[int]bool)
+		walkBareCalls(tf.source, tf.tokens, tf.interp, tf.interpSpans, name, true, func(tok parser.Token, arity int) {
+			if arity >= 0 && !arities[arity] || p.inTypespecAt(tok.Start) {
+				return
+			}
+			if enclosing := p.moduleAt(tok.Line); enclosing != owner || tok.Start >= until {
+				owner = enclosing
+				scope = s.visibleImportsAt(directives, byOwner[owner], tok.Line, tok.Start)
+				until = nextImportChange(directives, tok.Start, len(tf.source))
+				clear(matches)
+			}
+			// An unquote on the same line can have a different owner.
+			_, quoted := quotes.at(tf.source, tf.tokens, tok.Start)
+			match, known := matches[arity]
+			if quoted || !known {
+				call := s.resolveBareCall(path, tf, &quotes, owner, &scope, tok.Line-1, tok.Start, name, arity)
+				match = call.matchesQuote(module, opts.quoted[0])
+				if !quoted {
+					matches[arity] = match
+				}
+			}
+			if !match {
+				return
+			}
+			appendNameLocation(&out, seen, NameLocation{FilePath: path, Line: tok.Line, Kind: "call"})
+			if opts.quotedCallers != nil && path == opts.quoted[0].FilePath {
+				if caller, ok := quotes.caller(tf, module, tok); ok && !slices.Contains(opts.quotedCallers[tok.Line], caller) {
+					opts.quotedCallers[tok.Line] = append(opts.quotedCallers[tok.Line], caller)
+				}
+			}
+		})
+	}
+
+	entries := s.loadUsingEntries()
+	injectors := s.closeOverUsingChain(entries, []string{module}, map[string]bool{module: true})
 	for _, injector := range injectors {
 		// A function may be called before the use, when the index has
 		// no bare call candidate yet. The use itself always has a row.
@@ -437,135 +620,76 @@ func (s *Server) quotedReferences(ctx context.Context, module, name string, opts
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			path := ref.FilePath
-			if ref.Kind != "use" || scanned[path] {
-				continue
+			if ref.Kind == "use" {
+				scan(ref.FilePath, true)
 			}
-			scanned[path] = true
-			if opts.ExcludeStdlib && s.isStdlibPath(path) {
-				continue
-			}
-			text, _, ok := s.readFileText(path)
-			if !ok {
-				continue
-			}
-			tf := NewTokenizedFile(text)
-			// Group the already-parsed uses by owning module so a file with N
-			// consumer modules is tokenized once instead of N+1 times.
-			var topUses []UseCall
-			var byOwner map[string][]UseCall
-			var owners []string
-			for _, uc := range s.moduleLevelUses(tf) {
-				if uc.line == 0 {
-					topUses = append(topUses, uc)
-					continue
-				}
-				if uc.owner == "" {
-					continue
-				}
-				if byOwner == nil {
-					byOwner = make(map[string][]UseCall)
-				}
-				if _, exists := byOwner[uc.owner]; !exists {
-					owners = append(owners, uc.owner)
-					if len(topUses) > 0 {
-						byOwner[uc.owner] = append([]UseCall(nil), topUses...)
-					}
-				}
-				byOwner[uc.owner] = append(byOwner[uc.owner], uc)
-			}
-			for _, owner := range owners {
-				if seenConsumers[owner] {
-					continue
-				}
-				seenConsumers[owner] = true
-				call, _ := s.lookupUseCalls(byOwner[owner], callTarget{owner, name, selectedArity}, NameLookupOptions{Kind: NameKindCallable})
-				if !call.matchesQuote(module, opts.quoted[0]) {
-					continue
-				}
-				direct, _ := s.store.LookupFunction(owner, name)
-				if !hasUnoverriddenQuotedCallable(direct, call.rows) {
-					continue
-				}
-				for _, d := range direct {
-					if parser.IsFunctionKind(d.Kind) {
-						if consumerDirectArities == nil {
-							consumerDirectArities = make(map[string]map[int]bool)
-						}
-						if consumerDirectArities[owner] == nil {
-							consumerDirectArities[owner] = make(map[int]bool)
-						}
-						consumerDirectArities[owner][d.Arity] = true
-					}
-				}
-				if !call.private() {
-					consumers = append(consumers, owner)
-				}
-			}
-			if !mayHoldImportSite(text, name) {
-				continue
-			}
-			p := &parsedSource{src: tf.source, tokens: tf.tokens}
-			directives := scopedImports(tf.source, tf.tokens, 0, s)
-			var quotes quoteSpans
-			walkBareCalls(tf.source, tf.tokens, tf.interp, tf.interpSpans, name, true, func(tok parser.Token, arity int) {
-				if arities != nil && arity >= 0 && !arities[arity] || p.inTypespecAt(tok.Start) {
-					return
-				}
-				enclosing := p.moduleAt(tok.Line)
-				scope := s.visibleImportsAt(directives, byOwner[enclosing], tok.Line, tok.Start)
-				call := s.resolveBareCall(path, tf, &quotes, enclosing, &scope, tok.Line-1, tok.Start, name, arity)
-				if call.matchesQuote(module, opts.quoted[0]) {
-					appendNameLocation(&out, seen, NameLocation{FilePath: path, Line: tok.Line, Kind: "call"})
-					if opts.quotedCallers != nil && path == opts.quoted[0].FilePath {
-						if caller, ok := quotes.caller(tf, module, tok); ok && !slices.Contains(opts.quotedCallers[tok.Line], caller) {
-							opts.quotedCallers[tok.Line] = append(opts.quotedCallers[tok.Line], caller)
-						}
-					}
-				}
-			})
 		}
 	}
-	if len(consumers) > 0 {
-		if len(consumerDirectArities) == 0 {
-			qRefs, err := s.store.LookupReferencesInModules(consumers, name)
-			if err != nil {
+	if len(consumers) == 0 {
+		return out, nil
+	}
+	direct, err := s.store.ModuleArities(name, consumers)
+	if err != nil {
+		return nil, err
+	}
+	// A batched reference row has no receiver. Group consumers exposing
+	// the whole family together and batch partial overrides by arity.
+	groups := make(map[int][]string)
+	targets := make(map[string]bool)
+	for _, owner := range consumers {
+		for a := range direct[owner] {
+			delete(exports[owner], a)
+		}
+		if len(exports[owner]) == 0 {
+			continue
+		}
+		targets[owner] = true
+		if len(exports[owner]) == len(arities) {
+			groups[-1] = append(groups[-1], owner)
+		} else {
+			for a := range exports[owner] {
+				groups[a] = append(groups[a], owner)
+			}
+		}
+	}
+	for a, modules := range groups {
+		refs, err := s.quoteConsumerRefs(modules, name, false, aliasFiles)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range refs {
+			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			qRefs = s.filterOverriddenDirectCallRefsInModules(consumers, name, qRefs)
-			if anyModRefs, _ := s.store.LookupReferencesInModules(consumers, ""); len(anyModRefs) > 0 {
-				for _, cm := range consumers {
-					if modRefs, _ := s.store.LookupReferences(cm, ""); len(modRefs) > 0 {
-						qRefs = s.withInjectedAliasReferences(cm, name, modRefs, qRefs)
-					}
-				}
+			if r.Arity >= 0 && (!arities[r.Arity] || a >= 0 && r.Arity != a) || opts.ExcludeStdlib && s.isStdlibPath(r.FilePath) {
+				continue
 			}
-			for _, r := range qRefs {
-				if r.Kind != "call" || opts.ExcludeStdlib && s.isStdlibPath(r.FilePath) || arities != nil && r.Arity >= 0 && !arities[r.Arity] {
-					continue
-				}
+			if r.Kind == "call" {
 				appendNameLocation(&out, seen, NameLocation{FilePath: r.FilePath, Line: r.Line, Kind: "call"})
+			} else if _, bare := parser.ImportFilterForRef(r.Kind); bare || r.Kind == "import_only" {
+				scan(r.FilePath, false)
 			}
-		} else {
-			for _, cm := range consumers {
-				qRefs, err := s.store.LookupReferencesInModules([]string{cm}, name)
-				if err != nil {
-					return nil, err
-				}
-				qRefs = s.filterOverriddenDirectCallRefs(cm, name, qRefs)
-				if modRefs, _ := s.store.LookupReferences(cm, ""); len(modRefs) > 0 {
-					qRefs = s.withInjectedAliasReferences(cm, name, modRefs, qRefs)
-				}
-				overridden := consumerDirectArities[cm]
-				for _, r := range qRefs {
-					if r.Kind != "call" || opts.ExcludeStdlib && s.isStdlibPath(r.FilePath) ||
-						arities != nil && r.Arity >= 0 && !arities[r.Arity] ||
-						overridden != nil && r.Arity >= 0 && overridden[r.Arity] {
-						continue
-					}
-					appendNameLocation(&out, seen, NameLocation{FilePath: r.FilePath, Line: r.Line, Kind: "call"})
-				}
+		}
+	}
+	if len(targets) > 0 {
+		importers := s.usingImporters(entries, targets)
+		refs, err := s.quoteConsumerRefs(importers, name, true, aliasFiles)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range refs {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
+			if r.Kind == parser.RefCallUsing && (r.Arity < 0 || arities[r.Arity]) {
+				scan(r.FilePath, false)
+			}
+		}
+	}
+	// Add keys last: a call on the same line still creates an edge.
+	for _, k := range keys {
+		if exports[k.module][k.arity] {
+			appendNameLocation(&out, seen, NameLocation{FilePath: k.path, Line: k.line, Kind: "import_only"})
 		}
 	}
 	return out, nil

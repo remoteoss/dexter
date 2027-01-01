@@ -2119,9 +2119,8 @@ type ReferenceResult struct {
 	FilePath string
 	Line     int
 	Kind     string
-	Function string // set by LookupReferencesInModules only
-	// Arity is the call's arity, or -1 when it is not known (set by
-	// LookupReferences and LookupReferencesInModules).
+	Function string // set by queries that select multiple names
+	// Arity is the call's arity, or -1 when unknown or not requested.
 	Arity int
 }
 
@@ -2155,7 +2154,7 @@ func (s *Store) LookupReferencesInModules(modules []string, function string) ([]
 		if err != nil {
 			return nil, err
 		}
-		part, err := scanSortedReferences(rows, true)
+		part, err := scanSortedReferences(rows, refFunctionAndArity)
 		if err != nil {
 			return nil, err
 		}
@@ -2203,19 +2202,31 @@ func (s *Store) ModuleArities(function string, modules []string) (map[string]map
 	return out, nil
 }
 
-func scanSortedReferences(rows *sql.Rows, withFunction bool) ([]ReferenceResult, error) {
+type refProjection uint8
+
+const (
+	refSite refProjection = iota
+	refSiteAndArity
+	refFunctionAndArity
+)
+
+func scanSortedReferences(rows *sql.Rows, columns refProjection) ([]ReferenceResult, error) {
 	defer func() { _ = rows.Close() }()
+	// Scan takes pointers that escape. Reuse the destination across the
+	// result set and append the value, not a pointer, for each hit.
+	r := ReferenceResult{Arity: -1}
+	var dest []any
+	switch columns {
+	case refSite:
+		dest = []any{&r.FilePath, &r.Line, &r.Kind}
+	case refSiteAndArity:
+		dest = []any{&r.FilePath, &r.Line, &r.Kind, &r.Arity}
+	case refFunctionAndArity:
+		dest = []any{&r.FilePath, &r.Line, &r.Kind, &r.Function, &r.Arity}
+	}
 	var results []ReferenceResult
 	for rows.Next() {
-		var r ReferenceResult
-		var err error
-		if withFunction {
-			err = rows.Scan(&r.FilePath, &r.Line, &r.Kind, &r.Function, &r.Arity)
-		} else {
-			err = rows.Scan(&r.FilePath, &r.Line, &r.Kind)
-			r.Arity = -1
-		}
-		if err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		results = append(results, r)
@@ -2248,27 +2259,7 @@ func (s *Store) LookupReferences(module, function string) ([]ReferenceResult, er
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-
-	var results []ReferenceResult
-	for rows.Next() {
-		var r ReferenceResult
-		r.Arity = -1
-		if err := rows.Scan(&r.FilePath, &r.Line, &r.Kind); err != nil {
-			return nil, err
-		}
-		results = append(results, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].FilePath != results[j].FilePath {
-			return results[i].FilePath < results[j].FilePath
-		}
-		return results[i].Line < results[j].Line
-	})
-	return results, nil
+	return scanSortedReferences(rows, refSite)
 }
 
 // LookupReferencesWithArity is LookupReferences for the calls of the arities
@@ -2278,37 +2269,25 @@ func (s *Store) LookupReferencesWithArity(module, function string, arities []int
 	if len(arities) == 0 {
 		return s.LookupReferences(module, function)
 	}
-	args := make([]any, 0, len(arities)+2)
-	args = append(args, module, function)
-	for _, a := range arities {
-		args = append(args, a)
+	const query = "SELECT f.path, r.line, r.kind, r.arity FROM refs r JOIN files f ON f.id = r.file_id WHERE r.module = ? AND r.function = ? AND (r.arity = -1 OR r.arity IN (?"
+	var rows *sql.Rows
+	var err error
+	if len(arities) == 1 {
+		// The usual editor lookup needs neither a dynamic query nor an
+		// argument slice for a variable number of placeholders.
+		rows, err = s.db.Query(query+"))", module, function, arities[0])
+	} else {
+		args := make([]any, 0, len(arities)+2)
+		args = append(args, module, function)
+		for _, a := range arities {
+			args = append(args, a)
+		}
+		rows, err = s.db.Query(query+strings.Repeat(",?", len(arities)-1)+"))", args...)
 	}
-	rows, err := s.db.Query(
-		"SELECT f.path, r.line, r.kind, r.arity FROM refs r JOIN files f ON f.id = r.file_id WHERE r.module = ? AND r.function = ? AND (r.arity = -1 OR r.arity IN (?"+strings.Repeat(",?", len(arities)-1)+"))",
-		args...)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-
-	var results []ReferenceResult
-	for rows.Next() {
-		var r ReferenceResult
-		if err := rows.Scan(&r.FilePath, &r.Line, &r.Kind, &r.Arity); err != nil {
-			return nil, err
-		}
-		results = append(results, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].FilePath != results[j].FilePath {
-			return results[i].FilePath < results[j].FilePath
-		}
-		return results[i].Line < results[j].Line
-	})
-	return results, nil
+	return scanSortedReferences(rows, refSiteAndArity)
 }
 
 // ModuleReferenceResult is like ReferenceResult but also carries the module
@@ -2390,7 +2369,7 @@ func (s *Store) LookupShadowedConsumerRefs(injectors, extraFiles []string, short
 	if err != nil {
 		return nil, err
 	}
-	return scanSortedReferences(rows, true)
+	return scanSortedReferences(rows, refFunctionAndArity)
 }
 
 // LookupShadowedConsumerModuleRefs is the module-level counterpart of

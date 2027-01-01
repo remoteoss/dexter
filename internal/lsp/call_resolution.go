@@ -116,17 +116,46 @@ func (s *Server) resolveBareCursor(path string, tf *TokenizedFile, line, col int
 	return call, enclosing
 }
 
+// A bare type belongs to the enclosing module. Neither function imports
+// nor callable heads in __using__ quotes participate in type lookup.
+func (s *Server) typeModule(path string, tf *TokenizedFile, line, col int, qualifier string) string {
+	if qualifier != "" {
+		return s.resolveCursorModule(tf, qualifier, path, line, col, true)
+	}
+	if module := extractEnclosingModuleFromTokens(tf.source, tf.tokens, line); module != "" {
+		return module
+	}
+	if module := s.store.LookupEnclosingModule(path, line+1); module != "" {
+		return module
+	}
+	return tf.FirstDefmodule()
+}
+
+func (s *Server) cursorTypeDefinitions(path string, tf *TokenizedFile, line, col int, qualifier, name string) []store.LookupResult {
+	module := s.typeModule(path, tf, line, col, qualifier)
+	if module == "" {
+		return nil
+	}
+	if qualifier == "" {
+		if tf.typeParameterAt(line, col, name) {
+			return nil
+		}
+		if def, found := tf.findDefinitionInModule(name, module, true); found {
+			return []store.LookupResult{{FilePath: path, Line: def}}
+		}
+	}
+	rows, _ := s.store.LookupFunction(module, name)
+	return filterToTypes(rows)
+}
+
 // Definition and hover prefer the open buffer when it owns the selected
 // head. A quoted declaration instead lives in its injector's source.
-func (c resolvedCall) bufferLine(tf *TokenizedFile, enclosing string, line, col int) (int, bool) {
+func (c resolvedCall) bufferLine(tf *TokenizedFile, enclosing string) (int, bool) {
 	if enclosing == "" {
 		enclosing = tf.FirstDefmodule()
 	}
 	if c.module != enclosing || c.injector != "" {
 		return 0, false
-	}
-	if tf.InTypespecAt(line, col) {
-		return tf.findDefinitionInModule(c.function, c.module, true)
 	}
 	if c.arity >= 0 {
 		return tf.FindFunctionDefinitionArity(c.function, c.module, c.arity)
@@ -156,8 +185,8 @@ func (s *Server) resolveBareCall(path string, tf *TokenizedFile, quotes *quoteSp
 		visible := s.visibleImports(tf, line, offset)
 		scope = &visible
 	}
-	match := scope.lookup(s, k, false)
-	if len(match.rows) > 0 {
+	match := scope.importedCall(s, k)
+	if match.exact() {
 		return match
 	}
 	if len(local) > 0 {
@@ -174,7 +203,7 @@ func (s *Server) resolveBareCall(path string, tf *TokenizedFile, quotes *quoteSp
 	if kernel := scope.lookupKernel(s, name, arity); len(kernel.rows) > 0 {
 		return kernel
 	}
-	// Check compiled exports before the slower transitive source lookup.
+	// An imported module may have exports only in its compiled BEAM.
 	for _, imp := range scope.imports {
 		if !imp.filter.Allows(name, arity) {
 			continue
@@ -185,15 +214,6 @@ func (s *Server) resolveBareCall(path string, tf *TokenizedFile, quotes *quoteSp
 					return resolvedCall{callTarget: callTarget{imp.module, name, arity}}
 				}
 			}
-		}
-	}
-	for _, imp := range scope.imports {
-		if !imp.filter.Allows(name, arity) {
-			continue
-		}
-		injected := s.injectedCall(callTarget{imp.module, name, arity}, true)
-		if hasCallable(injected.rows, arity, &imp.filter) {
-			return injected
 		}
 	}
 	return resolvedCall{callTarget: callTarget{"", name, arity}}
@@ -262,7 +282,7 @@ func (s *Server) lookupUseCalls(calls []UseCall, k callTarget, opts NameLookupOp
 			// generated declarations. Actual calls never take this fallback.
 			applyImportFilters(expansion.imports)
 			match := expansion.activeAt(0).lookup(s, k, opts.FollowDelegates)
-			if len(match.rows) > 0 {
+			if match.exact() {
 				c.rows, c.injector = match.rows, match.declarationModule()
 				return c, 0
 			}

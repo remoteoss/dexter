@@ -42,6 +42,16 @@ go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.11.4
 
 ## Reviewing navigation changes
 
+Check these invariants in addition to the original reproduction:
+
+- **Namespace isolation:** add and remove a same-named function (local, imported or injected) without changing the
+  type sites. Check both sides of `@spec name() :: name()` and ensure a function rename leaves type uses alone.
+- **Hierarchy identity:** expand the item returned by `PrepareCallHierarchy` in both directions. Match its name,
+  URI, declaration line, kind and data including arity and quote origin. A known wrong arity must not prepare
+  a different overload. Include source and generated heads. See `TestCallHierarchySourceIdentity`.
+- **File independence:** run the same modules together and in separate files. Compare actual declaration and call
+  sites in both layouts, including `import` of a module that gets its exports via `use`. See `TestImportBindingQuoteConsumers`.
+
 - Trace one example through indexing, cursor lookup, both call hierarchy directions, references and rename.
   Compare exact modules, names, arities and sites. Equal counts can hide a wrong target.
 - Combine the changed syntax with a second binding of the same name. Reverse the order, check before,

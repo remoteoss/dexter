@@ -113,9 +113,13 @@ replace daemons serving the previous index.
 
 `TestCallHierarchyMatchesElixir` and `TestCallHierarchyBindingMatrix` compile fixtures with an Elixir tracer and compare each hierarchy direction independently by caller, target, arity and line. The matrix changes import order, filters, aliases, nested uses and lexical scopes, with providers indexed separately. A missing edge in both directions is still a failure. `checkNavigation` checks the editor's answers from each occurrence, including hover, references, the full rename, prepared hierarchy items and, for calls with arguments, signatures and completions.
 
-`go run ./cmd/navperf <base-ref>` runs the same benchmarks on a local revision and the working tree without switching branches. It checks targets and edits at two input sizes. CI compares allocations and their growth with the PR target; elapsed times are diagnostic, not a pass/fail threshold. Use `go run ./cmd/navperf -json HEAD` for machine-readable medians and regressions against the current commit.
+`go run ./cmd/navperf <base-ref>` runs the same benchmarks on a local revision and the working tree without switching branches. It checks targets and edits at two input sizes. CI compares the prospective PR merge against its base, gating allocation counts, memory and allocation growth. Timings are diagnostic. Use `go run ./cmd/navperf -json HEAD` for machine-readable medians and regressions against the current commit.
 
 ## Core resolution flow
+
+Type expressions have their own namespace. In `@spec status() :: status()`, the head describes the local function, while the return type refers to the enclosing module's type. An import or an injected function cannot supply that type. Function rename excludes type positions, and call hierarchy excludes typespecs. The hierarchy requires an exact match for a known arity, including for generated exports. A different overload can still be useful for hover while typing.
+
+When a caller imports a module that exports a quoted function, both a qualified and a bare call can refer to the same quoted declaration. References check the importing file's bindings, including exclusions and direct overrides, whether or not that file also contains the `use`.
 
 `resolvedCall` pairs the caller's module, function and arity with the selected declaration rows (including visibility) and the module that supplied a `quote`, if any. `selectMember` prefers an exact injected declaration over a direct declaration of a different arity. A different arity can still help with incomplete editor input but must not create a hierarchy edge. `resolveBareCall` uses this search order:
 

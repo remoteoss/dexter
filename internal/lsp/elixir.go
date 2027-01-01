@@ -164,8 +164,8 @@ func (tf *TokenizedFile) localDefinition(functionName, module string, arity int)
 // findDefinitionInModule returns the line of the first matching definition in
 // module (or any module when module is empty), skipping quote blocks whose
 // declarations belong to macro consumers rather than the defining module.
-func (tf *TokenizedFile) findDefinitionInModule(functionName, module string, preferType bool) (int, bool) {
-	funcLine, typeLine := 0, 0
+func (tf *TokenizedFile) findDefinitionInModule(functionName, module string, typeOnly bool) (int, bool) {
+	typeLine := 0
 	owners := newModuleWalker(tf.source, tf.tokens)
 
 	for i := 0; i < tf.n; i++ {
@@ -178,16 +178,12 @@ func (tf *TokenizedFile) findDefinitionInModule(functionName, module string, pre
 		switch tok.Kind {
 		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
 			parser.TokDefguard, parser.TokDefguardp, parser.TokDefdelegate:
-			if funcLine != 0 {
+			if typeOnly {
 				continue
 			}
 			name, _, ok := parser.StaticDeclarationName(tf.source, tf.tokens, tf.n, i)
-			if !ok || name != functionName || module != "" && owners.atLine(tok.Line) != module {
-				continue
-			}
-			funcLine = tok.Line
-			if !preferType {
-				return funcLine, true
+			if ok && name == functionName && (module == "" || owners.atLine(tok.Line) == module) {
+				return tok.Line, true
 			}
 
 		case parser.TokAttrType:
@@ -199,19 +195,12 @@ func (tf *TokenizedFile) findDefinitionInModule(functionName, module string, pre
 				continue
 			}
 			typeLine = tok.Line
-			if preferType {
+			if typeOnly {
 				return typeLine, true
 			}
 		}
 	}
-
-	if funcLine != 0 {
-		return funcLine, true
-	}
-	if typeLine != 0 {
-		return typeLine, true
-	}
-	return 0, false
+	return typeLine, typeLine != 0
 }
 
 // InTypespec reports whether the given 0-based line sits inside a @type,
@@ -244,6 +233,63 @@ func (tf *TokenizedFile) InTypespecAt(line, col int) bool {
 	if offset < 0 {
 		return tf.InTypespec(line)
 	}
+	return tf.typespecAt(line, offset) >= 0
+}
+
+// Only the head name of a spec or callback denotes a callable. A type
+// declaration, the arguments and the return type use the type namespace.
+func (tf *TokenizedFile) typeNameAt(line, col int) bool {
+	offset := parser.LineColToOffset(tf.lineStarts, line, col)
+	attr := tf.typespecAt(line, offset)
+	if attr < 0 {
+		return false
+	}
+	if tf.tokens[attr].Kind == parser.TokAttrType {
+		return true
+	}
+	_, head, ok := parser.StaticDeclarationName(tf.source, tf.tokens, tf.n, attr)
+	return !ok || offset < tf.tokens[head].Start || offset > tf.tokens[head].End
+}
+
+// A parameter such as the t in @type wrapper(t) :: t is a variable,
+// not a type declaration. Only the variable path may rename it.
+func (tf *TokenizedFile) typeParameterAt(line, col int, name string) bool {
+	offset := parser.LineColToOffset(tf.lineStarts, line, col)
+	attr := tf.typespecAt(line, offset)
+	if attr < 0 {
+		return false
+	}
+	_, head, ok := parser.StaticDeclarationName(tf.source, tf.tokens, tf.n, attr)
+	if !ok || offset <= tf.tokens[head].End {
+		return false
+	}
+	pos := parser.TokenAtOffset(tf.tokens, offset)
+	if pos < 0 || tf.tokens[pos].Kind != parser.TokIdent {
+		pos = parser.TokenAtOffset(tf.tokens, offset-1)
+	}
+	if pos < 0 || pos+1 < tf.n && tf.tokens[pos+1].Kind == parser.TokOpenParen {
+		return false
+	}
+	end := parser.ScanTypespecEnd(tf.source, tf.tokens, tf.n, attr)
+	w := parser.NewTokenWalker(tf.source, tf.tokens[:end])
+	w.AdvanceTo(head + 1)
+	inParams, inWhen := tf.tokens[attr].Kind == parser.TokAttrType, false
+	for ; w.More(); w.Advance() {
+		switch w.CurrentKind() {
+		case parser.TokDoubleColon:
+			inParams = false
+		case parser.TokWhen:
+			inWhen = true
+		case parser.TokIdent:
+			if (inParams || inWhen && w.PeekKind(1) == parser.TokColon) && w.CurrentText() == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (tf *TokenizedFile) typespecAt(line, offset int) int {
 	targetLine1 := line + 1
 	for i := 0; i < tf.n; i++ {
 		tok := tf.tokens[i]
@@ -258,14 +304,14 @@ func (tf *TokenizedFile) InTypespecAt(line, col int) bool {
 				endByte = tf.tokens[end].Start
 			}
 			if offset >= tok.Start && offset < endByte {
-				return true
+				return i
 			}
 			if end > i {
 				i = end - 1
 			}
 		}
 	}
-	return false
+	return -1
 }
 
 // ExtractAliasesInScope parses alias declarations visible at the given 0-based line.
@@ -1130,7 +1176,9 @@ func findBufferFunctionsFromTokens(source []byte, tokens []parser.Token, module 
 			if pj < n && tokens[pj].Kind == parser.TokOpenParen {
 				arity, _, _, _ = parser.CollectParams(source, tokens, n, pj)
 			}
-			key := name + "/" + strconv.Itoa(arity)
+			// A type and a callable can share both name and arity.
+			// Completion chooses between them at the cursor, not here.
+			key := "@" + name + "/" + strconv.Itoa(arity)
 			if seen[key] {
 				continue
 			}
@@ -1576,8 +1624,11 @@ func (s *Server) moduleLevelUses(tf *TokenizedFile) []UseCall {
 	if tf == nil || !bytes.Contains(tf.source, []byte("use")) {
 		return nil
 	}
-	directives := scopedImports(tf.source, tf.tokens, 0, s)
-	if len(directives) == 0 {
+	return moduleLevelUsesFrom(tf, scopedImports(tf.source, tf.tokens, 0, s))
+}
+
+func moduleLevelUsesFrom(tf *TokenizedFile, directives []scopedImport) []UseCall {
+	if !slices.ContainsFunc(directives, func(d scopedImport) bool { return d.use != nil }) {
 		return nil
 	}
 	owners := newModuleWalker(tf.source, tf.tokens)

@@ -145,9 +145,9 @@ func (r *CallerResolver) sharedTarget(k callTarget) *sharedCallTarget {
 		if len(r.quoted) > 0 {
 			q := r.quoted[0]
 			defs := r.s.quotedDeclaration(k.module, k.function, q.FilePath, q.Line, -1)
-			t.family, _ = declarationArities(defs, k.function, k.arity)
+			t.family = declarationArities(defs, k.function, k.arity)
 		} else {
-			t.family, _ = r.s.aritySet(k.module, k.function, k.arity)
+			t.family = r.s.aritySet(k.module, k.function, k.arity)
 		}
 	}
 	if r.s.followDelegates && len(r.quoted) == 0 {
@@ -499,7 +499,7 @@ func (s *Server) calleesFrom(module, function string, arity int, defs []store.Lo
 	files := make(map[string]*fileInfo)
 	var family map[int]bool
 	if arity >= 0 && len(defs) > 1 {
-		family, _ = declarationArities(defs, function, arity)
+		family = declarationArities(defs, function, arity)
 	}
 	accepts := func(a int) bool { return arity < 0 || a == arity || family[a] }
 	seenClause := make(map[string]bool)

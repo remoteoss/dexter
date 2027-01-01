@@ -27,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          # Compare GitHub's prospective merge with its base, not a stale PR head.
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@v6
