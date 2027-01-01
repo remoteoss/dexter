@@ -419,6 +419,7 @@ end
 	indexFile(t, server.store, server.projectRoot, "lib/shared_lib/resource.ex", `defmodule SharedLib.Resource do
   use SharedLib.Generator
 
+  @type generated_action(value) :: value
   def source_action(value), do: value
 end
 `)
@@ -437,6 +438,11 @@ end
 	for _, label := range []string{"generated_action/1", "generated_action/2", "generated_macro/1"} {
 		if !hasCompletionItem(items, label) {
 			t.Errorf("expected %s from consumer BEAM, got %#v", label, items)
+		}
+	}
+	for _, item := range items {
+		if item.Label == "generated_action/1" && item.Kind != protocol.CompletionItemKindFunction {
+			t.Errorf("source type hid a compiled export: %+v", item)
 		}
 	}
 	// @doc false controls documentation, not visibility. Oban marks its generated

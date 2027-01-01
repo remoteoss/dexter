@@ -367,7 +367,9 @@ func (s *Server) loadCompiledFunctionDelta(module, beamPath string) ([]beam.Func
 	}
 	seen := make(map[string]bool, len(indexed))
 	for _, function := range indexed {
-		seen[funcKey(function.Name, function.Arity)] = true
+		if !function.IsType {
+			seen[funcKey(function.Name, function.Arity)] = true
+		}
 	}
 
 	missing := make([]beam.Function, 0, len(exports))

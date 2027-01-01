@@ -59,7 +59,9 @@ func (s *Server) ModuleMembers(module string) []ModuleMember {
 	// The complete list: ListModuleFunctions stops at 100 rows.
 	if own, err := s.store.ModuleFunctionKeys(module); err == nil {
 		for _, f := range own {
-			defined[funcKey(f.Name, f.Arity)] = true
+			if !f.IsType {
+				defined[funcKey(f.Name, f.Arity)] = true
+			}
 		}
 	}
 	var out []ModuleMember

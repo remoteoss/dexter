@@ -3293,16 +3293,11 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 		if resolved == "" {
 			return nil, nil
 		}
-		results, err := s.store.ListModuleFunctions(resolved, true)
+		results, err := s.store.CompleteModuleMembers(resolved, funcPrefix, typeOnly)
 		if err != nil {
 			return nil, nil
 		}
-		seen := make(map[string]bool, len(results))
-		for _, r := range results {
-			if typeOnly && !typeKinds[r.Kind] || !strings.HasPrefix(r.Function, funcPrefix) {
-				continue
-			}
-			seen[funcKey(r.Function, r.Arity)] = true
+		addMember := func(r store.CompletionResult) {
 			item := protocol.CompletionItem{
 				Label:  r.Function,
 				Kind:   kindToCompletionItemKind(r.Kind),
@@ -3317,13 +3312,30 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 		}
 
 		if typeOnly {
-			return completionList(items), nil
-		}
-		s.addGeneratedFunctionCompletions(resolved, "", funcPrefix, seen, &items, inPipe, s.snippetSupport)
-		// What `use` injects, from source, when no current compiled module
-		// lists it: before the first compile, or after an edit since.
-		if !s.hasCurrentBeam(resolved) {
-			s.addInjectedFunctionCompletions(resolved, funcPrefix, seen, &items, inPipe)
+			for _, r := range results {
+				addMember(r)
+			}
+		} else {
+			seen := make(map[string]bool, len(results))
+			fallbackTypes := results[:0]
+			for _, r := range results {
+				if typeKinds[r.Kind] {
+					fallbackTypes = append(fallbackTypes, r)
+					continue
+				}
+				seen[funcKey(r.Function, r.Arity)] = true
+				addMember(r)
+			}
+			s.addGeneratedFunctionCompletions(resolved, "", funcPrefix, seen, &items, inPipe, s.snippetSupport)
+			if !s.hasCurrentBeam(resolved) {
+				s.addInjectedFunctionCompletions(resolved, funcPrefix, seen, &items, inPipe)
+			}
+			// As for a bare name, prefer any visible callable over a type.
+			for _, r := range fallbackTypes {
+				if !seen[funcKey(r.Function, r.Arity)] {
+					addMember(r)
+				}
+			}
 		}
 
 		if afterDot {
@@ -5026,7 +5038,7 @@ func (q quotedDefs) addCompletions(funcPrefix string, seen map[string]bool, item
 }
 
 func (s *Server) addImportCompletions(mod string, filter parser.ImportOptions, funcPrefix string, seen map[string]bool, items *[]protocol.CompletionItem, inPipe, useSnippets bool) {
-	results, err := s.store.ListModuleFunctions(mod, true)
+	results, err := s.store.CompleteModuleMembers(mod, funcPrefix, false)
 	if err != nil {
 		return
 	}
@@ -5035,7 +5047,7 @@ func (s *Server) addImportCompletions(mod string, filter parser.ImportOptions, f
 			continue
 		}
 		key := funcKey(r.Function, r.Arity)
-		if strings.HasPrefix(r.Function, funcPrefix) && !seen[key] {
+		if !seen[key] {
 			if useSnippets && elixirFormSnippets[r.Function] != "" {
 				continue
 			}

@@ -3,6 +3,7 @@ package lsp
 import (
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -153,6 +154,124 @@ func checkStatusCompletion(t *testing.T, s *Server, doc string, l, c uint32, wan
 	}
 	if !slices.Equal(kinds, []protocol.CompletionItemKind{want}) {
 		t.Errorf("status/0 completions at %d:%d: got %v, want %v", l+1, c, kinds, want)
+	}
+}
+
+func TestNavigationQualifiedCompletionNamespaces(t *testing.T) {
+	const fn = "  def status(), do: :ok\n"
+	const typ = "  @type status() :: :ok\n"
+	for _, tc := range []struct {
+		name, declarations string
+		defLine, typeLine  int
+	}{
+		{"function_first", fn + typ, 2, 3},
+		{"type_first", typ + fn, 3, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tools := bbFile{"lib/tools.ex", "defmodule SharedLib.Tools do\n" + tc.declarations + `  @opaque ticket() :: reference()
+  @typep hidden() :: :private
+  def work(), do: :ok
+end
+defmodule SharedLib.Tools.Child do
+  @type t() :: :child
+end
+`}
+			s, cleanup := bbServer(t, tools)
+			defer cleanup()
+			for _, p := range []struct {
+				line string
+				kind protocol.CompletionItemKind
+				decl int
+			}{
+				{"@spec a() :: SharedLib.Tools.stat", protocol.CompletionItemKindTypeParameter, tc.typeLine},
+				{"@spec b() :: SharedLib.Tools.", protocol.CompletionItemKindTypeParameter, tc.typeLine},
+				{"@type result :: Tools.", protocol.CompletionItemKindTypeParameter, tc.typeLine},
+				{"def a(), do: SharedLib.Tools.stat", protocol.CompletionItemKindFunction, tc.defLine},
+				{"def b(), do: Tools.", protocol.CompletionItemKindFunction, tc.defLine},
+			} {
+				t.Run(p.line, func(t *testing.T) {
+					const doc = "file:///caller.ex"
+					s.docs.Set(doc, "defmodule MyApp.Caller do\n  alias SharedLib.Tools\n"+p.line+"\nend\n")
+					items := completionAt(t, s, doc, 2, uint32(len(p.line)))
+					var status, child int
+					for _, item := range items {
+						switch item.Label {
+						case "status/0":
+							status++
+							data, _ := item.Data.(map[string]any)
+							if item.Kind != p.kind || data["line"] != p.decl || data["filePath"] != filepath.Join(s.projectRoot, tools.rel) {
+								t.Errorf("status: got %+v, want %v at tools.ex:%d", item, p.kind, p.decl)
+							}
+						case "Child":
+							child++
+							if item.Kind != protocol.CompletionItemKindModule || item.Detail != "SharedLib.Tools.Child" {
+								t.Errorf("wrong child module: %+v", item)
+							}
+						}
+					}
+					if status != 1 || hasCompletionItem(items, "hidden") {
+						t.Errorf("want one status and no private type: %+v", items)
+					}
+					if strings.HasSuffix(p.line, ".") {
+						if child != 1 || !hasCompletionItem(items, "ticket") || hasCompletionItem(items, "work") != (p.kind == protocol.CompletionItemKindFunction) {
+							t.Errorf("wrong module, type or function suggestions after dot: %+v", items)
+						}
+					} else if child != 0 || len(items) != 1 {
+						t.Errorf("prefix should match only status: %+v", items)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestNavigationQualifiedCompletionLimit(t *testing.T) {
+	// The ordinary completion limit must not let unrelated functions
+	// push a type out of the results before the namespace is selected.
+	var src strings.Builder
+	src.WriteString("defmodule SharedLib.Tools do\n")
+	for i := range 101 {
+		src.WriteString("  def f" + strconv.Itoa(i) + "(), do: :ok\n")
+	}
+	src.WriteString("  @type status() :: :ok\n  def status(), do: :ok\nend\n")
+	s, cleanup := bbServer(t, bbFile{"lib/tools.ex", src.String()})
+	defer cleanup()
+	const doc = "file:///caller.ex"
+	for line, kind := range map[string]protocol.CompletionItemKind{
+		"@spec result() :: SharedLib.Tools.stat": protocol.CompletionItemKindTypeParameter,
+		"SharedLib.Tools.stat":                   protocol.CompletionItemKindFunction,
+	} {
+		s.docs.Set(doc, line)
+		checkStatusCompletion(t, s, doc, 0, uint32(strings.Index(line, "stat")), kind)
+	}
+}
+
+func TestNavigationQualifiedCompletionInjected(t *testing.T) {
+	base := bbFile{"lib/base.ex", `defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      def status(), do: :ok
+    end
+  end
+end
+`}
+	worker := bbFile{"lib/worker.ex", `defmodule MyApp.Worker do
+  use SharedLib.Base
+  @type status() :: :ok
+end
+`}
+	s, cleanup := bbServer(t, base, worker)
+	defer cleanup()
+	if members := s.ModuleMembers("MyApp.Worker"); len(members) != 1 || members[0].Name != "status" || members[0].Arity != 0 || members[0].Kind != "def" {
+		t.Errorf("source type hid an injected member: %+v", members)
+	}
+	const doc = "file:///caller.ex"
+	for line, kind := range map[string]protocol.CompletionItemKind{
+		"@spec result() :: MyApp.Worker.stat": protocol.CompletionItemKindTypeParameter,
+		"MyApp.Worker.stat":                   protocol.CompletionItemKindFunction,
+	} {
+		s.docs.Set(doc, line)
+		checkStatusCompletion(t, s, doc, 0, uint32(strings.Index(line, "stat")), kind)
 	}
 }
 

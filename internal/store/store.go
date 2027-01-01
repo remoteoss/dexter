@@ -1587,22 +1587,48 @@ func (s *Store) SearchSubmoduleSegments(parentModule string, segmentPrefix strin
 	return segments, rows.Err()
 }
 
-func (s *Store) ListModuleFunctions(module string, publicOnly bool) ([]CompletionResult, error) {
-	query := "SELECT d.module, d.function, d.arity, d.kind, f.path, d.line, d.params FROM definitions d JOIN files f ON f.id = d.file_id WHERE d.module = ? AND d.function != '' AND d.kind NOT IN ('callback', 'macrocallback')"
-	if publicOnly {
-		query += " AND kind IN ('def', 'defmacro', 'defguard', 'defdelegate', 'defstruct', 'defexception', 'type', 'opaque')"
-	}
-	query += " GROUP BY function, arity ORDER BY function, arity LIMIT 100"
+// Collapse clauses within a namespace, never a type and a callable. Keep
+// GROUP BY and ORDER BY identical so SQLite can use one sort for both.
+const (
+	moduleMembersQuery = "SELECT d.module, d.function, d.arity, d.kind, f.path, d.line, d.params FROM definitions d JOIN files f ON f.id = d.file_id WHERE d.module = ? AND d.function != ''"
+	publicMemberKinds  = " IN ('def', 'defmacro', 'defguard', 'defdelegate', 'defstruct', 'defexception', 'type', 'opaque')"
+	typeMemberKinds    = " IN ('type', 'typep', 'opaque')"
+	memberGroup        = "d.function, d.arity, d.kind" + typeMemberKinds
+	memberLimit        = " GROUP BY " + memberGroup + " ORDER BY " + memberGroup + " LIMIT 100"
+)
 
-	rows, err := s.db.Query(query, module)
+func (s *Store) ListModuleFunctions(module string, publicOnly bool) ([]CompletionResult, error) {
+	if publicOnly {
+		return s.CompleteModuleMembers(module, "", false)
+	}
+	return s.queryModuleMembers(moduleMembersQuery+" AND d.kind NOT IN ('callback', 'macrocallback')"+memberLimit, module)
+}
+
+// CompleteModuleMembers applies the prefix and namespace before the limit.
+// Ordinary code can also offer a type when no callable has that signature.
+func (s *Store) CompleteModuleMembers(module, prefix string, typesOnly bool) ([]CompletionResult, error) {
+	query := moduleMembersQuery + " AND d.kind" + publicMemberKinds
+	if typesOnly {
+		query = moduleMembersQuery + " AND d.kind IN ('type', 'opaque')"
+	}
+	if prefix == "" {
+		return s.queryModuleMembers(query+memberLimit, module)
+	}
+	// BINARY collation: 0xff sorts after every valid UTF-8 suffix. Unlike
+	// LIKE this is case sensitive and treats underscores literally.
+	return s.queryModuleMembers(query+" AND d.function >= ? AND d.function < ?"+memberLimit, module, prefix, prefix+"\xff")
+}
+
+func (s *Store) queryModuleMembers(query string, args ...any) ([]CompletionResult, error) {
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
 	var results []CompletionResult
+	var r CompletionResult
 	for rows.Next() {
-		var r CompletionResult
 		if err := rows.Scan(&r.Module, &r.Function, &r.Arity, &r.Kind, &r.FilePath, &r.Line, &r.Params); err != nil {
 			return nil, err
 		}
@@ -1659,10 +1685,11 @@ func (s *Store) Stats() (IndexStats, error) {
 	return st, nil
 }
 
-// FunctionKey identifies a function by name and arity.
+// FunctionKey distinguishes a source type from a callable of the same arity.
 type FunctionKey struct {
-	Name  string
-	Arity int
+	Name   string
+	Arity  int
+	IsType bool
 }
 
 // ModuleFunctionKeys returns every public function, macro, guard, delegate and
@@ -1675,12 +1702,10 @@ type FunctionKey struct {
 // derived from that is wrong. The predicate matches ListModuleFunctions with
 // publicOnly so the two agree on what counts as public.
 //
-// Only the two columns needed are selected and no join is performed, so despite
-// being unbounded this is cheaper than the completion query. It is covered by
-// idx_definitions_module_function.
+// Only the key is selected; no file join or parameter lookup is needed.
 func (s *Store) ModuleFunctionKeys(module string) ([]FunctionKey, error) {
 	rows, err := s.db.Query(
-		"SELECT DISTINCT function, arity FROM definitions WHERE module = ? AND function != '' AND kind IN ('def', 'defmacro', 'defguard', 'defdelegate', 'defstruct', 'defexception', 'type', 'opaque')",
+		"SELECT DISTINCT function, arity, kind"+typeMemberKinds+" FROM definitions WHERE module = ? AND function != '' AND kind"+publicMemberKinds,
 		module,
 	)
 	if err != nil {
@@ -1689,9 +1714,9 @@ func (s *Store) ModuleFunctionKeys(module string) ([]FunctionKey, error) {
 	defer func() { _ = rows.Close() }()
 
 	var keys []FunctionKey
+	var key FunctionKey
 	for rows.Next() {
-		var key FunctionKey
-		if err := rows.Scan(&key.Name, &key.Arity); err != nil {
+		if err := rows.Scan(&key.Name, &key.Arity, &key.IsType); err != nil {
 			return nil, err
 		}
 		keys = append(keys, key)
