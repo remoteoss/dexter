@@ -1,9 +1,11 @@
 package workspace
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -176,13 +178,24 @@ func TestIgnoredWatchPath(t *testing.T) {
 		filepath.Join(root, "deps", "library", "lib", "module.ex"),
 		filepath.Join(root, "assets", "node_modules", "package", "index.js"),
 		filepath.Join(root, ".dexter", "index.db"),
+		filepath.Join(root, ".devenv", "state", "clickhouse", "store", "part"),
+		filepath.Join(root, "apps", "my_app", ".devenv", "state"),
+		filepath.Join(root, ".direnv", "flake-profile"),
+		filepath.Join(root, ".elixir_ls", "build"),
+		filepath.Join(root, ".lexical", "build"),
+		filepath.Join(root, ".expert", "build"),
 	} {
 		if !ignoredWatchPath(root, path) {
 			t.Errorf("ignoredWatchPath(%q) = false", path)
 		}
 	}
-	if path := filepath.Join(root, "apps", "my_app", "lib", "module.ex"); ignoredWatchPath(root, path) {
-		t.Errorf("ignoredWatchPath(%q) = true", path)
+	for _, path := range []string{
+		filepath.Join(root, "apps", "my_app", "lib", "module.ex"),
+		filepath.Join(root, "lib", "devenv", "helper.ex"),
+	} {
+		if ignoredWatchPath(root, path) {
+			t.Errorf("ignoredWatchPath(%q) = true", path)
+		}
 	}
 }
 
@@ -834,4 +847,311 @@ func TestWatcherIndexesReadableDirectoryItCouldNotWatch(t *testing.T) {
 	if len(coverage) != 0 {
 		t.Errorf("coverage edges %v while already degraded, want none", coverage)
 	}
+}
+
+func TestWatcherSkipsToolDirectories(t *testing.T) {
+	root := t.TempDir()
+	keepDir := filepath.Join(root, "lib", "devenv")
+	if err := os.MkdirAll(keepDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	skippedNames := []string{".devenv", ".direnv", ".elixir_ls", ".lexical", ".expert", ".dexter"}
+	for _, name := range skippedNames {
+		sub := filepath.Join(root, name, "state", "nested")
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "mod.ex"), []byte("defmodule Skipped do\nend\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	stub := &watchAddStub{failing: map[string]bool{}}
+	w, changed, _ := newRecordingWatcher(root, stub)
+	w.watchTree(root)
+
+	got := stub.paths()
+	slices.Sort(got)
+	want := []string{root, filepath.Join(root, "lib"), keepDir}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("watched = %v, want %v", got, want)
+	}
+
+	// Creating a skipped tool directory later must neither watch nor index it.
+	stub.resetCalls()
+	for _, name := range skippedNames {
+		dir := filepath.Join(root, name)
+		w.handle(fsnotify.Event{Name: dir, Op: fsnotify.Create})
+		w.handle(fsnotify.Event{Name: dir, Op: fsnotify.Remove})
+	}
+	if got := stub.paths(); len(got) != 0 {
+		t.Errorf("watched skipped tool dirs on Create: %v", got)
+	}
+	if len(*changed) != 0 {
+		t.Errorf("reported paths from skipped tool dirs: %v", *changed)
+	}
+}
+
+// A transient directory that disappears while the watcher walks or adds it
+// must not mark the watcher degraded, trigger coverage transitions, or log
+// watch-limit warnings. Real errors (e.g. ENOSPC, EMFILE) must still degrade
+// coverage and recover on retry.
+func TestWatcherIgnoresVanishedDirectories(t *testing.T) {
+	t.Run("root vanishes before add", func(t *testing.T) {
+		var logs bytes.Buffer
+		origLog := log.Writer()
+		log.SetOutput(&logs)
+		defer log.SetOutput(origLog)
+
+		root := t.TempDir()
+		transient := filepath.Join(root, "tmp_dir")
+		if err := os.Mkdir(transient, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var coverage []bool
+		w, changed, _ := newRecordingWatcher(root, &watchAddStub{})
+		w.onCoverageChange = func(degraded bool) { coverage = append(coverage, degraded) }
+		w.add = func(path string) error {
+			if path == transient {
+				_ = os.RemoveAll(transient)
+				return &os.PathError{Op: "open", Path: path, Err: syscall.ENOENT}
+			}
+			return nil
+		}
+
+		w.handle(fsnotify.Event{Name: transient, Op: fsnotify.Create})
+		if w.Degraded() {
+			t.Errorf("watcher degraded after vanished dir: failed=%v", w.failedDirectories())
+		}
+		if len(coverage) != 0 {
+			t.Errorf("coverage transitions = %v, want none", coverage)
+		}
+		if len(*changed) != 0 {
+			t.Errorf("reported %v for vanished dir", *changed)
+		}
+		if strings.Contains(logs.String(), "Warning:") {
+			t.Errorf("unexpected warning logs for vanished dir:\n%s", logs.String())
+		}
+	})
+
+	t.Run("child vanishes before add while sibling survives", func(t *testing.T) {
+		var logs bytes.Buffer
+		origLog := log.Writer()
+		log.SetOutput(&logs)
+		defer log.SetOutput(origLog)
+
+		root := t.TempDir()
+		parent := filepath.Join(root, "batch")
+		vanished := filepath.Join(parent, "a_gone")
+		kept := filepath.Join(parent, "b_kept")
+		for _, d := range []string{vanished, kept} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		keptFile := filepath.Join(kept, "kept.ex")
+		if err := os.WriteFile(keptFile, []byte("defmodule Kept do\nend\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var watched []string
+		var transitions []bool
+		w, changed, _ := newRecordingWatcher(root, &watchAddStub{})
+		w.onCoverageChange = func(degraded bool) { transitions = append(transitions, degraded) }
+		w.add = func(path string) error {
+			if path == vanished {
+				_ = os.RemoveAll(vanished)
+				return &os.PathError{Op: "open", Path: path, Err: syscall.ENOENT}
+			}
+			watched = append(watched, path)
+			return nil
+		}
+
+		w.handle(fsnotify.Event{Name: parent, Op: fsnotify.Create})
+		if w.Degraded() {
+			t.Errorf("watcher degraded after vanished child: failed=%v", w.failedDirectories())
+		}
+		if len(transitions) != 0 {
+			t.Errorf("coverage transitions = %v, want none", transitions)
+		}
+		if !slices.Contains(watched, parent) || !slices.Contains(watched, kept) {
+			t.Errorf("watched = %v, want parent %s and surviving sibling %s", watched, parent, kept)
+		}
+		if !slices.Contains(*changed, keptFile) {
+			t.Errorf("changed = %v, want surviving file %s", *changed, keptFile)
+		}
+		if strings.Contains(logs.String(), "Warning:") {
+			t.Errorf("unexpected warning logs:\n%s", logs.String())
+		}
+	})
+
+	t.Run("root vanishes or becomes file before readDir", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"ENOENT", syscall.ENOENT},
+			{"ENOTDIR", syscall.ENOTDIR},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var logs bytes.Buffer
+				origLog := log.Writer()
+				log.SetOutput(&logs)
+				defer log.SetOutput(origLog)
+
+				root := t.TempDir()
+				transient := filepath.Join(root, "tmp_dir")
+				if err := os.Mkdir(transient, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				var transitions []bool
+				w, changed, removed := newRecordingWatcher(root, &watchAddStub{})
+				w.onCoverageChange = func(degraded bool) { transitions = append(transitions, degraded) }
+				w.readDir = func(path string) ([]fs.DirEntry, error) {
+					if path == transient {
+						_ = os.RemoveAll(transient)
+						return nil, &os.PathError{Op: "open", Path: path, Err: tc.err}
+					}
+					return parser.ReadDirUnsorted(path)
+				}
+
+				w.handle(fsnotify.Event{Name: transient, Op: fsnotify.Create})
+				if w.Degraded() {
+					t.Errorf("watcher degraded after %s on readDir: failed=%v", tc.name, w.failedDirectories())
+				}
+				if len(transitions) != 0 {
+					t.Errorf("coverage transitions = %v, want none", transitions)
+				}
+				if len(*changed) != 0 {
+					t.Errorf("reported %v after %s on readDir", *changed, tc.name)
+				}
+				if tc.err == syscall.ENOTDIR && !slices.Contains(*removed, transient) {
+					t.Errorf("removed = %v, want stale file watch %s removed on ENOTDIR", *removed, transient)
+				}
+				if strings.Contains(logs.String(), "Warning:") {
+					t.Errorf("unexpected warning logs:\n%s", logs.String())
+				}
+			})
+		}
+	})
+
+	t.Run("kqueue child ENOENT while directory still exists retries add", func(t *testing.T) {
+		var logs bytes.Buffer
+		origLog := log.Writer()
+		log.SetOutput(&logs)
+		defer log.SetOutput(origLog)
+
+		root := t.TempDir()
+		dir := filepath.Join(root, "live_dir")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var attempts int
+		var transitions []bool
+		w, _, _ := newRecordingWatcher(root, &watchAddStub{})
+		w.onCoverageChange = func(degraded bool) { transitions = append(transitions, degraded) }
+		w.add = func(path string) error {
+			if path == dir {
+				attempts++
+				if attempts == 1 {
+					return fmt.Errorf("%q: %w", filepath.Join(dir, "gone_child"), os.ErrNotExist)
+				}
+			}
+			return nil
+		}
+
+		w.handle(fsnotify.Event{Name: dir, Op: fsnotify.Create})
+		if attempts != 2 {
+			t.Errorf("add attempts = %d, want 2 (retry while dir still exists)", attempts)
+		}
+		if w.Degraded() {
+			t.Errorf("watcher degraded after transient kqueue child ENOENT: failed=%v", w.failedDirectories())
+		}
+		if len(transitions) != 0 {
+			t.Errorf("coverage transitions = %v, want none", transitions)
+		}
+		if strings.Contains(logs.String(), "Warning:") {
+			t.Errorf("unexpected warning logs:\n%s", logs.String())
+		}
+	})
+
+	t.Run("real watch error still degrades and recovers", func(t *testing.T) {
+		root := t.TempDir()
+		dir := filepath.Join(root, "limited")
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		failing := true
+		var transitions []bool
+		w, _, _ := newRecordingWatcher(root, &watchAddStub{})
+		w.onCoverageChange = func(degraded bool) { transitions = append(transitions, degraded) }
+		w.add = func(path string) error {
+			if failing && path == dir {
+				return syscall.ENOSPC
+			}
+			return nil
+		}
+
+		w.handle(fsnotify.Event{Name: dir, Op: fsnotify.Create})
+		if !w.Degraded() || !slices.Equal(w.failedDirectories(), []string{dir}) {
+			t.Fatalf("failed = %v, want [%s]", w.failedDirectories(), dir)
+		}
+		if !slices.Equal(transitions, []bool{true}) {
+			t.Fatalf("coverage transitions = %v, want [true]", transitions)
+		}
+
+		failing = false
+		w.retryFailed()
+		if w.Degraded() || !slices.Equal(transitions, []bool{true, false}) {
+			t.Fatalf("after recovery: degraded=%v transitions=%v", w.Degraded(), transitions)
+		}
+	})
+
+	t.Run("real fsnotify survives transient directory churn", func(t *testing.T) {
+		root := t.TempDir()
+		workDir := filepath.Join(root, "tmp_churn")
+		devenvDir := filepath.Join(root, ".devenv", "state", "clickhouse")
+		for _, d := range []string{workDir, devenvDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var mu sync.Mutex
+		var transitions []bool
+		backend, err := startFSNotifyWatcher(root, WatchCallbacks{
+			PathChanged:   func(string) {},
+			FullReconcile: func() {},
+			CoverageChanged: func(degraded bool) {
+				mu.Lock()
+				transitions = append(transitions, degraded)
+				mu.Unlock()
+			},
+		})
+		if err != nil {
+			t.Skipf("fsnotify unavailable: %v", err)
+		}
+		w := backend.(*fsnotifyWatcher)
+		defer func() { _ = w.Close() }()
+
+		for i := range 60 {
+			for _, parent := range []string{workDir, devenvDir} {
+				d := filepath.Join(parent, fmt.Sprintf("tmp_%d", i))
+				_ = os.MkdirAll(filepath.Join(d, "a", "b"), 0o755)
+				_ = os.RemoveAll(d)
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+
+		mu.Lock()
+		gotTransitions := slices.Clone(transitions)
+		mu.Unlock()
+		if w.Degraded() {
+			t.Errorf("watcher degraded after transient churn: failed=%v", w.failedDirectories())
+		}
+		if len(gotTransitions) != 0 {
+			t.Errorf("coverage transitions during transient churn = %v, want none", gotTransitions)
+		}
+	})
 }

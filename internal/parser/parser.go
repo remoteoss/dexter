@@ -220,9 +220,10 @@ func IsElixirFile(path string) bool {
 	return extension == ".ex" || extension == ".exs"
 }
 
-// WalkElixirFiles walks root, skipping _build/.git/node_modules directories and
-// linked git worktrees nested below root, and calls fn for each .ex/.exs file
-// found. A nested worktree is a directory with a linked-worktree .git file, or
+// WalkElixirFiles walks root, skipping excluded build/VCS/tool directories (see
+// skipDir) and linked git worktrees nested below root, and calls fn for each
+// .ex/.exs file found. A nested worktree is a directory with a linked-worktree
+// .git file, or
 // one that git still records as a worktree of root's repository (see
 // NestedWorktreeTops).
 //
@@ -301,7 +302,11 @@ func SkipDir(name string) bool { return skipDir(name) }
 
 // skipDir reports whether a directory name is excluded from indexing.
 func skipDir(name string) bool {
-	return name == "_build" || name == ".git" || name == "node_modules"
+	switch name {
+	case "_build", ".git", "node_modules", ".dexter", ".devenv", ".direnv", ".elixir_ls", ".lexical", ".expert":
+		return true
+	}
+	return false
 }
 
 // openGitFile opens a .git file for reading. Tests replace it to count the

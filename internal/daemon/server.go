@@ -1464,5 +1464,5 @@ func (s *server) notIndexedError(target string, dir bool) error {
 		return nil
 	}
 	shown := store.DisplayPath(s.root, target)
-	return fmt.Errorf("%s is not indexed: Dexter skips _build, .git, node_modules, nested git worktrees, and directories reached through a symlink", shown)
+	return fmt.Errorf("%s is not indexed: Dexter skips _build, .git, node_modules, tool directories (.dexter, .devenv, .direnv, .elixir_ls, .lexical, .expert), nested git worktrees, and directories reached through a symlink", shown)
 }
