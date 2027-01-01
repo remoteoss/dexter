@@ -2289,17 +2289,12 @@ func FollowsDotAt(source []byte, tokens []Token, pos int) bool {
 	return prev >= 0 && tokens[prev].Kind == TokDot && OnlyTriviaBetween(source, tokens[prev].End, tokens[pos].Start)
 }
 
-// InsideUnquote reports whether offset lies inside an active unquote(...) or
-// unquote_splicing(...) expression after quoteStart, including inside a #{}
-// string interpolation within the quote.
-func InsideUnquote(source []byte, tokens []Token, interpSpans []Span, quoteStart, offset int) bool {
-	return InsideUnquoteRange(source, tokens, interpSpans, TokenAtOffset(tokens, quoteStart), len(tokens), offset)
-}
-
-// InsideUnquoteRange is InsideUnquote bounded to the half-open quote body
-// tokens[from:limit). In Elixir, any nested quote's body sets unquote=false
-// for the outer quote (while the nested quote's options remain in the outer
-// quote), and an unquote expression may itself contain a new quote.
+// InsideUnquoteRange reports whether offset lies inside an active unquote(...)
+// or unquote_splicing(...) expression within the half-open quote body
+// tokens[from:limit), including inside a #{} string interpolation. In Elixir,
+// any nested quote's body sets unquote=false for the outer quote (while the
+// nested quote's options remain in the outer quote), and an unquote expression
+// may itself contain a new quote.
 func InsideUnquoteRange(source []byte, tokens []Token, interpSpans []Span, from, limit, offset int) bool {
 	if from < 0 || from >= limit || limit > len(tokens) {
 		return false

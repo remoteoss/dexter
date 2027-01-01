@@ -2056,7 +2056,9 @@ func (s *Store) AliasUseLines(modules []string, function string, providers []str
 					lines[path] = line
 				}
 			}
-			if err := rows.Err(); err != nil {
+			err = rows.Err()
+			_ = rows.Close()
+			if err != nil {
 				return nil, err
 			}
 		}
