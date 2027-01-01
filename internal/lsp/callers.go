@@ -1,12 +1,18 @@
 package lsp
 
 import (
+	"bytes"
+	"cmp"
+	"iter"
 	"os"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/remoteoss/dexter/internal/parser"
+	"github.com/remoteoss/dexter/internal/store"
 )
 
 // Caller is the code that holds a reference: a function, or, for a reference
@@ -18,6 +24,7 @@ type Caller struct {
 	Arity    int
 	Line     int    // line of the def, or of the block, or of the module
 	Block    string // `test "name"` for a reference in a macro call block; empty otherwise
+	quoted   bool   // the declaration lives in the injector's quote
 }
 
 // Name renders the caller as Module.function/arity, Module test "name", or the
@@ -39,8 +46,10 @@ func (c Caller) Name() string {
 // CallerResolver finds the caller of reference lines. It reads and tokenizes
 // each file at most once, so one resolver serves one request.
 type CallerResolver struct {
-	s     *Server
-	files map[string]*fileCallers
+	s      *Server
+	files  map[string]*fileCallers
+	quoted []store.LookupResult // selected injected declaration, not the injector's own export
+	shared *sharedCallTarget
 }
 
 type lineSpan struct {
@@ -49,8 +58,37 @@ type lineSpan struct {
 }
 
 type fileCallers struct {
-	defs   []lineSpan // def bodies, outermost
-	blocks []lineSpan // macro call blocks outside defs, outermost first
+	defs       []lineSpan             // def bodies, outermost
+	blocks     []lineSpan             // macro call blocks outside defs, outermost first
+	shared     map[int][]sharedClause // calls in declarations sharing a line
+	quotes     quoteSpans
+	injectors  []injectorSpan
+	sharedFile *TokenizedFile // retained only for shared lines and quoted definitions
+}
+
+type injectorSpan struct {
+	first, last int // lines of the quote
+	start, end  int // enclosing declaration, in tokens
+}
+
+// The index gives us one row per line, even if the macro and its quoted
+// definition call the same target. Inspect only the requested line.
+func (fc *fileCallers) clausesOn(line int) []sharedClause {
+	if fc == nil {
+		return nil
+	}
+	if clauses := fc.shared[line]; len(clauses) > 0 {
+		return clauses
+	}
+	for _, span := range fc.injectors {
+		if span.first > line {
+			break
+		}
+		if span.last >= line {
+			return []sharedClause{clauseCalls(fc.sharedFile, span.start, span.end, line)}
+		}
+	}
+	return nil
 }
 
 // NewCallerResolver returns a resolver for one request.
@@ -60,7 +98,129 @@ func (s *Server) NewCallerResolver() *CallerResolver {
 
 // CallerAt returns the caller of a reference at line (1-based) in filePath.
 func (r *CallerResolver) CallerAt(filePath string, line int) Caller {
+	return r.callerAt(r.file(filePath), filePath, line)
+}
+
+// CallersOf distinguishes callers when multiple declarations share one
+// reference line. The index stores one reference per name and line.
+func (r *CallerResolver) CallersOf(filePath string, line int, module, name string, arity int, known bool) []Caller {
 	fc := r.file(filePath)
+	if clauses := fc.clausesOn(line); len(clauses) > 0 {
+		tf := fc.sharedFile
+		enclosing := extractEnclosingModuleFromTokens(tf.source, tf.tokens, line-1)
+		if !known {
+			arity = -1
+		}
+		target := r.sharedTarget(callTarget{module, name, arity})
+		var callers []Caller
+		// A defdelegate is itself a caller, even when a neighboring
+		// declaration calls the same target on the same line.
+		for _, d := range target.delegates {
+			if d.Line == line && d.FilePath == filePath {
+				callers = append(callers, Caller{Module: d.Module, Function: d.Function, Arity: d.Arity, Line: line})
+			}
+		}
+		quotes := fc.quotes
+		for _, clause := range clauses {
+			for _, call := range clause.calls {
+				same := call.function == name && (!known || call.arity < 0 || target.family[call.arity])
+				if !same && !target.hasDelegate("", call.callTarget) {
+					continue
+				}
+				// Resolve the written name, even for an imported facade
+				// whose `as:` option renames the forwarded function.
+				var origin resolvedCall
+				if call.written != "" {
+					aliases := r.s.aliasesAt(tf, line-1, call.tok.Start-tf.lineStarts[line-1])
+					origin.module = parser.ResolveModuleRef(call.written, aliases, enclosing)
+				} else {
+					origin = r.s.resolveBareCall(filePath, tf, &quotes, enclosing, nil, line-1, call.tok.Start, call.function, call.arity)
+					if origin.module == "" {
+						origin.module = enclosing
+					}
+				}
+				if r.sharedCallMatchesTarget(origin, call, same) {
+					caller := clause.caller
+					caller.Module = enclosing
+					// Only a known injected declaration can be expanded.
+					if c, ok := quotes.caller(tf, enclosing, call.tok); ok &&
+						len(r.s.quotedDeclaration(enclosing, c.Function, filePath, c.Line, c.Arity)) > 0 {
+						caller = c
+					}
+					if !slices.Contains(callers, caller) {
+						callers = append(callers, caller)
+					}
+					if len(quotes) == 0 {
+						break
+					}
+				}
+			}
+		}
+		if len(callers) > 0 {
+			return callers
+		}
+	}
+	return []Caller{r.callerAt(fc, filePath, line)}
+}
+
+type sharedCallTarget struct {
+	callTarget
+	family    map[int]bool
+	delegates []delegateHead
+}
+
+// Share the same arity and forwarding rules as the reference search. Look
+// up the target once, not every unrelated name on every shared line.
+func (r *CallerResolver) sharedTarget(k callTarget) *sharedCallTarget {
+	if r.shared != nil && r.shared.callTarget == k {
+		return r.shared
+	}
+	t := &sharedCallTarget{callTarget: k}
+	if k.arity >= 0 {
+		if len(r.quoted) > 0 {
+			q := r.quoted[0]
+			defs := r.s.quotedDeclaration(k.module, k.function, q.FilePath, q.Line, -1)
+			t.family = declarationArities(defs, k.function, k.arity)
+		} else {
+			t.family = r.s.aritySet(k.module, k.function, k.arity)
+		}
+	}
+	if r.s.followDelegates && len(r.quoted) == 0 {
+		entries, _ := r.s.store.LookupDelegatesTo(k.module, k.function)
+		t.delegates = slices.DeleteFunc(delegateHeads(entries), func(d delegateHead) bool {
+			return t.family != nil && !t.family[d.Arity]
+		})
+	}
+	r.shared = t
+	return t
+}
+
+// Before resolving a bare call, an empty module checks just the name and arity.
+func (t *sharedCallTarget) hasDelegate(module string, call callTarget) bool {
+	for _, d := range t.delegates {
+		if d.Function == call.function && (call.arity < 0 || d.arities[call.arity]) && (module == "" || d.Module == module) {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *CallerResolver) sharedCallMatchesTarget(origin resolvedCall, call clauseCall, same bool) bool {
+	if origin.module == "" {
+		return false
+	}
+	if len(r.quoted) > 0 {
+		// A consumer's injected function and the injector's own export
+		// can have the same name and arity. Match the selected quote.
+		if call.written != "" {
+			origin = r.s.resolveQualifiedCall(callTarget{origin.module, call.function, call.arity})
+		}
+		return origin.matchesQuote(r.shared.module, r.quoted[0])
+	}
+	return origin.injector == "" && (same && origin.module == r.shared.module || r.shared.hasDelegate(origin.module, call.callTarget))
+}
+
+func (r *CallerResolver) callerAt(fc *fileCallers, filePath string, line int) Caller {
 	if fc != nil {
 		for _, d := range fc.defs {
 			if line >= d.start && line <= d.end {
@@ -157,12 +317,102 @@ var blockFlowKeywords = map[string]bool{
 	"try": true, "receive": true, "quote": true,
 }
 
+type clauseCall struct {
+	callTarget
+	tok     parser.Token
+	written string // resolve injected aliases per workspace, never in the shared file cache
+}
+
+type sharedClause struct {
+	caller   Caller
+	minArity int
+	calls    []clauseCall
+}
+
+func (c *sharedClause) contains(target callTarget) bool {
+	return slices.ContainsFunc(c.calls, func(call clauseCall) bool { return call.callTarget == target })
+}
+
+func clauseCaller(tf *TokenizedFile, start int) (caller Caller, minArity int) {
+	source, tokens := tf.source, tf.tokens
+	name, idx, ok := parser.StaticDeclarationName(source, tokens, len(tokens), start)
+	if !ok {
+		return Caller{}, 0
+	}
+	arity, defaults, _, _ := parser.CollectDeclarationParams(source, tokens, len(tokens), idx+1)
+	return Caller{Function: name, Arity: arity, Line: tokens[start].Line}, arity - defaults
+}
+
+// Read only the calls on the shared line within this declaration. The
+// declaration may have started earlier. Keep that line for navigation.
+func clauseCalls(tf *TokenizedFile, start, end, line int) sharedClause {
+	source, tokens := tf.source, tf.tokens
+	caller, minArity := clauseCaller(tf, start)
+	if caller.Function == "" {
+		return sharedClause{}
+	}
+	var calls []clauseCall
+	walkBareCalls(source, tokens[start:end], tf.interp, tf.interpSpans, "", true, func(tok parser.Token, a int) {
+		if tok.Line == line {
+			calls = append(calls, clauseCall{callTarget{"", parser.TokenText(source, tok), a}, tok, ""})
+		}
+	})
+	var quotes quoteSpans
+	walkQualifiedCalls(tf, start, end, line, func(tok parser.Token, q string, a int) {
+		if strings.HasPrefix(q, "__MODULE__") && quotes.inCallerQuote(source, tokens, tf.interpSpans, tok.Start) {
+			return
+		}
+		aliases := tf.aliasesAt(line-1, tok.Start-tf.lineStarts[line-1])
+		mod := resolveModule(q, aliases)
+		if strings.HasPrefix(q, "__MODULE__") {
+			mod = parser.ResolveModuleRef(q, aliases, extractEnclosingModuleFromTokens(source, tokens, line-1))
+		}
+		calls = append(calls, clauseCall{callTarget{mod, parser.TokenText(source, tok), a}, tok, q})
+	})
+	return sharedClause{caller: caller, minArity: minArity, calls: calls}
+}
+
+// A zero line visits the whole clause. Interpolations have their own tokens
+// and argument boundaries, just as they do for bare calls.
+func walkQualifiedCalls(tf *TokenizedFile, start, end, line int, visit func(parser.Token, string, int)) {
+	from, limit := tf.tokens[start].Start, tf.tokens[end-1].End
+	if line > 0 {
+		from = max(from, tf.lineStarts[line-1])
+		if line < len(tf.lineStarts) {
+			limit = min(limit, tf.lineStarts[line])
+		}
+	}
+	interp := parser.InterpArities{Source: tf.source, Spans: tf.interpSpans}
+	for k, stream := range [][]parser.Token{tf.tokens[start:end], tf.interp} {
+		w := parser.NewTokenWalker(tf.source, stream)
+		w.SetPos(sort.Search(len(stream), func(i int) bool { return stream[i].Start >= from }))
+		for w.More() && w.Current().Start < limit {
+			if w.CurrentKind() == parser.TokIdent && parser.FollowsDotAt(tf.source, stream, w.Pos()) {
+				if q, _ := splitCallQualifier(tf.source, stream, w.Pos()); q != "" && !parser.IsElixirKeyword(w.CurrentText()) {
+					var arity int
+					if k == 1 {
+						arity = interp.Arity(w.Current())
+					} else {
+						arity = parser.CallArity(tf.source, stream, w.Pos())
+					}
+					visit(w.Current(), q, arity)
+				}
+			}
+			w.Advance()
+		}
+	}
+}
+
 // scanCallerSpans finds the def bodies, and the macro call blocks outside them
 // (`test "x" do`, `describe "x" do`, `setup do`, `schema "x" do`).
 func scanCallerSpans(source []byte) *fileCallers {
-	tokens := parser.Tokenize(source)
+	tf := newTokenizedFileBytes(source)
+	tokens := tf.tokens
 	n := len(tokens)
 	fc := &fileCallers{}
+	fc.quotes.at(source, tokens, 0)
+	remaining := fc.quotes
+	prevStart, prevEnd := -1, -1
 	lastLine := func(j int) int {
 		if j <= 0 {
 			return 1
@@ -175,9 +425,28 @@ func scanCallerSpans(source []byte) *fileCallers {
 	for i := 0; i < n; i++ {
 		tok := tokens[i]
 		switch tok.Kind {
-		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop:
+		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop, parser.TokDefguard, parser.TokDefguardp, parser.TokDefdelegate:
 			headEnd := parser.ScanFunctionHeadEnd(source, tokens, i+1)
 			_, end := parser.ScanDeclarationBody(source, tokens, headEnd)
+			for len(remaining) > 0 && remaining[0].from < end {
+				q := remaining[0]
+				remaining = remaining[1:]
+				if q.from > i && bytes.Contains(source[q.Start:q.End], []byte("def")) {
+					fc.injectors = append(fc.injectors, injectorSpan{tokens[q.from].Line, lastLine(q.limit), i, end})
+					fc.sharedFile = tf
+				}
+			}
+			if prevStart >= 0 && lastLine(prevEnd) == tok.Line {
+				if fc.shared == nil {
+					fc.shared = make(map[int][]sharedClause)
+					fc.sharedFile = tf
+				}
+				if fc.shared[tok.Line] == nil {
+					fc.shared[tok.Line] = append(fc.shared[tok.Line], clauseCalls(tf, prevStart, prevEnd, tok.Line))
+				}
+				fc.shared[tok.Line] = append(fc.shared[tok.Line], clauseCalls(tf, i, end, tok.Line))
+			}
+			prevStart, prevEnd = i, end
 			fc.defs = append(fc.defs, lineSpan{start: tok.Line, end: lastLine(end)})
 			if end > i {
 				i = end - 1
@@ -220,51 +489,72 @@ type Callee struct {
 	Function string
 	FilePath string // where the callee is defined, as definition finds it
 	Line     int
+	Arity    int // -1 when unknown
 	Kind     string
-	Calls    []int // lines of the calls, in order
+	Calls    []int  // lines of the calls, in order
+	quotedBy string // injector owning the quoted declaration, if any
 }
 
 // CalleesOf lists what module.function calls, in the order of the first call.
-// It reads every clause's body: the qualified calls the index holds, and the
+// It reads defaults, guards and bodies for indexed qualified calls and
 // unqualified calls, which resolve as go-to-definition resolves them (the
 // module's own functions, imports, use chains). Each callee is located with
 // LookupName, so injected and generated functions count. A callee that does
 // not resolve, or that is in the stdlib, is left out.
 func (s *Server) CalleesOf(module, function string) ([]Callee, error) {
+	return s.calleesOf(module, function, -1)
+}
+
+func (s *Server) calleesOf(module, function string, arity int) ([]Callee, error) {
 	defs, err := s.store.LookupFunction(module, function)
 	if err != nil {
 		return nil, err
 	}
-	if len(defs) == 0 {
-		// A function that a `use` injects: its def in the quote.
-		defs = s.lookupThroughUseOf(module, function)
+	defs = filterCallables(defs)
+	if !hasCallable(defs, arity, nil) {
+		defs = s.injectedCall(callTarget{module, function, arity}, false).rows
 	}
+	return s.calleesFrom(module, function, arity, defs)
+}
+
+func (s *Server) calleesFrom(module, function string, arity int, defs []store.LookupResult) ([]Callee, error) {
 	if len(defs) == 0 {
 		return nil, nil
 	}
-	type key struct{ module, function string }
-	var order []key
-	lines := make(map[key][]int)
-	add := func(k key, line int) {
-		if _, ok := lines[k]; !ok {
+	var order []callTarget
+	var resolvedRows map[callTarget]resolvedCall
+	lines := make(map[callTarget][]int)
+	add := func(k callTarget, line int) {
+		prev := lines[k]
+		if len(prev) == 0 {
 			order = append(order, k)
+		} else if prev[len(prev)-1] == line {
+			return
 		}
-		for _, l := range lines[k] {
-			if l == line {
-				return
-			}
-		}
-		lines[k] = append(lines[k], line)
+		lines[k] = append(prev, line)
 	}
 
 	type fileInfo struct {
-		text    string
-		tf      *TokenizedFile
-		aliases map[string]string
+		tf         *TokenizedFile
+		parsed     *parsedSource
+		hasUse     bool
+		quotes     quoteSpans
+		bindings   bool
+		directives []scopedImport
+		uses       []UseCall
 	}
+	var qualified []qualifiedSite
 	files := make(map[string]*fileInfo)
+	var family map[int]bool
+	if arity >= 0 && len(defs) > 1 {
+		family = declarationArities(defs, function, arity)
+	}
+	accepts := func(a int) bool { return arity < 0 || a == arity || family[a] }
 	seenClause := make(map[string]bool)
 	for _, d := range defs {
+		if !accepts(d.Arity) {
+			continue
+		}
 		clauseKey := d.FilePath + "\x00" + strconv.Itoa(d.Line)
 		if seenClause[clauseKey] || d.Kind == "defdelegate" {
 			continue
@@ -276,115 +566,281 @@ func (s *Server) CalleesOf(module, function string) ([]Callee, error) {
 			// against, are the lines on disk.
 			data, readErr := os.ReadFile(d.FilePath)
 			if readErr == nil {
-				text := string(data)
-				tf := NewTokenizedFile(text)
-				fi = &fileInfo{text: text, tf: tf, aliases: tf.ExtractAliases()}
-				s.mergeAliasesFromUseTokenized(tf, fi.aliases)
+				tf := newTokenizedFileBytes(data)
+				fi = &fileInfo{tf: tf, parsed: &parsedSource{src: tf.source, tokens: tf.tokens}, hasUse: tf.hasLaterUse(0)}
 			}
 			files[d.FilePath] = fi
 		}
 		if fi == nil {
 			continue
 		}
-		tokens := fi.tf.tokens
-		n := len(tokens)
-		start := -1
-		for i := 0; i < n; i++ {
-			if tokens[i].Line == d.Line {
-				switch tokens[i].Kind {
-				case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop, parser.TokDefguard, parser.TokDefguardp:
-					start = i
-				}
-				if start >= 0 {
-					break
+		tf := fi.tf
+		for clause := range clausesAt(tf, d.Line) {
+			if clause.shared != nil {
+				caller := clause.shared.caller
+				if caller.Function != function || !accepts(caller.Arity) {
+					continue
 				}
 			}
-			if tokens[i].Line > d.Line {
-				break
+			last := tf.tokens[clause.end-1]
+			endLine := last.EndLine(tf.source)
+			// Quoted definitions execute in the consumer; unquotes execute
+			// in the enclosing macro. They can share a line and even a name.
+			first := tf.tokens[clause.start].Start
+			inQuote := fi.quotes.inCallerQuote(tf.source, tf.tokens, tf.interpSpans, first)
+			crossesQuote := inQuote || slices.ContainsFunc(fi.quotes, func(q quoteSpan) bool {
+				return first <= q.Start && q.Start < last.End
+			})
+			owns := func(tok parser.Token) bool {
+				return !fi.parsed.inTypespecAt(tok.Start) && (!crossesQuote ||
+					fi.quotes.inCallerQuote(tf.source, tf.tokens, tf.interpSpans, tok.Start) == inQuote)
 			}
-		}
-		if start < 0 {
-			continue
-		}
-		headEnd := parser.ScanFunctionHeadEnd(fi.tf.source, tokens, start+1)
-		bodyFrom, end := parser.ScanDeclarationBody(fi.tf.source, tokens, headEnd)
-		endLine := d.Line
-		if end > start && end <= n {
-			endLine = tokens[end-1].EndLine(fi.tf.source)
-		}
-
-		// Qualified calls (and the calls the parser resolved through imports)
-		// are in the index.
-		if refs, err := s.store.LookupRefsInRange(d.FilePath, d.Line, endLine); err == nil {
-			for _, r := range refs {
-				add(key{r.Module, r.Function}, r.Line)
+			type clauseScope struct {
+				enclosing string
+				expansion useExpansion
 			}
-		}
-
-		// Unqualified calls: `helper(x)`, `x |> helper`, and `helper x` at
-		// the start of a statement. The head of the definition is skipped.
-		resolved := make(map[string]string)
-		for k := bodyFrom; k < end && k+1 < n; k++ {
-			tok := tokens[k]
-			if tok.Kind != parser.TokIdent || !isBareCallAt(tokens, n, k) {
-				continue
+			if fi.hasUse || crossesQuote {
+				// The index cannot expand a use. Read the written receiver
+				// instead of expanding an already canonical index row twice.
+				walkQualifiedCalls(tf, clause.start, clause.end, 0, func(tok parser.Token, q string, a int) {
+					if !owns(tok) || inQuote && strings.HasPrefix(q, "__MODULE__") {
+						return
+					}
+					qualified = append(qualified, qualifiedSite{callTarget{q, parser.TokenText(tf.source, tok), a}, tok.Start, tok.Line})
+				})
+				s.resolveQualifiedSites(tf, qualified)
+				for _, site := range qualified {
+					if site.module != "" {
+						add(site.callTarget, site.line)
+					}
+				}
+				qualified = qualified[:0]
+			} else if refs, err := s.store.LookupRefsInRange(d.FilePath, d.Line, endLine); err == nil {
+				for _, r := range refs {
+					target := callTarget{r.Module, r.Function, r.Arity}
+					if r.Line == d.Line && clause.shared != nil && !clause.shared.contains(target) ||
+						r.Line == endLine && clause.tail != nil && !clause.tail.contains(target) {
+						continue
+					}
+					add(target, r.Line)
+				}
 			}
-			name := parser.TokenText(fi.tf.source, tok)
-			if parser.IsElixirKeyword(name) {
-				continue
-			}
-			mod, ok := resolved[name]
-			if !ok {
-				mod = s.resolveBareFunctionModule(d.FilePath, fi.text, fi.tf, tok.Line-1, name, fi.aliases)
-				resolved[name] = mod
-			}
-			if mod != "" {
-				add(key{mod, name}, tok.Line)
-			}
+			// Calls, including interpolations, arrive in source order. Reuse
+			// bindings and lookups until a directive or scope exit changes them.
+			resolved := make(map[callTarget]string)
+			changes := clause.changes
+			var lastCall callTarget
+			var curScope clauseScope
+			hasScope := false
+			walkBareCalls(tf.source, tf.tokens[clause.start:clause.end], tf.interp, tf.interpSpans, "", true, func(tok parser.Token, a int) {
+				if !owns(tok) {
+					return
+				}
+				for len(changes) > 0 && changes[0] <= tok.Start {
+					clear(resolved)
+					lastCall = callTarget{}
+					hasScope = false
+					changes = changes[1:]
+				}
+				// Compare bytes before allocating a name or hashing the same key again.
+				if lastCall.arity == a && lastCall.function == string(tf.source[tok.Start:tok.End]) {
+					if lastCall.module != "" {
+						add(lastCall, tok.Line)
+					}
+					return
+				}
+				name := parser.TokenText(tf.source, tok)
+				if parser.IsElixirKeyword(name) {
+					return
+				}
+				call := callTarget{"", name, a}
+				mod, ok := resolved[call]
+				if !ok {
+					if !hasScope {
+						if !fi.bindings {
+							fi.directives = scopedImports(tf.source, tf.tokens, 0, s)
+							fi.uses = moduleLevelUsesFrom(tf, fi.directives)
+							fi.bindings = true
+						}
+						curScope.enclosing = fi.parsed.moduleAt(tok.Line)
+						curScope.expansion = s.visibleImportsAt(tf, fi.directives, fi.uses, curScope.enclosing, tok.Start)
+						hasScope = true
+					}
+					origin := s.resolveBareCall(d.FilePath, tf, &fi.quotes, curScope.enclosing, &curScope.expansion, tok.Line-1, tok.Start, name, a)
+					if origin.injector != "" && origin.module == curScope.enclosing {
+						// A clause read from a provider's quote belongs to the consumer.
+						origin.module = module
+					}
+					// A macro can generate local helpers with computed names.
+					// Use the consumer BEAM only after source resolution fails.
+					if origin.module == "" {
+						target := callTarget{module, name, a}
+						if generated := s.generatedOverload(target); len(generated) > 0 {
+							origin = resolvedCall{callTarget: target, generated: generated}
+						}
+					}
+					mod = origin.module
+					if len(origin.rows) > 0 || len(origin.generated) > 0 {
+						if resolvedRows == nil {
+							resolvedRows = make(map[callTarget]resolvedCall)
+						}
+						resolvedRows[origin.callTarget] = origin
+					}
+					resolved[call] = mod
+				}
+				lastCall = callTarget{mod, name, a}
+				if mod != "" {
+					add(lastCall, tok.Line)
+				}
+			})
 		}
 	}
 
 	var out []Callee
 	for _, k := range order {
-		locs, err := s.LookupName(k.module, k.function, NameLookupOptions{ExcludeStdlib: true})
-		if err != nil || len(locs) == 0 {
+		opts := NameLookupOptions{ExcludeStdlib: true, Kind: NameKindCallable, CallArity: k.arity, HasArity: k.arity >= 0}
+		var locs []NameLocation
+		origin, known := resolvedRows[k]
+		if !known {
+			origin = s.resolveQualifiedCall(k)
+			if !origin.exact() {
+				origin.generated = s.generatedOverload(k)
+			}
+		}
+		if len(origin.generated) > 0 {
+			results, err := s.generatedNameResults(k.module, origin.generated, opts)
+			if err != nil {
+				continue
+			}
+			locs = s.lookupLocations(results, opts.ExcludeStdlib)
+		} else if origin.exact() {
+			locs = s.lookupLocations(origin.rows, opts.ExcludeStdlib)
+		}
+		if len(locs) == 0 {
 			continue
 		}
+		// LookupName keeps a best guess for incomplete editor input. A
+		// conservative index row for another import is not a call edge.
+		if k.arity >= 0 && parser.IsFunctionKind(locs[0].Kind) && locs[0].Arity != k.arity {
+			continue
+		}
+		// Indexed and local calls arrive in separate passes. Merge them
+		// in source order without searching every earlier call per hit.
+		calls := lines[k]
+		slices.Sort(calls)
 		out = append(out, Callee{
-			Module: k.module, Function: k.function,
+			Module: k.module, Function: k.function, Arity: k.arity,
 			FilePath: locs[0].FilePath, Line: locs[0].Line, Kind: locs[0].Kind,
-			Calls: lines[k],
+			Calls: slices.Compact(calls), quotedBy: origin.injector,
 		})
 	}
+	slices.SortStableFunc(out, func(a, b Callee) int { return cmp.Compare(a.Calls[0], b.Calls[0]) })
 	return out, nil
 }
 
-// isBareCallAt reports whether the identifier at k is surely a call: with
-// its parentheses (`helper(x)`), after a pipe (`x |> helper`), or at the
-// start of a statement with an argument after it (`helper x`). A variable
-// has none of these forms.
-func isBareCallAt(tokens []parser.Token, n, k int) bool {
-	prev := prevSigTokenIndex(tokens, k-1)
-	if prev >= 0 && tokens[prev].Kind == parser.TokDot {
-		return false
+type clauseSpan struct {
+	start, end int
+	shared     *sharedClause // first line also contains another statement
+	tail       *sharedClause // last line of a multiline clause does too
+	changes    []int         // byte positions of local binding changes
+}
+
+// clausesAt returns every declaration starting on the indexed line,
+// including multiple clauses of the same function separated by semicolons.
+func clausesAt(tf *TokenizedFile, line int) iter.Seq[clauseSpan] {
+	return func(yield func(clauseSpan) bool) {
+		tokens := tf.tokens
+		w := parser.NewTokenWalker(tf.source, tokens)
+		w.SetPos(sort.Search(len(tokens), func(i int) bool { return tokens[i].Line >= line }))
+		for w.More() && w.Current().Line == line {
+			if !w.IsFunctionDefiningToken() {
+				w.Advance()
+				continue
+			}
+			start := w.Pos()
+			head := parser.ScanFunctionHeadEnd(tf.source, tokens, start+1)
+			_, end := parser.ScanDeclarationBody(tf.source, tokens, head)
+			span := clauseSpan{start: start, end: end}
+			nestedBinding := false
+			for w.More() && w.Pos() < end {
+				switch {
+				case w.IsModuleDefiningToken():
+					span.changes = append(span.changes, w.Current().Start)
+					if _, _, _, _, inlineEnd, hasDo := tokParseModuleDefAlias(tf.source, tokens, w.Pos()+1, ""); !hasDo && inlineEnd > 0 && inlineEnd < end {
+						nestedBinding = true
+						span.changes = append(span.changes, tokens[inlineEnd-1].End)
+					}
+				case w.CurrentKind() == parser.TokImport || w.CurrentKind() == parser.TokUse ||
+					w.CurrentKind() == parser.TokAlias || w.CurrentKind() == parser.TokRequire:
+					nestedBinding = nestedBinding || w.Depth() > 0
+					span.changes = append(span.changes, w.Current().Start)
+				case len(span.changes) > 0 && (w.CurrentKind() == parser.TokEnd || parser.StartsSiblingBranch(tf.source, tokens, w.Pos())):
+					span.changes = append(span.changes, w.Current().Start)
+				}
+				w.Advance()
+			}
+			// Only clauses with a nested directive need the extra walk.
+			// Invalidate cached targets where the binding reader restores
+			// the outer imports, including between calls on the same line.
+			if nestedBinding {
+				groups := parser.NewTokenWalker(tf.source, tokens[:end])
+				groups.SetPos(start)
+				for ; groups.More(); groups.Advance() {
+					if groups.CurrentKind() == parser.TokOpenParen {
+						limit, targets := parser.ScanInlineBindings(tf.source, groups.Tokens, groups.Pos())
+						for _, target := range targets {
+							span.changes = append(span.changes, target.Start, target.End)
+						}
+						if limit > 0 && limit < end {
+							span.changes = append(span.changes, tokens[limit-1].End)
+						}
+					}
+				}
+				slices.Sort(span.changes)
+			}
+			// Check both edges. A multiline body can share its last line
+			// with the start of the next declaration.
+			semicolon := w.CurrentKind() == parser.TokOther && w.CurrentText() == ";"
+			if start > 0 && tokens[start-1].Line == line || semicolon && w.Current().Line == line {
+				c := clauseCalls(tf, start, end, line)
+				span.shared = &c
+			}
+			if semicolon && w.Current().Line != line {
+				c := clauseCalls(tf, start, end, w.Current().Line)
+				span.tail = &c
+			}
+			if !yield(span) {
+				return
+			}
+		}
 	}
-	if k+1 < n && tokens[k+1].Kind == parser.TokOpenParen && tokens[k+1].Start == tokens[k].End {
-		return true
+}
+
+// The store sees the enclosing macro. A call inside a quoted def belongs
+// to that def, which isn't indexed. We have its exact token while checking
+// the quote, including when an unquote shares the line.
+func (q *quoteSpans) caller(tf *TokenizedFile, module string, tok parser.Token) (Caller, bool) {
+	span, ok := q.at(tf.source, tf.tokens, tok.Start)
+	if !ok || span.allowUnquote && parser.InsideUnquoteRange(tf.source, tf.tokens, tf.interpSpans, span.from, span.limit, tok.Start) {
+		return Caller{}, false
 	}
-	if prev >= 0 && tokens[prev].Kind == parser.TokPipe {
-		return true
+	w := parser.NewTokenWalker(tf.source, tf.tokens)
+	w.SetPos(span.from)
+	for w.More() && w.Current().Start < tok.Start {
+		if !w.IsFunctionDefiningToken() {
+			w.Advance()
+			continue
+		}
+		i := w.Pos()
+		head := parser.ScanFunctionHeadEnd(tf.source, tf.tokens, i+1)
+		_, end := parser.ScanDeclarationBody(tf.source, tf.tokens, head)
+		if end > i && tf.tokens[end-1].End > tok.Start {
+			c, _ := clauseCaller(tf, i)
+			c.Module = module
+			c.quoted = true
+			return c, c.Function != ""
+		}
+		w.AdvanceTo(max(end, i+1))
 	}
-	if k > 0 && tokens[k-1].Kind != parser.TokEOL && tokens[k-1].Kind != parser.TokComment {
-		return false
-	}
-	if k+1 >= n {
-		return false
-	}
-	switch tokens[k+1].Kind {
-	case parser.TokIdent, parser.TokModule, parser.TokString, parser.TokHeredoc, parser.TokSigil,
-		parser.TokCharLiteral, parser.TokNumber, parser.TokAtom, parser.TokOpenBracket, parser.TokOpenBrace,
-		parser.TokPercent:
-		return true
-	}
-	return false
+	return Caller{}, false
 }

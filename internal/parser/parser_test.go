@@ -2122,7 +2122,7 @@ end
 	// embedded_schema and schema should be attributed to MyApp.EctoSchema (the use'd module)
 	var foundEmbedded, foundSchema bool
 	for _, r := range refs {
-		if r.Kind == "call" && r.Module == "MyApp.EctoSchema" {
+		if r.Kind == RefCallUsing && r.Module == "MyApp.EctoSchema" {
 			if r.Function == "embedded_schema" {
 				foundEmbedded = true
 			}
@@ -2140,7 +2140,7 @@ end
 
 	// Elixir keywords must not be captured as bare macro calls
 	for _, r := range refs {
-		if r.Kind == "call" && r.Module != "" && elixirKeyword[r.Function] {
+		if r.Kind == RefCallUsing && r.Module != "" && elixirKeyword[r.Function] {
 			t.Errorf("should not capture Elixir keyword %q as bare macro call", r.Function)
 		}
 	}
@@ -2160,7 +2160,7 @@ end
 	}
 
 	for _, r := range refs {
-		if r.Kind == "call" && r.Module == "SharedLib.Policy" && r.Function == "authorize_if" {
+		if r.Kind == RefCallUsing && r.Module == "SharedLib.Policy" && r.Function == "authorize_if" {
 			return
 		}
 	}
@@ -2182,7 +2182,7 @@ end
 	}
 
 	for _, r := range refs {
-		if r.Kind == "call" && r.Function == "embedded_schema" {
+		if r.Kind == RefCallUsing && r.Function == "embedded_schema" {
 			t.Errorf("should not capture bare call without a use/import injector, got %+v", r)
 		}
 	}
@@ -2799,7 +2799,7 @@ end
 		t.Fatal(err)
 	}
 
-	callRefs := filterRefs(refs, "call")
+	callRefs := filterRefs(refs, RefCallUsing)
 	foundSetup := false
 	foundTest := false
 	for _, r := range callRefs {
@@ -2841,7 +2841,7 @@ end
 		t.Fatal(err)
 	}
 
-	callRefs := filterRefs(refs, "call")
+	callRefs := filterRefs(refs, RefCallUsing)
 	setupCount := 0
 	for _, r := range callRefs {
 		if r.Function == "setup" {
@@ -2895,7 +2895,7 @@ end
 `
 	_, refs, _ := ParseText("test.ex", source)
 	for _, r := range refs {
-		if r.Kind == "call" && r.Function == "x" {
+		if r.Kind == RefCallUsing && r.Function == "x" {
 			t.Errorf("false positive: x detected as bare macro call: %+v", r)
 		}
 	}
@@ -2982,7 +2982,7 @@ end
 	_, refs, _ := ParseText("test.ex", source)
 	found := false
 	for _, r := range refs {
-		if r.Kind == "call" && r.Function == "setup" {
+		if r.Kind == RefCallUsing && r.Function == "setup" {
 			found = true
 		}
 	}
@@ -4825,6 +4825,32 @@ func TestUnfinishedInlineQuote(t *testing.T) {
 		if !reflect.DeepEqual(names, []string{"build", "ordinary", "__using__"}) {
 			t.Errorf("ending %q: provider functions = %v", ending, names)
 		}
+	}
+}
+
+func TestQuoteUnquoteProviderCalls(t *testing.T) {
+	const src = `defmodule MyApp.Provider do
+  def a, do: quote(bind_quoted: [x: 1], unquote: true, do: unquote(__MODULE__.handle()))
+  def b, do: quote(unquote: true, bind_quoted: [x: 1], do: "#{unquote(__MODULE__.handle())}")
+  def c, do: quote([{:bind_quoted, [x: 1]}, {:unquote, true}], do: unquote(__MODULE__.handle()))
+  def d, do: quote(do: unquote(__MODULE__.handle()), unquote: false)
+  def e, do: quote(do: "#{quote(do: "#{unquote(__MODULE__.handle())}")}")
+  def f, do: quote(do: unquote(quote(do: "#{unquote(__MODULE__.handle())}")))
+  def g, do: quote(do: unquote("#{quote(do: __MODULE__.handle())}"))
+  def h, do: quote(bind_quoted: [x: [unquote: true]], do: unquote(__MODULE__.handle()))
+end`
+	_, refs, err := ParseText("provider.ex", src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []int
+	for _, r := range refs {
+		if r.Module == "MyApp.Provider" && r.Function == "handle" {
+			lines = append(lines, r.Line)
+		}
+	}
+	if want := []int{2, 3, 4, 7}; !reflect.DeepEqual(lines, want) {
+		t.Errorf("provider handle calls = %v, want %v", lines, want)
 	}
 }
 

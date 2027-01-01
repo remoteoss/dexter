@@ -68,8 +68,33 @@ The indexer and language service share the declaration scanners in
 `internal/parser/token_walk.go` for function heads, module heads, and quotes.
 The indexer scans the head and then walks the body in its main pass. Features
 that need an explicit body range use `ScanDeclarationBody` on the same tokens.
-Index version 18 rebuilds stale declaration arities, inline-module members, and call
-references. Contract version 7 makes frontends replace daemons serving the previous index.
+For an unqualified call, a parser worker can check an import's name and
+arity list before the provider has been indexed. It stores the matching
+candidates as `bare`, `bare:functions` or `bare:macros`. A bare call through
+`use` has kind `via_use`, distinct from a qualified call to the injector.
+An `import` and a `use` of the same module contribute independent candidates
+in either order. `ReferenceNames` checks
+the provider's visibility and kind before exposing candidates as calls.
+`CalleesOf` resolves those calls in its source walk. Rename checks the same
+filters at each call's byte offset. Two calls on a single line can refer to
+different providers even when the name and arity match.
+`readBindings` resolves written aliases, `use`-injected aliases (`expandUseAliases`),
+and `__MODULE__` in source order at each directive. `Server.bindings` expands
+`use` imports and applies `ImportOptions.After`, also used by the indexer.
+A repeated `except:` narrows the previous selection.
+Read the directives in source order, since a short alias and the full name can
+refer to the same module. Ordinary grouping parentheses preserve the bindings.
+`ScanInlineBindings` identifies the extent of a grouped keyword body, including
+any continuation into a comparison. Elixir resolves a pipe target before
+expanding its left operand. In `(import M; x) |> f(g())`, the call to `g`
+sees the import while `f` uses the outer bindings. The target can be wrapped
+in parentheses or be an anonymous receiver. Its body uses the outer scope
+with any bindings introduced inside that body. The indexer, cursor lookups,
+and rename use the same pipe target spans.
+`CalleesOf` caches a bare name and arity until a local import, use or scope exit
+can change the answer.
+Index version 19 refreshes these rows and contract version 8 makes frontends
+replace daemons serving the previous index.
 
 | LSP method | Handler | Notes |
 |---|---|---|
@@ -83,19 +108,35 @@ references. Contract version 7 makes frontends replace daemons serving the previ
 | `textDocument/signatureHelp` | `SignatureHelp` | Resolves call context then looks up function |
 | `textDocument/codeAction` | `CodeAction` | Add alias quick-fix |
 | `callHierarchy/incomingCalls` | `IncomingCalls` | `ReferenceNames` (the same sites as references, the CLI, and MCP), grouped by `CallerResolver`: the enclosing def, or the `test "..."`/`describe`/other macro block, or the module body |
-| `callHierarchy/outgoingCalls` | `OutgoingCalls` | `CalleesOf`: indexed calls in each clause's body plus unqualified calls resolved as definition resolves them; each callee located with `LookupName` (use chain, generated), stdlib left out |
+| `callHierarchy/outgoingCalls` | `OutgoingCalls` | `CalleesOf`: qualified calls and the same unqualified calls and captures as references (`walkBareCalls`) across defaults, guards and bodies. Require a matching arity and exclude stdlib. Quoted bodies belong to the consumer; unquotes belong to the macro. |
 | `workspace/symbol` | `Symbols` | `SearchNames` (shared with MCP search): one row per function, injected and generated members for a `Module.function` query |
+
+### Testing call hierarchy
+
+`TestCallHierarchyMatchesElixir` and `TestCallHierarchyBindingMatrix` compile fixtures with an Elixir tracer and compare each hierarchy direction independently by caller, target, arity and line. The matrix changes import order, filters, aliases, nested uses and lexical scopes, with providers indexed separately. A missing edge in both directions is still a failure. `checkNavigation` checks the editor's answers from each occurrence, including hover, references, the full rename, prepared hierarchy items and, for calls with arguments, signatures and completions.
+
+`go run ./cmd/navperf <base-ref>` runs the same benchmarks on a local revision and the working tree without switching branches. It checks targets and edits at two input sizes, including an alias change per call and repeated references after a `use` that supplies aliases. CI compares the prospective PR merge against its base, gating allocation counts, memory and allocation growth. Timings are diagnostic. Use `go run ./cmd/navperf -json HEAD` for machine-readable medians and regressions against the current commit.
 
 ## Core resolution flow
 
-All navigation features share the same bare-function resolution priority via `resolveBareFunctionModule`:
+Type expressions have their own namespace. In `@spec status() :: status()`, the head describes the local function, while the return type refers to the enclosing module's type. An import or an injected function cannot supply that type. Function rename excludes type positions, and call hierarchy excludes typespecs. The hierarchy requires an exact match for a known arity, including for generated exports. A different overload can still be useful for hover while typing.
 
-1. **Current file** — `LookupFunctionInFile(filePath, fn, lineNum)`: checks the enclosing module first (respects sibling nested modules via `LookupEnclosingModule`), then other modules in the same file
-2. **Explicit imports** — `import SomeMod` declarations in scope (`ExtractAliasesInScope` is scope-aware per defmodule)
-3. **Use chains** — `ExtractUsesWithOpts` extracts `use Mod, key: Val` with consumer opts, then `resolveModuleViaUseChainWithOpts` walks the `__using__` chain resolving dynamic `import unquote(var)` bindings with the actual opts
-4. **Kernel** — always in scope
+When a caller imports a module that exports a quoted function, both a qualified and a bare call can refer to the same quoted declaration. References check the importing file's bindings, including exclusions and direct overrides, whether or not that file also contains the `use`.
 
-For **module references** (e.g. `Foo.bar`), `resolveModuleWithNesting` handles implicit aliases from nested `defmodule` by walking up enclosing parent modules.
+`resolvedCall` pairs the caller's module, function and arity with the selected declaration rows (including visibility) and the module that supplied a `quote`, if any. `selectMember` prefers an exact injected declaration over a direct declaration of a different arity. A different arity can still help with incomplete editor input but must not create a hierarchy edge. `resolveBareCall` uses this search order:
+
+1. **Enclosing module** — check its callable definitions at the call's arity
+2. **Inline definitions** — the selected quotes supply local functions and macros. Outgoing calls retain the source location inside the quote.
+3. **Visible imports** — `readBindings` records each `import` and `use` in its lexical scope. `useExpansion.expand` expands quoted imports at the use site. `visibleImports` applies exclusions and selects the latest import of each module. Completion and signature help use these same bindings.
+4. **Kernel** — implicitly imported unless an explicit directive changes the selection.
+
+Elixir rejects ambiguous calls. While editing, Dexter prefers a quoted local definition over an import and searches imports newest first. If no arity matches, a same-file definition can serve as a fallback for an incomplete call.
+
+A function injected by a module-level `use` can be called earlier in the module, even on the same line. Imports and macros take effect at the directive. Nested modules inherit imports and aliases, not functions defined on the parent. Repeating a `use` replays its bindings in order unless the expansion would form a cycle.
+
+A call inside a quoted function belongs to that function, even when the target is a regular export. A call inside `unquote` belongs to the injector. Dexter keeps the quote's declaration location so a same-named export of the injector stays separate. The editor declines a rename of the injected definition because an edit by module and name alone can change the injector's export.
+
+For **module references** (e.g. `Foo.bar`, `__MODULE__.bar`, `Elixir.Foo.bar`), `resolveCursorModule` resolves `__MODULE__` directly, without reapplying aliases, and skips it in `quote` blocks outside `unquote(...)`. Written receivers use explicit and `use`-injected aliases and implicit aliases from nested `defmodule` (`resolveModuleWithNesting`). `injectedCall` considers declarations in `__using__` quotes, not their imports: Elixir does not export those imports on the consumer.
 
 ## Use-chain resolution
 
@@ -103,19 +144,19 @@ The `__using__` cache (`usingCacheEntry`) stores the parsed result of each modul
 
 A parsed body (`usingBody`) holds:
 
-- **`imports`** — static `import Mod` statements
+- **`imports`** — literal and option-bound imports, their `only:` or `except:` selection, and the number of nested uses preceding each import
 - **`inlineDefs`** — functions/macros defined directly in `quote do`
 - **`transUses`** and **`transCalls`** — `use Mod` inside the body (double-use chains). `transCalls` keep the dispatch atom and the options, and `forwardOpts` marks a `use Mod, unquote(opts)` that passes the body's options on
 - **`optUses`** — the modules that option edits put (`Keyword.put_new(opts, :base, Mod)`). They are edges of the use-chain graph (`graphUses`); a lookup for one caller follows the options instead, so the caller's own option wins
-- **`optBindings`** — dynamic `import unquote(var)` where `var` comes from an option (`Keyword.get(opts, :key, Default)`); stores `{optKey, defaultMod, kind}` so consumer opts override the default
+- **`optBindings`** — dynamic uses. The option read by `import unquote(mod)` stays with its `usingImport` so it participates in the same source order as a literal import.
 - **`aliases`** and **`derives`** — the aliases and the `@derive` protocols that the body gives the caller
 
 The statements before the quote, in the `__using__` body and in a helper that builds the quote, are read by one `optBinder` (`internal/lsp/use_options.go`): the edits of each options variable (`Keyword.put/put_new/update/delete/drop/take/merge/validate!`, `++`, pipes), the reads of one option (`Keyword.get/pop/fetch!`, `opts[:key] || Default`, `{:ok, mod} = Keyword.fetch(...)`), and the variables that hold a module or a keyword literal. A value that Dexter cannot read (a call, an `if`) is `unknownOpt`; a whole options variable that it cannot read gets the `unknown` edit, and then each of its keys is unknown. A match in a block (an `if`, a `fn`) does not change the variables after the block. The parsed `__using__` is the module's own clause that takes a keyword list, not one of a nested module, and not a clause for an atom. Go-to-definition gives the `use` line for an unknown value only when some `__using__` body of the workspace can inject the name (`unknownChainCanInject`).
 
-`parseUsingBody` uses the tokenizer to walk the `__using__` body directly on the token stream. This avoids line-joining heuristics and correctly handles heredocs in moduledocs (which previously caused a regression where `bracketDepth` in line-based joining treated `#` inside markdown links as comments, cascading into file-wide line merges). It handles three forms:
+`parseUsingBodyClause` uses the tokenizer to walk the `__using__` body directly on the token stream. This avoids line-joining heuristics and correctly handles heredocs in moduledocs (which previously caused a regression where `bracketDepth` in line-based joining treated `#` inside markdown links as comments, cascading into file-wide line merges). It handles three forms:
 - `defmacro __using__` — standard form
 - `using opts do` — ExUnit.CaseTemplate form (only when `use ExUnit.CaseTemplate` is present)
-- Function delegation — when the body calls a local helper like `using_block(opts)`, `parseHelperQuoteBlock` finds the function definition and parses its `quote do` body
+- Function delegation — when the body calls a local helper like `using_block(opts)`, `parseHelperQuoteBody` finds the function definition and parses its `quote do` body
 
 ### Atom dispatch (`use MyAppWeb, :controller`)
 
@@ -138,7 +179,7 @@ The token walker cannot evaluate conditionals, so a `use` nested in a compile-ti
 
 `entry.bodies()` returns the ordinary body plus every dispatch target. `findModulesWhoseUsingImports` uses it, because the references slow path asks which modules *could* inject a name rather than which one a given `use` site selects.
 
-`lookupInUsingEntry(moduleName, fn, consumerOpts, visited)` is the recursive lookup. `lookupThroughUse` calls it with full consumer opts from `ExtractUsesWithOpts`. `useCallOpts` reads the `key: Module` pairs of a `use` call (`UseCall.Opts`), with the aliases resolved.
+`lookupUsing` returns both the provider and the matching heads from the same expansion. `useCallOpts` reads the `key: Module` pairs of a `use` call (`UseCall.Opts`), with the aliases resolved.
 
 ## Generated functions from BEAM files
 
@@ -202,14 +243,18 @@ For references, the parser records bare injected calls under the direct `use` mo
 
 ## References — injector scan
 
-References for use-injected functions use two paths, preferring the fast one:
+`findModulesWhoseUsingImports` discovers candidate injectors from the cached
+quotes, including nested uses and options. Two macros can import the same
+provider, so the use at the cursor alone cannot identify all references.
+A qualified call to an injector still belongs to the injector.
 
-1. **Fast path** — `ExtractUsesWithOpts` on the cursor file → `lookupInUsingEntry` with consumer opts → finds the injecting module in milliseconds. If found, the slow path is skipped entirely.
-2. **Slow path** — `findModulesWhoseUsingImports` scans all `__using__` cache entries codebase-wide for modules that statically import `targetModule`. Expensive (~30-65ms). Used for functions from statically-imported modules (e.g. `Ecto.Query` functions).
-
-Call sites are attributed to the **injecting module** in the store (not the defining module), so `LookupReferences(injectorMod, fn)` finds the actual call locations.
-
-An explicit definition in the consumer shadows a same-named injected function. `resolveBareFunctionModuleWithOrigin` preserves whether the winning definition came from the cursor file, preventing the fast path from widening an override to unrelated consumers. When multiple `use` declarations can inject the name, they are checked in reverse source order—the later declaration wins, matching `lookupThroughUse` and completion precedence.
+`usingMatcher` checks a single static injector once per arity. When options,
+dispatch, another injector or a direct import can change the answer, it
+checks the consumer’s scoped imports. Rename uses the same scoped directives
+to authorize individual columns. A literal key in `import unquote(mod)`
+shared by different providers cannot safely be renamed for just one of them.
+When the option has no default, Dexter checks the consumers to identify the
+provider before editing the key.
 
 ## Variable scoping (tree-sitter)
 
@@ -230,7 +275,7 @@ A function rename and find-references use one collector, `siteCollector.collect`
 3. the calls through a module whose `__using__` imports the module (`findModulesWhoseUsingImports`)
 4. `__MODULE__` calls, and the `@spec`, `@callback`, and `defoverridable` lines
 5. the bare calls in the module itself
-6. the `only:`/`except:` keys and the bare calls in the files that import the module (flagged `includeKeyword: true` where the name is a keyword key)
+6. the `only:`/`except:` keys and the bare calls in the files that import the module (`importCols` records the exact columns of both keys and calls)
 
 `renameFunctionEdits` collects the sites of each member of the rename family (see "Behaviour callback families"), then `planTextEdits` places the edits. `siteColumns` (in `rename_sites.go`) finds the columns on each line and checks each call's arity (`tokenArity`). It uses `findFunctionTokenColumns`, which skips keyword-syntax occurrences (`resource_type: value`); only `::` type separators pass through. Sites with `includeKeyword` use `findAllTokenColumns`, because their keyword keys are function names.
 

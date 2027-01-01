@@ -464,6 +464,51 @@ end
 	})
 }
 
+func TestListModuleFunctionsNamespaces(t *testing.T) {
+	s, dir := setupTestStore(t)
+	defer func() { _ = s.Close() }()
+	path := writeElixirFile(t, dir, "lib/tools.ex", `defmodule SharedLib.Tools do
+  @type status() :: :ok
+  def status(), do: :ok
+  def encode(:ok), do: :ok
+  def encode(other), do: other
+  @opaque encode(value) :: value
+  @typep token() :: :secret
+  def token(), do: :public
+  @type check() :: :ok
+  defp check(), do: :ok
+end
+`)
+	defs, _, err := parser.ParseFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.IndexFile(path, defs); err != nil {
+		t.Fatal(err)
+	}
+	for _, public := range []bool{true, false} {
+		rows, err := s.ListModuleFunctions("SharedLib.Tools", public)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, r := range rows {
+			got = append(got, r.Kind+" "+r.Function+"/"+strconv.Itoa(r.Arity))
+		}
+		// @typep is buffer-only. A private function is indexed but
+		// must never replace the public type with the same signature.
+		want := []string{"def encode/1", "def status/0", "def token/0", "opaque encode/1", "type check/0", "type status/0"}
+		if !public {
+			want = append(want, "defp check/0")
+		}
+		slices.Sort(want)
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Errorf("public=%t: got %v, want %v", public, got, want)
+		}
+	}
+}
+
 func TestListModuleFunctions(t *testing.T) {
 	s, dir := setupTestStore(t)
 	defer func() { _ = s.Close() }()

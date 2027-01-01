@@ -21,7 +21,7 @@ import (
 	"github.com/remoteoss/dexter/internal/version"
 )
 
-func setupTestServer(t *testing.T) (*Server, func()) {
+func setupTestServer(t testing.TB) (*Server, func()) {
 	t.Helper()
 	dir := t.TempDir()
 
@@ -49,7 +49,7 @@ func setupTestServer(t *testing.T) (*Server, func()) {
 	}
 }
 
-func indexFile(t *testing.T, s *store.Store, dir, relPath, content string) {
+func indexFile(t testing.TB, s *store.Store, dir, relPath, content string) {
 	t.Helper()
 	path := filepath.Join(dir, relPath)
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
@@ -419,6 +419,7 @@ end
 	indexFile(t, server.store, server.projectRoot, "lib/shared_lib/resource.ex", `defmodule SharedLib.Resource do
   use SharedLib.Generator
 
+  @type generated_action(value) :: value
   def source_action(value), do: value
 end
 `)
@@ -437,6 +438,11 @@ end
 	for _, label := range []string{"generated_action/1", "generated_action/2", "generated_macro/1"} {
 		if !hasCompletionItem(items, label) {
 			t.Errorf("expected %s from consumer BEAM, got %#v", label, items)
+		}
+	}
+	for _, item := range items {
+		if item.Label == "generated_action/1" && item.Kind != protocol.CompletionItemKindFunction {
+			t.Errorf("source type hid a compiled export: %+v", item)
 		}
 	}
 	// @doc false controls documentation, not visibility. Oban marks its generated
@@ -1947,8 +1953,7 @@ end
 end`
 	server.docs.Set(uri, src)
 
-	aliases := map[string]string{}
-	calls := ExtractUsesWithOpts(src, aliases)
+	calls := server.moduleLevelUses(NewTokenizedFile(src))
 	found := false
 	for _, c := range calls {
 		if c.Module == "MyApp.MoxBase" && c.Opts["mod"] == "MyApp.CustomMock" {
@@ -3030,7 +3035,7 @@ end
 		t.Fatal("expected references for expect with mod: Hammox override")
 	}
 
-	// Both files should be in the results (both use Remote.Mox to get expect)
+	// The consumers share an injector, but their expect/3 providers differ.
 	foundDefault, foundOverride := false, false
 	for _, loc := range locs {
 		locStr := string(loc.URI)
@@ -3041,8 +3046,8 @@ end
 			foundOverride = true
 		}
 	}
-	if !foundDefault {
-		t.Error("expected reference in default_test.ex")
+	if foundDefault {
+		t.Error("Hammox.expect must not include a call to Mox.expect in default_test.ex")
 	}
 	if !foundOverride {
 		t.Error("expected reference in override_test.ex")
@@ -3163,8 +3168,7 @@ end
 	bothURI := string(uri.File(bothPath))
 	server.docs.Set(bothURI, bothSrc)
 	tf := NewTokenizedFile(bothSrc)
-	aliases := tf.ExtractAliasesInScope(5)
-	if got := server.resolveBareFunctionModule(bothPath, bothSrc, tf, 5, "injected_action", aliases); got != "SharedLib.SecondWorker" {
+	if got := server.resolveCursorCall(bothPath, tf, 5, 6, "", "injected_action").declarationModule(); got != "SharedLib.SecondWorker" {
 		t.Fatalf("later use should win resolution: got %q", got)
 	}
 

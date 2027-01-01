@@ -26,7 +26,7 @@ func StaticDeclarationName(source []byte, tokens []Token, n, declarationIdx int)
 				return "", nameIdx, false
 			}
 		}
-		if op, _, ok := declarationOperator(source, tokens[:n], nameIdx+1); ok {
+		if op, _, ok := infixOperator(source, tokens[:n], nameIdx+1); ok {
 			return op, nameIdx + 1, true
 		}
 		if !isValidFuncNameToken(tokens[nameIdx].Kind) {
@@ -61,8 +61,8 @@ func StaticDeclarationName(source []byte, tokens []Token, n, declarationIdx int)
 	return name, nameIdx, true
 }
 
-// declarationOperator reads an infix operator after a head's left operand.
-func declarationOperator(source []byte, tokens []Token, i int) (string, int, bool) {
+// infixOperator reads a complete operator after its left operand.
+func infixOperator(source []byte, tokens []Token, i int) (string, int, bool) {
 	if i >= len(tokens) {
 		return "", i, false
 	}
@@ -192,6 +192,86 @@ func InlineDeclarationBodyStart(source []byte, tokens []Token, headEnd int) int 
 	return -1
 }
 
+func inlineBindingStart(source []byte, tokens []Token, start int) bool {
+	if start < 0 || start >= len(tokens) || tokens[start].Kind != TokOpenParen {
+		return false
+	}
+	colon := prevSigToken(tokens, start-1)
+	if colon < 1 || tokens[colon].Kind != TokColon || tokens[colon-1].Kind != TokIdent {
+		return false
+	}
+	switch TokenText(source, tokens[colon-1]) {
+	case "do", "else", "after", "rescue", "catch":
+		return true
+	}
+	return false
+}
+
+// PipeTargets are the names and receivers resolved before a grouped left
+// operand. In (import M; x) |> f(g()), g sees the import but f does not.
+type PipeTargets []Span
+
+func (targets PipeTargets) Contains(offset int) bool {
+	for _, target := range targets {
+		if offset < target.Start {
+			break
+		}
+		if offset < target.End {
+			return true
+		}
+	}
+	return false
+}
+
+func (targets *PipeTargets) add(source []byte, tokens []Token, from int) {
+	w := NewTokenWalker(source, tokens)
+	w.SetPos(from)
+	w.SkipToNextSig()
+	open := -1
+	for w.CurrentKind() == TokOpenParen {
+		open = w.Pos()
+		w.Advance()
+		w.SkipToNextSig()
+	}
+	if !w.More() {
+		return
+	}
+	name := w.Pos()
+	last := name
+	switch w.CurrentKind() {
+	case TokModule:
+		_, dot := CollectModuleName(source, tokens, len(tokens), name)
+		if fn := remoteFunctionToken(source, tokens, len(tokens), dot); fn >= 0 {
+			last = fn
+		}
+	case TokFn:
+		last = ScanBlockEnd(tokens, name) - 1
+	case TokOther:
+		// The entire capture in (&f(&1, g())).(h()) is the receiver.
+		// Only the explicit argument h() sees the left operand's imports.
+		if open >= 0 && w.CurrentText() == "&" {
+			if close := matchingClose(tokens, open); close >= 0 {
+				last = close
+			}
+		}
+	}
+	if end := pipeReceiverEnd(tokens, len(tokens), last, w.Depth()); end >= 0 {
+		last = end
+	}
+	*targets = append(*targets, Span{tokens[name].Start, tokens[last].End})
+}
+
+// ScanInlineBindings returns the token past a grouped keyword body and
+// any pipe targets that use the outer bindings. Ordinary parentheses do
+// not introduce a scope.
+func ScanInlineBindings(source []byte, tokens []Token, start int) (end int, targets PipeTargets) {
+	if !inlineBindingStart(source, tokens, start) {
+		return 0, nil
+	}
+	end = scanExpressionEnd(source, tokens, start, &targets)
+	return end, targets
+}
+
 // ScanDeclarationBody returns the half-open token range of a body given the
 // result of a declaration head scan. For a block, end is just after its `end`.
 // An inline declaration with options but no body has an empty range at the
@@ -227,13 +307,26 @@ func ScanBlockEnd(tokens []Token, open int) int {
 }
 
 func scanDeclarationExpressionEnd(source []byte, tokens []Token, from int) int {
+	return scanExpressionEnd(source, tokens, from, nil)
+}
+
+func scanExpressionEnd(source []byte, tokens []Token, from int, targets *PipeTargets) int {
 	w := NewTokenWalker(source, tokens)
 	w.SetPos(from)
 	last := -1
+	pipedGroup := targets != nil
 	for w.More() {
 		tok := w.Current()
 		if w.AtBalancedPoint() {
 			switch tok.Kind {
+			case TokComma:
+				if targets != nil {
+					return w.Pos()
+				}
+			case TokPipe:
+				if pipedGroup {
+					targets.add(source, tokens, w.Pos()+1)
+				}
 			case TokEOL:
 				next := NextSigToken(tokens, w.N, w.Pos()+1)
 				if !declarationExpressionContinues(source, tokens, last, next) {
@@ -243,9 +336,22 @@ func scanDeclarationExpressionEnd(source []byte, tokens []Token, from int) int {
 				continue
 			case TokEnd, TokCloseParen, TokCloseBracket, TokCloseBrace, TokCloseAngle:
 				return w.Pos()
-			case TokOther:
-				if w.CurrentText() == ";" {
+			case TokOther, TokIdent:
+				if tok.Kind == TokOther && w.CurrentText() == ";" {
 					return w.Pos()
+				}
+				// In (import M; x) == y |> f(), f sees M. Read the
+				// complete operator since <> binds more tightly than |>.
+				if pipedGroup && !FollowsDot(tokens, w.Pos()) {
+					if op, end, ok := infixOperator(source, tokens, w.Pos()); ok {
+						switch op {
+						case "==", "!=", "===", "!==", "<", ">", "<=", ">=", "=~", "&&", "||", "&&&", "|||", "and", "or", "|":
+							pipedGroup = false
+						}
+						last = end - 1
+						w.AdvanceTo(end)
+						continue
+					}
 				}
 			}
 		}
@@ -401,14 +507,137 @@ func ScanQuoteEnd(source []byte, tokens []Token, from int) int {
 // ScanQuoteBody returns the half-open token range of a quote body, including
 // a block's closing end. The options preceding do run outside the quote.
 func ScanQuoteBody(source []byte, tokens []Token, from int) (start, end int) {
+	start, end, _ = ScanQuoteBodyWithOptions(source, tokens, from)
+	return start, end
+}
+
+// ScanQuoteBodyWithOptions returns the half-open token range of a quote body
+// and whether unquote(...) is active inside it. bind_quoted: disables
+// unquoting by default, but an explicit unquote: option takes precedence.
+func ScanQuoteBodyWithOptions(source []byte, tokens []Token, from int) (start, end int, allowUnquote bool) {
 	do := ScanQuoteHead(source, tokens, from)
 	if do < 0 {
-		return from, from
+		return from, from, false
 	}
+	return scanQuoteBodyAt(source, tokens, from, do)
+}
+
+func scanQuoteBodyAt(source []byte, tokens []Token, from, do int) (start, end int, allowUnquote bool) {
+	var opts quoteOptions
+	opts.scan(source, tokens, from, do)
 	if tokens[do].Kind == TokDo {
-		return do + 1, ScanBlockEnd(tokens, do)
+		return do + 1, ScanBlockEnd(tokens, do), opts.allowUnquote()
 	}
-	return do + 2, inlineQuoteEnd(source, tokens, do)
+	start, end = do+2, inlineQuoteEnd(source, tokens, do)
+	// In an inline keyword list, do: need not be the last option. Any
+	// trailing quote option runs in the caller's scope outside the quoted AST.
+	if end > start {
+		body := source[tokens[start].Start:tokens[end-1].End]
+		if bytes.IndexByte(body, ':') >= 0 {
+			w := NewTokenWalker(source, tokens[:end])
+			w.SetPos(start)
+			for ; w.More(); w.Advance() {
+				if w.CurrentKind() != TokComma || !w.AtBalancedPoint() {
+					continue
+				}
+				key := NextSigToken(tokens, end, w.Pos()+1)
+				var optName string
+				if key+1 < end && tokens[key].Kind == TokIdent && tokens[key+1].Kind == TokColon {
+					optName = TokenText(source, tokens[key])
+				} else if key < end && tokens[key].Kind == TokOpenBrace {
+					k := NextSigToken(tokens, end, key+1)
+					comma := NextSigToken(tokens, end, k+1)
+					if comma < end && tokens[k].Kind == TokAtom && tokens[comma].Kind == TokComma {
+						optName = TokenText(source, tokens[k])[1:]
+					}
+				}
+				if isQuoteOptionKey(optName) {
+					opts.scan(source, tokens, key, end)
+					end = w.Pos()
+					return start, end, opts.allowUnquote()
+				}
+			}
+		}
+	}
+	return start, end, opts.allowUnquote()
+}
+
+func isQuoteOptionKey(name string) bool {
+	switch name {
+	case "unquote", "bind_quoted", "location", "context", "generated", "file", "line":
+		return true
+	}
+	return false
+}
+
+type quoteOptions struct {
+	bindQuoted bool
+	unquote    string
+}
+
+func (o quoteOptions) allowUnquote() bool {
+	return o.unquote == "true" || o.unquote == "" && !o.bindQuoted
+}
+
+func (o *quoteOptions) scan(source []byte, tokens []Token, from, limit int) {
+	if from >= limit || o.unquote != "" {
+		return
+	}
+	w := NewTokenWalker(source, tokens[:limit])
+	w.SetPos(from)
+	last := TokEOF
+	argDepth := 0
+	if tokens[from].Kind == TokOpenParen {
+		argDepth = 1
+	}
+	optionDepth := argDepth
+	for ; w.More(); w.Advance() {
+		kind := w.CurrentKind()
+		switch kind {
+		case TokOpenBracket:
+			if w.Depth() == argDepth && (w.Pos() == from || last == TokOpenParen || last == TokComma) {
+				optionDepth = argDepth + 1
+			}
+		case TokCloseBracket:
+			if w.Depth() == argDepth+1 {
+				optionDepth = argDepth
+			}
+		case TokIdent, TokOpenBrace:
+			if w.Depth() != optionDepth || w.BlockDepth() != 0 {
+				break
+			}
+			var key string
+			var value int
+			if kind == TokIdent && w.PeekKind(1) == TokColon {
+				key, value = w.CurrentText(), w.Pos()+2
+			} else if kind == TokOpenBrace {
+				k := NextSigToken(tokens, limit, w.Pos()+1)
+				comma := NextSigToken(tokens, limit, k+1)
+				if comma < limit && tokens[k].Kind == TokAtom && tokens[comma].Kind == TokComma {
+					key, value = TokenText(source, tokens[k])[1:], comma+1
+				}
+			}
+			switch key {
+			case "bind_quoted":
+				o.bindQuoted = true
+			case "unquote":
+				val := NextSigToken(tokens, limit, value)
+				for val < limit && tokens[val].Kind == TokOpenParen {
+					val = NextSigToken(tokens, limit, val+1)
+				}
+				if val < limit && tokens[val].Kind == TokIdent {
+					switch text := TokenText(source, tokens[val]); text {
+					case "true", "false":
+						o.unquote = text
+						return
+					}
+				}
+			}
+		case TokComment, TokEOL:
+			continue
+		}
+		last = kind
+	}
 }
 
 func inlineQuoteEnd(source []byte, tokens []Token, do int) int {
@@ -585,13 +814,158 @@ func ScanKeywordOptionValue(source []byte, tokens []Token, n, from int, key stri
 	return TokenText(source, tokens[afterColon]), afterColon + 1, true
 }
 
-// ScanImportOptionKeys returns the indexes of the keys of the only: and
-// except: lists of an import (`import Mod, only: [a: 1, b: 2]`), which can go
-// over several lines. from is the token after the module name. An only: atom
-// (:functions, :macros) gives no keys.
-func ScanImportOptionKeys(source []byte, tokens []Token, n, from int) (only, except []int) {
+// StartsSiblingBranch reports the boundaries that restore the enclosing
+// imports without changing block depth. A keyword key (else:) or a
+// qualified function (handler.after) is not a block boundary.
+func StartsSiblingBranch(source []byte, tokens []Token, i int) bool {
+	switch tokens[i].Kind {
+	case TokRightArrow:
+		return true
+	case TokWhen:
+		// A guard belongs to the new clause before its arrow. A when
+		// in a with generator or a declaration does not open a clause.
+		w := NewTokenWalker(source, tokens)
+		w.SetPos(i + 1)
+		for w.More() {
+			if w.AtBalancedPoint() {
+				switch w.CurrentKind() {
+				case TokRightArrow:
+					return true
+				case TokLeftArrow, TokDo, TokEnd, TokComma, TokCloseParen:
+					return false
+				}
+			}
+			w.Advance()
+		}
+	case TokIdent:
+		switch TokenText(source, tokens[i]) {
+		case "else", "after", "rescue", "catch":
+			return (i+1 >= len(tokens) || tokens[i+1].Kind != TokColon) && !FollowsDot(tokens, i)
+		}
+	}
+	return false
+}
+
+// ImportOptions describes one import. An empty only: list excludes all calls.
+type ImportOptions struct {
+	Kind string // "only", "except", or ""
+	All  string // :macros, :functions or :sigils
+	Keys []ImportKey
+}
+
+type ImportKey struct {
+	Name        string
+	Arity, Line int
+	Offset      int // byte offset of the name, excluding an atom's leading colon
+}
+
+// After returns the effective filter when importing the same module again.
+// An except: removes entries from the current selection. A fresh only: or
+// unrestricted import starts a new selection. Leave the written keys intact
+// for rename and the outer selection intact when leaving a nested block.
+func (o ImportOptions) After(previous ImportOptions) ImportOptions {
+	if o.Kind != "except" || previous.Kind == "" {
+		return o
+	}
+	if previous.Kind == "only" && previous.All == "" {
+		kept := ImportOptions{Kind: "only"}
+		for _, key := range previous.Keys {
+			if o.Allows(key.Name, key.Arity) {
+				kept.Keys = append(kept.Keys, key)
+			}
+		}
+		return kept
+	}
+	if o.All == "" {
+		o.All = previous.All
+	}
+	if previous.Kind == "except" {
+		o.Keys = append(previous.Keys[:len(previous.Keys):len(previous.Keys)], o.Keys...)
+	}
+	return o
+}
+
+// Allows checks an explicit name/arity filter. A caller without the arity
+// can still discard names absent from an only: list. A category such as
+// :macros needs the definition's kind, which is unavailable while indexing.
+func (o ImportOptions) Allows(name string, arity int) bool {
+	if o.All == ":sigils" && !strings.HasPrefix(name, "sigil_") {
+		return false
+	}
+	if o.Kind == "" || o.All != "" && o.Kind != "except" {
+		return true
+	}
+	for _, key := range o.Keys {
+		if key.Name == name && (arity < 0 || key.Arity < 0 || key.Arity == arity) {
+			return o.Kind == "only" || arity < 0
+		}
+	}
+	return o.Kind != "only"
+}
+
+// A bare imported call is only a candidate while parsing a
+// consumer. Preserve the restriction until the provider is available.
+const (
+	RefCallUsing     = "via_use" // distinct from a qualified call to the injector
+	RefCallImported  = "bare"
+	RefCallFunctions = "bare:functions"
+	RefCallMacros    = "bare:macros"
+)
+
+// ReferenceKind preserves a filter that needs the provider's definition.
+func (o ImportOptions) ReferenceKind() string {
+	switch o.All {
+	case ":functions":
+		return RefCallFunctions
+	case ":macros":
+		return RefCallMacros
+	}
+	return RefCallImported
+}
+
+// ImportFilterForRef recovers the part of a bare call's import filter
+// that could not be applied until the provider was indexed.
+func ImportFilterForRef(kind string) (ImportOptions, bool) {
+	switch kind {
+	case RefCallImported:
+		return ImportOptions{}, true
+	case RefCallFunctions:
+		return ImportOptions{All: ":functions"}, true
+	case RefCallMacros:
+		return ImportOptions{All: ":macros"}, true
+	}
+	return ImportOptions{}, false
+}
+
+// AllowsKind applies the part of the import filter that needs a
+// definition. The indexer may not have seen the provider yet.
+func (o ImportOptions) AllowsKind(kind string) bool {
+	if IsPrivateFunctionKind(kind) {
+		return false
+	}
+	switch o.All {
+	case ":functions", ":macros":
+		macro := kind == "defmacro" || kind == "defguard"
+		return macro == (o.All == ":macros")
+	}
+	return true
+}
+
+// DirectiveArgStart skips a directive and the opening parenthesis of
+// its call form. A space before a parenthesis starts a grouped argument.
+func DirectiveArgStart(tokens []Token, n, pos int) int {
+	j := NextSigToken(tokens, n, pos+1)
+	if j < n && tokens[j].Kind == TokOpenParen && tokens[j].Start == tokens[pos].End {
+		return NextSigToken(tokens, n, j+1)
+	}
+	return j
+}
+
+// ScanImportOptions reads only: and except: lists, including across lines.
+// from is the token after the module name.
+func ScanImportOptions(source []byte, tokens []Token, n, from int) (opts ImportOptions) {
 	if from >= n || tokens[from].Kind != TokComma {
-		return nil, nil
+		return opts
 	}
 	depth := 0
 	list := ""
@@ -599,12 +973,16 @@ func ScanImportOptionKeys(source []byte, tokens []Token, n, from int) (only, exc
 	for i := from + 1; i < n; i++ {
 		t := tokens[i]
 		switch t.Kind {
+		case TokOther:
+			if depth == 0 && isSemicolon(source, t) {
+				return opts
+			}
 		case TokEOF, TokDo, TokEnd:
-			return only, except
+			return opts
 		case TokEOL, TokComment:
 			// A statement goes on after a comma, a colon, or an open bracket.
 			if depth == 0 && lastSig != TokComma && lastSig != TokColon {
-				return only, except
+				return opts
 			}
 			continue
 		case TokOpenBracket, TokOpenParen, TokOpenBrace:
@@ -612,23 +990,32 @@ func ScanImportOptionKeys(source []byte, tokens []Token, n, from int) (only, exc
 		case TokCloseBracket, TokCloseParen, TokCloseBrace:
 			depth--
 			if depth < 0 {
-				return only, except
+				return opts
+			}
+		case TokAtom:
+			if depth == 0 && list == "only" {
+				opts.All = TokenText(source, t)
+			} else if depth == 2 && (list == "only" || list == "except") {
+				if a := TupleKeyArity(source, tokens[:n], i); a >= 0 {
+					opts.Keys = append(opts.Keys, ImportKey{Name: strings.TrimPrefix(TokenText(source, t), ":"), Arity: a, Line: t.Line, Offset: t.Start + 1})
+				}
 			}
 		case TokIdent:
 			if i+1 < n && tokens[i+1].Kind == TokColon {
 				switch name := TokenText(source, t); {
 				case depth == 0:
 					list = name
-				case depth == 1 && list == "only":
-					only = append(only, i)
-				case depth == 1 && list == "except":
-					except = append(except, i)
+					if list == "except" || list == "only" && opts.Kind != "except" {
+						opts.Kind = list
+					}
+				case depth == 1 && (list == "only" || list == "except"):
+					opts.Keys = append(opts.Keys, ImportKey{Name: name, Arity: keywordArity(source, tokens, n, i), Line: t.Line, Offset: t.Start})
 				}
 			}
 		}
 		lastSig = t.Kind
 	}
-	return only, except
+	return opts
 }
 
 // ScanMultiAliasChildren collects child module names from `alias Parent.{A, B}`.

@@ -47,9 +47,10 @@ import (
 // For example: `mod = Keyword.get(opts, :mod, Mox)` followed by `import unquote(mod)`
 // produces: {optKey: "mod", defaultMod: "Mox", kind: "import"}.
 type optBinding struct {
-	optKey     string // keyword key in opts (e.g. "mod")
-	defaultMod string // default module if opt not provided (e.g. "Mox"); empty if none; unknownOpt if it cannot be read
-	kind       string // "import" or "use"
+	callsBefore int    // literal uses preceding this dynamic use in the quote
+	optKey      string // keyword key in opts (e.g. "mod")
+	defaultMod  string // default module if opt not provided (e.g. "Mox"); empty if none; unknownOpt if it cannot be read
+	kind        string // "import" or "use"
 	// readEdits are the edits that the options had where the key was read:
 	// `opts = Keyword.put_new(opts, :mod, X)` before `Keyword.get(opts, :mod)`.
 	// An edit after the read does not change what it read.
@@ -330,6 +331,10 @@ type IndexCoordinator struct {
 	// injectedDelegates keeps the defdelegate facades of __using__ quotes;
 	// see injectedDelegatesTo.
 	injectedDelegates injectedDelegateCache
+	// The list of providers comes from the index. Their parsed bodies
+	// still check file mtimes on every lookup.
+	providersMu sync.Mutex
+	providers   usingProviders
 	// optionInjectors keeps the optionInjectors of the __using__ bodies,
 	// built again after each index write.
 	optionInjectors optionInjectorCache
@@ -860,40 +865,41 @@ func (s *Server) warmUsingCache() {
 // fillUsingCache is the work of warmUsingCache. The caller holds the warm-up
 // mark of the cache (beginWarm).
 func (s *Server) fillUsingCache() {
-	usingModules, err := s.store.LookupUsingModules()
-	if err != nil || len(usingModules) == 0 {
+	providers := s.usingProviders()
+	usingModules := providers.unique
+	if len(usingModules) == 0 {
 		return
 	}
 
-	usingModules = uniqueUsingModules(usingModules)
-
 	start := time.Now()
-	workers := runtime.NumCPU()
-	if workers > len(usingModules) {
-		workers = len(usingModules)
-	}
+	s.visitUsingProviders(providers, "cache", nil)
+	s.debugf("warmUsingCache: %d __using__ modules in %s", len(usingModules), time.Since(start).Round(time.Millisecond))
+}
 
-	var (
-		next atomic.Int64
-		wg   sync.WaitGroup
-	)
-	for w := 0; w < workers; w++ {
+// Bound both speculative and on-demand reads. Each worker owns its output
+// slots. Warm-up only populates the cache and needs no output slice.
+func (s *Server) visitUsingProviders(providers usingProviders, operation string, entries []usingEntryRef) {
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(runtime.NumCPU(), len(providers.unique)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer s.index.reporter.Recover("cache", "the warm-up of the __using__ cache")
+			defer s.index.reporter.Recover(operation, "the __using__ cache")
 			for {
 				i := int(next.Add(1)) - 1
-				if i >= len(usingModules) {
+				if i >= len(providers.unique) {
 					return
 				}
-				s.cachedUsingWithPath(usingModules[i].Module, usingModules[i].FilePath)
+				um := providers.unique[i]
+				entry := s.cachedUsingWithPath(um.Module, um.FilePath, providers.gen)
+				if entries != nil && entry != nil {
+					entries[i] = usingEntryRef{um.Module, entry}
+				}
 			}
 		}()
 	}
 	wg.Wait()
-
-	s.debugf("warmUsingCache: %d __using__ modules in %s", len(usingModules), time.Since(start).Round(time.Millisecond))
 }
 
 // uniqueUsingModules keeps one file for each module, with the rule of
@@ -2213,7 +2219,7 @@ func (s *Server) definition(ctx context.Context, params *protocol.DefinitionPara
 		return []protocol.Location{{URI: pathToURI(loc.FilePath), Range: lineRange(loc.Line - 1)}}, nil
 	}
 
-	exprCtx := tf.ExpressionAtCursor(lineNum, col)
+	exprCtx := s.expressionAtCursor(tf, lineNum, col)
 	if exprCtx.Empty() {
 		return nil, nil
 	}
@@ -2226,18 +2232,23 @@ func (s *Server) definition(ctx context.Context, params *protocol.DefinitionPara
 		return s.erlangDefinition(ctx, uriToPath(params.TextDocument.URI), erlModule, exprCtx.FunctionName)
 	}
 
-	expr := tf.ResolveModuleExpr(exprCtx.Expr(), lineNum)
-	moduleRef, functionName := ExtractModuleAndFunction(expr)
-
+	moduleRef, functionName := exprCtx.ModuleRef, exprCtx.FunctionName
 	if moduleRef != "" {
 		if aliasParent, inBlock := tf.ExtractAliasBlockParent(lineNum); inBlock {
 			moduleRef = aliasParent + "." + moduleRef
 		}
 	}
 
-	aliases := tf.ExtractAliasesInScope(lineNum)
-	s.mergeAliasesFromUseTokenized(tf, aliases)
-	s.debugf("Definition: expr=%q module=%q function=%q", expr, moduleRef, functionName)
+	s.debugf("Definition: module=%q function=%q", moduleRef, functionName)
+
+	isType := functionName != "" && tf.typeNameAt(lineNum, col)
+	if isType {
+		defs := s.cursorTypeDefinitions(uriToPath(params.TextDocument.URI), tf, lineNum, col, moduleRef, functionName)
+		if len(defs) > 0 || moduleRef != "" {
+			return storeResultsToLocations(defs), nil
+		}
+		// A type parameter can still resolve through the variable scan.
+	}
 
 	// Bare identifier — check variable first (cheap tree-sitter lookup), then functions
 	if moduleRef == "" {
@@ -2258,8 +2269,18 @@ func (s *Server) definition(ctx context.Context, params *protocol.DefinitionPara
 			}
 		}
 
-		currentModule := tf.FirstDefmodule()
-		fullModule := s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, functionName, aliases)
+		if isType {
+			return nil, nil
+		}
+		call, enclosing := s.resolveBareCursor(uriToPath(params.TextDocument.URI), tf, lineNum, col, functionName)
+		fullModule := call.module
+		if call.injector != "" {
+			return storeResultsToLocations(call.rows), nil
+		}
+		if len(call.generated) > 0 {
+			results, _ := s.generatedNameResults(fullModule, call.generated, NameLookupOptions{})
+			return storeResultsToLocations(results), nil
+		}
 		s.debugf("Definition: resolved bare %q -> %q", functionName, fullModule)
 		if fullModule == "" {
 			currentModule := s.store.LookupEnclosingModule(uriToPath(protocol.DocumentURI(docURI)), lineNum+1)
@@ -2278,48 +2299,25 @@ func (s *Server) definition(ctx context.Context, params *protocol.DefinitionPara
 			return nil, nil
 		}
 
-		// Current module — return buffer location directly (works before indexing).
-		// In a typespec the bare name is the type, everywhere else the function.
-		if fullModule == currentModule {
-			find := tf.FindFunctionDefinition
-			if tf.InTypespec(lineNum) {
-				find = tf.FindTypeDefinition
-			} else if arity, ok := tf.callArityAt(lineNum, col, functionName); ok {
-				// The heads of the module the call resolved to.
-				find = func(name string) (int, bool) { return tf.FindFunctionDefinitionArity(name, fullModule, arity) }
-			}
-			if line, found := find(functionName); found {
-				return []protocol.Location{{
-					URI:   params.TextDocument.URI,
-					Range: lineRange(line - 1),
-				}}, nil
-			}
+		if line, found := call.bufferLine(tf, enclosing); found {
+			return []protocol.Location{{URI: params.TextDocument.URI, Range: lineRange(line - 1)}}, nil
 		}
-
-		kind := NameKindCallable
-		if tf.InTypespec(lineNum) {
-			kind = NameKindType
+		if call.exact() && (!s.followDelegates || !allDelegates(call.rows)) {
+			return storeResultsToLocations(call.rows), nil
 		}
-		arity, hasArity := tf.callArityAt(lineNum, col, functionName)
 		results, err := s.LookupName(fullModule, functionName, NameLookupOptions{
-			Kind:            kind,
+			Kind:            NameKindCallable,
 			FollowDelegates: s.followDelegates,
-			External:        fullModule != extractEnclosingModuleFromTokens(tf.source, tf.tokens, lineNum),
-			CallArity:       arity,
-			HasArity:        hasArity,
+			External:        fullModule != enclosing,
+			CallArity:       call.arity,
+			HasArity:        call.arity >= 0,
 		})
 		if err == nil && len(results) > 0 {
 			s.debugf("Definition: found %d semantic result(s) for %s.%s", len(results), fullModule, functionName)
 			return nameLocationsToProtocol(results), nil
 		}
 
-		// Fallback for use-chain inline defs (not stored as module definitions)
-		if results := s.lookupThroughUse(text, functionName, aliases); len(results) > 0 {
-			s.debugf("Definition: found %d result(s) via current file use chain for %s", len(results), functionName)
-			return storeResultsToLocations(byKindForContext(tf, lineNum, results)), nil
-		}
-
-		currentModule = s.store.LookupEnclosingModule(uriToPath(protocol.DocumentURI(docURI)), lineNum+1)
+		currentModule := s.store.LookupEnclosingModule(uriToPath(protocol.DocumentURI(docURI)), lineNum+1)
 		if provider, functions, found := s.generatedSymbolInScope(currentModule, func() []string {
 			return s.enclosingBlockPath(docURI, lineNum, col)
 		}, functionName); found {
@@ -2338,18 +2336,17 @@ func (s *Server) definition(ctx context.Context, params *protocol.DefinitionPara
 		return nil, nil
 	}
 
-	// Module.function call — resolve aliases (including implicit nested-module aliases)
-	fullModule := s.resolveModuleWithNesting(moduleRef, aliases, uriToPath(params.TextDocument.URI), lineNum)
+	// Module.function call — resolve __MODULE__, aliases, and implicit nested-module aliases
+	fullModule := s.resolveCursorModule(tf, moduleRef, uriToPath(params.TextDocument.URI), lineNum, col, true)
+	if fullModule == "" {
+		return nil, nil
+	}
 	s.debugf("Definition: qualified call resolved %q -> %q", moduleRef, fullModule)
 
 	if functionName != "" {
-		kind := NameKindCallable
-		if tf.InTypespec(lineNum) {
-			kind = NameKindType
-		}
 		arity, hasArity := tf.callArityAt(lineNum, col, functionName)
 		results, err := s.LookupName(fullModule, functionName, NameLookupOptions{
-			Kind:             kind,
+			Kind:             NameKindCallable,
 			FollowDelegates:  s.followDelegates,
 			External:         fullModule != extractEnclosingModuleFromTokens(tf.source, tf.tokens, lineNum),
 			FallbackToModule: true,
@@ -2409,17 +2406,14 @@ func storeResultsToLocations(results []store.LookupResult) []protocol.Location {
 
 var typeKinds = map[string]bool{"type": true, "typep": true, "opaque": true}
 
-// privateKinds are definitions that only the defining module can call.
-var privateKinds = map[string]bool{"defp": true, "defmacrop": true, "defguardp": true}
-
 // publicOnly applies the same strict visibility rule as
 // store.LookupPublicFunction after a delegate lookup has followed the public
 // defdelegate to its final definition.
 func publicOnly(results []store.LookupResult) []store.LookupResult {
 	public := results[:0]
 	for _, r := range results {
-		switch r.Kind {
-		case "def", "defmacro", "defguard", "defdelegate", "defstruct", "defexception", "type", "opaque":
+		if parser.IsFunctionKind(r.Kind) && !parser.IsPrivateFunctionKind(r.Kind) ||
+			r.Kind == "defstruct" || r.Kind == "defexception" || r.Kind == "type" || r.Kind == "opaque" {
 			public = append(public, r)
 		}
 	}
@@ -2437,20 +2431,23 @@ func publicOnly(results []store.LookupResult) []store.LookupResult {
 // than none. Callers must apply this only when the call site's enclosing module
 // differs from the module that was looked up.
 func filterOutPrivate(results []store.LookupResult) []store.LookupResult {
-	var public []store.LookupResult
 	for _, r := range results {
-		if !privateKinds[r.Kind] {
-			public = append(public, r)
+		if !parser.IsPrivateFunctionKind(r.Kind) {
+			return filterPublic(results)
 		}
-	}
-	if len(public) > 0 {
-		return public
 	}
 	return results
 }
 
-// byKindForContext picks the definitions that match how the name is written:
-// types inside a typespec, everything else outside one.
+// Store lookups and quotedDefs.lookup both return request-owned slices.
+func filterPublic(results []store.LookupResult) []store.LookupResult {
+	return slices.DeleteFunc(results, func(r store.LookupResult) bool { return parser.IsPrivateFunctionKind(r.Kind) })
+}
+
+func filterCallables(results []store.LookupResult) []store.LookupResult {
+	return slices.DeleteFunc(results, func(r store.LookupResult) bool { return !parser.IsFunctionKind(r.Kind) })
+}
+
 // byArityAt keeps the results of the arity of the call of name at the
 // cursor, or all of them when it cannot be read or none has it: the hover on
 // `|> Oban.insert!()` is the one of the insert!/1 head, not of insert!/2.
@@ -2462,28 +2459,9 @@ func byArityAt(tf *TokenizedFile, lineNum, col int, name string, results []store
 	return filterArity(results, NameLookupOptions{CallArity: arity, HasArity: true})
 }
 
-func byKindForContext(tf *TokenizedFile, lineNum int, results []store.LookupResult) []store.LookupResult {
-	if tf.InTypespec(lineNum) {
-		return filterToTypes(results)
-	}
-	return filterOutTypes(results)
-}
-
-// filterToTypes is the mirror of filterOutTypes, for a name written inside a
-// typespec: there `Mod.schema()` names the type, so the type definitions are
-// the answer and a function of the same name is not. Results are returned
-// unchanged when the module declares no such type.
+// An unresolved type must not fall back to a function with the same name.
 func filterToTypes(results []store.LookupResult) []store.LookupResult {
-	var types []store.LookupResult
-	for _, r := range results {
-		if typeKinds[r.Kind] {
-			types = append(types, r)
-		}
-	}
-	if len(types) > 0 {
-		return types
-	}
-	return results
+	return slices.DeleteFunc(results, func(r store.LookupResult) bool { return !typeKinds[r.Kind] })
 }
 
 func filterOutTypes(results []store.LookupResult) []store.LookupResult {
@@ -3030,8 +3008,7 @@ func (s *Server) CodeAction(ctx context.Context, params *protocol.CodeActionPara
 		return nil, nil
 	}
 
-	aliases := tf.ExtractAliasesInScope(lineNum)
-	s.mergeAliasesFromUseTokenized(tf, aliases)
+	aliases := s.aliasesAt(tf, lineNum, col)
 
 	// Check if the first segment is already aliased — if so, the reference
 	// already resolves and no code action is needed.
@@ -3240,7 +3217,7 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 		Start: s.outPos(lines, lineNum, prefixStartCol),
 		End:   s.outPos(lines, lineNum, col),
 	}
-	inPipe := IsPipeContext(lines[lineNum], prefixStartCol)
+	inPipe := completionCtx.InPipe
 
 	// Erlang module/function completions (prefix starts with ":")
 	if strings.HasPrefix(prefix, ":") {
@@ -3312,21 +3289,19 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 	}
 
 	var items []protocol.CompletionItem
-
+	// Inspect the last typed byte: the cursor may sit on the newline
+	// immediately after an incomplete type name.
+	typeOnly := tf.typeNameAt(lineNum, col-1)
 	if moduleRef != "" && (afterDot || funcPrefix != "") {
-		aliases := tf.ExtractAliases()
-		s.mergeAliasesFromUseTokenized(tf, aliases)
-		resolved := resolveModule(moduleRef, aliases)
-		results, err := s.store.ListModuleFunctions(resolved, true)
+		resolved := s.resolveCursorModule(tf, moduleRef, filePath, lineNum, col, true)
+		if resolved == "" {
+			return nil, nil
+		}
+		results, err := s.store.CompleteModuleMembers(resolved, funcPrefix, typeOnly)
 		if err != nil {
 			return nil, nil
 		}
-		seen := make(map[string]bool, len(results))
-		for _, r := range results {
-			if funcPrefix != "" && !strings.HasPrefix(r.Function, funcPrefix) {
-				continue
-			}
-			seen[funcKey(r.Function, r.Arity)] = true
+		addMember := func(r store.CompletionResult) {
 			item := protocol.CompletionItem{
 				Label:  r.Function,
 				Kind:   kindToCompletionItemKind(r.Kind),
@@ -3340,11 +3315,31 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 			items = append(items, item)
 		}
 
-		s.addGeneratedFunctionCompletions(resolved, "", funcPrefix, seen, &items, inPipe, s.snippetSupport)
-		// What `use` injects, from source, when no current compiled module
-		// lists it: before the first compile, or after an edit since.
-		if !s.hasCurrentBeam(resolved) {
-			s.addInjectedFunctionCompletions(resolved, funcPrefix, seen, &items, inPipe)
+		if typeOnly {
+			for _, r := range results {
+				addMember(r)
+			}
+		} else {
+			seen := make(map[string]bool, len(results))
+			fallbackTypes := results[:0]
+			for _, r := range results {
+				if typeKinds[r.Kind] {
+					fallbackTypes = append(fallbackTypes, r)
+					continue
+				}
+				seen[funcKey(r.Function, r.Arity)] = true
+				addMember(r)
+			}
+			s.addGeneratedFunctionCompletions(resolved, "", funcPrefix, seen, &items, inPipe, s.snippetSupport)
+			if !s.hasCurrentBeam(resolved) {
+				s.addInjectedFunctionCompletions(resolved, funcPrefix, seen, &items, inPipe)
+			}
+			// As for a bare name, prefer any visible callable over a type.
+			for _, r := range fallbackTypes {
+				if !seen[funcKey(r.Function, r.Arity)] {
+					addMember(r)
+				}
+			}
 		}
 
 		if afterDot {
@@ -3360,8 +3355,7 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 			}
 		}
 	} else if moduleRef != "" {
-		aliases := tf.ExtractAliases()
-		s.mergeAliasesFromUseTokenized(tf, aliases)
+		aliases := s.aliasesAt(tf, lineNum, col)
 		seenModules := make(map[string]bool)
 
 		addModuleItem := func(label, detail string) {
@@ -3375,7 +3369,7 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 				Detail: detail,
 				TextEdit: &protocol.TextEdit{
 					Range:   prefixRange,
-					NewText: label,
+					NewText: strings.TrimPrefix(label, completionCtx.keepPrefix),
 				},
 			})
 		}
@@ -3402,12 +3396,13 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 		if dotIdx := strings.LastIndexByte(moduleRef, '.'); dotIdx >= 0 {
 			parentModule := moduleRef[:dotIdx]
 			segmentPrefix := moduleRef[dotIdx+1:]
-			resolved := resolveModule(parentModule, aliases)
-			segments, err := s.store.SearchSubmoduleSegments(resolved, segmentPrefix)
-			if err == nil {
-				for _, segment := range segments {
-					label := parentModule + "." + segment
-					addModuleItem(label, resolved+"."+segment)
+			if resolved := s.resolveCursorModule(tf, parentModule, filePath, lineNum, col, true); resolved != "" {
+				segments, err := s.store.SearchSubmoduleSegments(resolved, segmentPrefix)
+				if err == nil {
+					for _, segment := range segments {
+						label := parentModule + "." + segment
+						addModuleItem(label, resolved+"."+segment)
+					}
 				}
 			}
 		}
@@ -3421,52 +3416,47 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 		}
 	} else if funcPrefix != "" {
 		seen := make(map[string]bool)
-		aliases := tf.ExtractAliases()
-		s.mergeAliasesFromUseTokenized(tf, aliases)
-
-		for _, bf := range tf.FindBufferFunctions() {
-			key := funcKey(bf.Name, bf.Arity)
-			if strings.HasPrefix(bf.Name, funcPrefix) && !seen[key] {
-				seen[key] = true
-				item := protocol.CompletionItem{
-					Label:  bf.Name,
-					Kind:   kindToCompletionItemKind(bf.Kind),
-					Detail: bf.Kind,
-				}
-				applySnippet(&item, bf.Name, bf.Arity, bf.Params, bf.Kind, inPipe, s.snippetSupport)
-				items = append(items, item)
-			}
+		enclosing := extractEnclosingModuleFromTokens(tf.source, tf.tokens, lineNum)
+		var quotes quoteSpans
+		offset := parser.LineColToOffset(tf.lineStarts, lineNum, col)
+		if !typeOnly {
+			quotes.local(s, tf, enclosing, offset).addCompletions(funcPrefix, seen, &items, inPipe, s.snippetSupport)
 		}
-
-		imports := tf.ExtractImports()
-		imports = append(imports, "Kernel")
-		for _, mod := range imports {
-			mod = resolveModule(mod, aliases)
-			results, err := s.store.ListModuleFunctions(mod, true)
-			if err != nil {
+		addLocal := func(bf BufferFunction) {
+			key := funcKey(bf.Name, bf.Arity)
+			if seen[key] {
+				return
+			}
+			seen[key] = true
+			item := protocol.CompletionItem{Kind: kindToCompletionItemKind(bf.Kind), Detail: bf.Kind}
+			applySnippet(&item, bf.Name, bf.Arity, bf.Params, bf.Kind, inPipe, s.snippetSupport)
+			items = append(items, item)
+		}
+		local := findBufferFunctionsFromTokens(tf.source, tf.tokens, enclosing)
+		fallbackTypes := local[:0]
+		for _, bf := range local {
+			if !strings.HasPrefix(bf.Name, funcPrefix) {
 				continue
 			}
-			for _, r := range results {
-				if s.snippetSupport && elixirFormSnippets[r.Function] != "" {
-					continue
-				}
-				key := funcKey(r.Function, r.Arity)
-				if strings.HasPrefix(r.Function, funcPrefix) && !seen[key] {
-					seen[key] = true
-					item := protocol.CompletionItem{
-						Label:  r.Function,
-						Kind:   kindToCompletionItemKind(r.Kind),
-						Detail: r.Module + " (" + r.Kind + ")",
-						Data: map[string]interface{}{
-							"filePath": r.FilePath,
-							"line":     r.Line,
-						},
-					}
-					applySnippet(&item, r.Function, r.Arity, r.Params, r.Kind, inPipe, s.snippetSupport)
-					items = append(items, item)
-				}
+			if typeKinds[bf.Kind] == typeOnly {
+				addLocal(bf)
+			} else if !typeOnly {
+				fallbackTypes = append(fallbackTypes, bf)
 			}
-			s.addGeneratedFunctionCompletions(mod, "", funcPrefix, seen, &items, inPipe, s.snippetSupport)
+		}
+		if typeOnly {
+			return completionList(items), nil
+		}
+
+		scope := s.visibleImports(tf, lineNum, offset, enclosing)
+		for _, defs := range scope.inline {
+			defs.addCompletions(funcPrefix, seen, &items, inPipe, s.snippetSupport)
+		}
+		for _, imp := range scope.imports {
+			s.addImportCompletions(imp.module, imp.filter, funcPrefix, seen, &items, inPipe, s.snippetSupport)
+		}
+		if !hasKernelImport(scope.imports) {
+			s.addImportCompletions("Kernel", parser.ImportOptions{}, funcPrefix, seen, &items, inPipe, s.snippetSupport)
 		}
 		if currentModule := s.store.LookupEnclosingModule(filePath, lineNum+1); currentModule != "" {
 			s.addGeneratedFunctionCompletions(currentModule, "", funcPrefix, seen, &items, inPipe, s.snippetSupport)
@@ -3481,12 +3471,9 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 			}
 		}
 
-		// Check use-injected imports and inline defs (including transitive use chains)
-		visitedCompletion := make(map[string]bool)
-		useCalls := tf.ExtractUsesWithOpts(aliases)
-		for i := len(useCalls) - 1; i >= 0; i-- {
-			useCall := useCalls[i]
-			s.addCompletionsFromUsingFor(useCall.Module, useCall.dispatchAtom(), useCall.Opts, funcPrefix, seen, &items, visitedCompletion, inPipe, s.snippetSupport)
+		// Outside typespecs a type hint must not hide a visible function.
+		for _, bf := range fallbackTypes {
+			addLocal(bf)
 		}
 
 		// Variables in scope via tree-sitter
@@ -3537,14 +3524,14 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 		}
 	}
 
-	if len(items) == 0 {
-		return nil, nil
-	}
+	return completionList(items), nil
+}
 
-	return &protocol.CompletionList{
-		IsIncomplete: len(items) >= 100,
-		Items:        items,
-	}, nil
+func completionList(items []protocol.CompletionItem) *protocol.CompletionList {
+	if len(items) == 0 {
+		return nil
+	}
+	return &protocol.CompletionList{IsIncomplete: len(items) >= 100, Items: items}
 }
 
 // cachedUsing returns the parsed __using__ body for the given module name.
@@ -3552,7 +3539,7 @@ func (s *Server) Completion(ctx context.Context, params *protocol.CompletionPara
 // LookupModule is only called on the first access. The cache is invalidated
 // when the source file's mtime changes.
 func (s *Server) cachedUsing(moduleName string) *usingCacheEntry {
-	return s.cachedUsingWithPath(moduleName, "")
+	return s.cachedUsingWithPath(moduleName, "", 0)
 }
 
 // cachedUsingWithPath is like cachedUsing but accepts a known file path to
@@ -3569,10 +3556,14 @@ func (s *Server) cachedUsing(moduleName string) *usingCacheEntry {
 // make every use chain through it resolve to nothing for the life of the
 // daemon. A file that does not define the module is never cached, so a
 // request between a change and its reindex cannot keep another module's body.
-func (s *Server) cachedUsingWithPath(moduleName, knownPath string) *usingCacheEntry {
+func (s *Server) cachedUsingWithPath(moduleName, knownPath string, pathGen uint64) *usingCacheEntry {
 	// Recorded before any read of the index; see Store.WriteGeneration.
 	gen := s.store.WriteGeneration()
-	if knownPath != "" {
+	// A write between enumerating providers and starting this worker
+	// invalidates the path, even when the old file still exists.
+	if gen != pathGen {
+		knownPath = ""
+	} else if knownPath != "" {
 		knownPath = filepath.Clean(knownPath)
 	}
 	if entry, ok := s.usingCache.get(moduleName); ok {
@@ -3675,29 +3666,19 @@ func (s *Server) parseUsingFile(filePath, moduleName string) *usingCacheEntry {
 	}
 	hs := newHelperSource(text)
 	var bothKinds bool
-	imported, inlineDefs, transUses, transCalls, optBindings, aliases, derives, branchUses, optUses := hs.parseUsingBodyClause(false, &bothKinds)
+	primaryBody := hs.parseUsingBodyClause(false, &bothKinds)
 	var atomBody *usingBody
 	if bothKinds {
 		// `use Mod, :name` selects the other clause.
-		ai, ad, at, ac, ab, aa, adr, abu, aou := hs.parseUsingBodyClause(true, nil)
-		atomBody = &usingBody{imports: ai, inlineDefs: ad, transUses: at, optUses: aou, transCalls: ac, optBindings: ab, aliases: aa, derives: adr, branchUses: abu}
+		ab := hs.parseUsingBodyClause(true, nil)
+		atomBody = &ab
 	}
 	return &usingCacheEntry{
-		atomBody: atomBody,
-		mtime:    info.ModTime().UnixNano(),
-		filePath: filePath,
-		usingBody: usingBody{
-			imports:     imported,
-			inlineDefs:  inlineDefs,
-			transUses:   transUses,
-			optUses:     optUses,
-			transCalls:  transCalls,
-			optBindings: optBindings,
-			aliases:     aliases,
-			derives:     derives,
-			branchUses:  branchUses,
-		},
-		dispatch: hs.parseDispatchBodies(),
+		atomBody:  atomBody,
+		mtime:     info.ModTime().UnixNano(),
+		filePath:  filePath,
+		usingBody: primaryBody,
+		dispatch:  hs.parseDispatchBodies(),
 	}
 }
 
@@ -3708,59 +3689,6 @@ var singleDefmodulePattern = regexp.MustCompile(`\bdefmodule\s*\(?\s*([A-Za-z_][
 func definesOnlyModule(text, moduleName string) bool {
 	m := singleDefmodulePattern.FindStringSubmatch(text)
 	return m != nil && strings.TrimPrefix(m[1], "Elixir.") == moduleName
-}
-
-// lookupThroughUseOf looks up functionName through the `use` declarations in
-// fullModule's source file. This handles qualified calls like M.func() where
-// func is not defined directly in M but is injected by a macro M uses.
-func (s *Server) lookupThroughUseOf(fullModule, functionName string) []store.LookupResult {
-	return s.lookupThroughUseOfWithFollow(fullModule, functionName, s.followDelegates)
-}
-
-func (s *Server) lookupThroughUseOfWithFollow(fullModule, functionName string, followDelegates bool) []store.LookupResult {
-	modResults, err := s.store.LookupModule(fullModule)
-	if err != nil || len(modResults) == 0 {
-		return nil
-	}
-	fileText, _, ok := s.readFileText(modResults[0].FilePath)
-	if !ok {
-		return nil
-	}
-	// Only the module's own uses: one in a __using__ quote injects into the
-	// caller, not into this module, and another module of the file has its
-	// own.
-	return s.lookupThroughUseCalls(moduleUseCalls(fileText, fullModule), functionName, followDelegates)
-}
-
-// lookupThroughUse searches for functionName in definitions injected by `use`
-// declarations. Inline defs (defined directly in the quote do block) take
-// priority over imported ones. Later `use` declarations shadow earlier ones.
-// Transitive use chains (use inside __using__ body) are followed recursively.
-func (s *Server) lookupThroughUse(text, functionName string, aliases map[string]string) []store.LookupResult {
-	return s.lookupThroughUseWithFollow(text, functionName, aliases, s.followDelegates)
-}
-
-func (s *Server) lookupThroughUseWithFollow(text, functionName string, aliases map[string]string, followDelegates bool) []store.LookupResult {
-	return s.lookupThroughUseCalls(ExtractUsesWithOpts(text, aliases), functionName, followDelegates)
-}
-
-func (s *Server) lookupThroughUseCalls(useCalls []UseCall, functionName string, followDelegates bool) []store.LookupResult {
-	visited := make(map[string]bool)
-
-	for i := len(useCalls) - 1; i >= 0; i-- {
-		if result := s.lookupInUsingEntryForWithFollow(useCalls[i].Module, functionName, useCalls[i].dispatchAtom(), useCalls[i].Opts, visited, followDelegates); result != nil {
-			return result
-		}
-	}
-	return nil
-}
-
-// lookupInUsingEntry resolves functionName through a single module's __using__
-// body, then recurses into any transitive uses. The visited set prevents cycles.
-// consumerOpts are the keyword args from the `use Module, key: Val` call and
-// are used to resolve dynamic imports like `import unquote(mod)`.
-func (s *Server) lookupInUsingEntry(moduleName, functionName string, consumerOpts map[string]string, visited map[string]bool) []store.LookupResult {
-	return s.lookupInUsingEntryForWithFollow(moduleName, functionName, "", consumerOpts, visited, s.followDelegates)
 }
 
 // bodyFor picks the injected body for a `use` call. An ordinary __using__ has a
@@ -3801,47 +3729,11 @@ func (s *Server) unknownUseLocation(tf *TokenizedFile, lineNum int, functionName
 	if enclosing == "" {
 		return nil, false
 	}
-	_, use, ok := s.lookupThroughUseOfDetailed(enclosing, functionName, s.followDelegates)
-	if !ok {
+	_, use := s.lookupUseDefinition(callTarget{enclosing, functionName, -1}, NameLookupOptions{Kind: NameKindCallable})
+	if use.Line == 0 || !s.unknownChainCanInject(functionName) {
 		return nil, false
 	}
 	return []protocol.Location{{URI: pathToURI(use.FilePath), Range: lineRange(use.Line - 1)}}, true
-}
-
-// unknownChainKey marks, in the visited set of a use-chain lookup, that the
-// lookup met an option whose value it cannot read (see unknownOpt).
-const unknownChainKey = "\x00unknown-option"
-
-// lookupThroughUseOfDetailed is lookupThroughUseOfWithFollow that also
-// returns, when the lookup finds nothing because a use chain reads an option
-// that Dexter cannot know, the `use` line of the module that starts that
-// chain: a correct answer for the definition, where a default can be wrong.
-// Only the module's own uses count, not those of another module in its file.
-func (s *Server) lookupThroughUseOfDetailed(fullModule, functionName string, followDelegates bool) (results []store.LookupResult, unknownUse store.LookupResult, hasUnknown bool) {
-	modResults, err := s.store.LookupModule(fullModule)
-	if err != nil || len(modResults) == 0 {
-		return nil, store.LookupResult{}, false
-	}
-	fileText, _, ok := s.readFileText(modResults[0].FilePath)
-	if !ok {
-		return nil, store.LookupResult{}, false
-	}
-	calls := moduleUseCalls(fileText, fullModule)
-	visited := make(map[string]bool)
-	for i := len(calls) - 1; i >= 0; i-- {
-		if result := s.lookupInUsingEntryForWithFollow(calls[i].Module, functionName, calls[i].dispatchAtom(), calls[i].Opts, visited, followDelegates); result != nil {
-			return result, store.LookupResult{}, false
-		}
-		if visited[unknownChainKey] && !hasUnknown && calls[i].line > 0 {
-			unknownUse, hasUnknown = store.LookupResult{FilePath: modResults[0].FilePath, Line: calls[i].line, Kind: "use"}, true
-		}
-	}
-	if hasUnknown && !s.unknownChainCanInject(functionName) {
-		// A name that no chain can inject, such as a typo, is not the
-		// use's.
-		return nil, store.LookupResult{}, false
-	}
-	return nil, unknownUse, hasUnknown
 }
 
 // unknownChainCanInject reports whether a use chain whose module Dexter cannot
@@ -3857,15 +3749,21 @@ func (s *Server) unknownChainCanInject(name string) bool {
 	return err == nil && len(publicOnly(results)) > 0
 }
 
-// moduleUseCalls are the `use` calls of module in its file: a file can hold
-// several modules, each with its own uses.
-func moduleUseCalls(fileText, module string) []UseCall {
-	tf := NewTokenizedFile(fileText)
-	calls := tf.moduleUses()
-	owners := newModuleWalker(tf.source, tf.tokens)
-	kept := calls[:0]
-	for _, c := range calls {
-		if c.line == 0 || owners.atLine(c.line) == module {
+// The file cache owns calls. Most files have just one module; borrow its
+// slice and only allocate when the owner's uses straddle a nested module.
+func usesOfModule(calls []UseCall, module string) []UseCall {
+	var kept []UseCall
+	first := -1
+	for i, c := range calls {
+		if c.line != 0 && c.owner != module {
+			continue
+		}
+		if first < 0 {
+			first = i
+		}
+		if i == first+len(kept) {
+			kept = calls[first : i+1 : i+1]
+		} else {
 			kept = append(kept, c)
 		}
 	}
@@ -3909,167 +3807,23 @@ func beginUsingVisit(visited map[string]bool, key string) bool {
 	return true
 }
 
-// lookupInUsingEntryFor is lookupInUsingEntry with the dispatch atom from the
-// `use` site (empty for an ordinary `use Module`).
-func (s *Server) lookupInUsingEntryFor(moduleName, functionName, which string, consumerOpts map[string]string, visited map[string]bool) []store.LookupResult {
-	return s.lookupInUsingEntryForWithFollow(moduleName, functionName, which, consumerOpts, visited, s.followDelegates)
+// lookupUsing returns the provider and its matching definitions together.
+// A name can be imported from two different modules at different arities.
+func (s *Server) lookupUsing(moduleName, functionName, which string, consumerOpts map[string]string, arity int, follow bool) resolvedCall {
+	var expansion useExpansion
+	expansion.expand(s, scopedImport{}, moduleName, which, consumerOpts, &usePath{})
+	applyImportFilters(expansion.imports)
+	return expansion.activeAt(0).lookup(s, callTarget{moduleName, functionName, arity}, follow)
 }
 
-func (s *Server) lookupInUsingEntryForWithFollow(moduleName, functionName, which string, consumerOpts map[string]string, visited map[string]bool, followDelegates bool) []store.LookupResult {
-	if !beginUsingVisit(visited, usingVisitKey(moduleName, which, consumerOpts)) {
-		return nil
-	}
-
-	entry := s.cachedUsing(moduleName)
-	if entry == nil {
-		return nil
-	}
-	body := entry.bodyFor(which)
-	if body == nil {
-		return nil
-	}
-
-	// Inline defs take priority: directly injected by the quote do block
-	if defs, ok := body.inlineDefs[functionName]; ok {
-		var results []store.LookupResult
-		for _, d := range defs {
-			results = append(results, store.LookupResult{FilePath: entry.filePath, Line: d.line, Arity: d.arity, Kind: d.kind})
-		}
-		return results
-	}
-
-	// Static imports
-	for j := len(body.imports) - 1; j >= 0; j-- {
-		var results []store.LookupResult
-		var err error
-		if followDelegates {
-			results, err = s.store.LookupFollowDelegate(body.imports[j], functionName)
-			results = publicOnly(results)
-		} else {
-			results, err = s.store.LookupPublicFunction(body.imports[j], functionName)
-		}
-		if err != nil || len(results) == 0 {
-			continue
-		}
-		return results
-	}
-
-	// Dynamic imports/uses driven by opts (e.g. `import unquote(mod)`)
-	for _, b := range body.optBindings {
-		mod, _ := bindingModule(b, consumerOpts)
-		if bindingUnknown(b, consumerOpts) {
-			visited[unknownChainKey] = true
-		}
-		if mod == "" {
-			continue
-		}
-		switch b.kind {
-		case "import":
-			var results []store.LookupResult
-			var err error
-			if followDelegates {
-				results, err = s.store.LookupFollowDelegate(mod, functionName)
-				results = publicOnly(results)
-			} else {
-				results, err = s.store.LookupPublicFunction(mod, functionName)
-			}
-			if err == nil && len(results) > 0 {
-				return results
-			}
-		case "use":
-			if result := s.lookupInUsingEntryForWithFollow(mod, functionName, "", bindingOpts(b, consumerOpts), visited, followDelegates); result != nil {
-				return result
-			}
+func (q quotedDefs) lookup(name string, arity int) []store.LookupResult {
+	var rows []store.LookupResult
+	for _, d := range q.defs[name] {
+		if q.visible(d) && (arity < 0 || d.arity == arity) {
+			rows = append(rows, store.LookupResult{Module: q.module, FilePath: q.path, Line: d.line, Arity: d.arity, Kind: d.kind})
 		}
 	}
-
-	// Transitive uses: use Module inside the __using__ body (double-use chains)
-	for k := len(body.transCalls) - 1; k >= 0; k-- {
-		call := body.transCalls[k]
-		if result := s.lookupInUsingEntryForWithFollow(call.Module, functionName, call.dispatchAtom(), callOpts(call, consumerOpts), visited, followDelegates); result != nil {
-			return result
-		}
-	}
-	for k := len(body.transUses) - 1; k >= 0; k-- {
-		if body.hasTransCall(body.transUses[k]) {
-			continue
-		}
-		if result := s.lookupInUsingEntryForWithFollow(body.transUses[k], functionName, "", nil, visited, followDelegates); result != nil {
-			return result
-		}
-	}
-
-	return nil
-}
-
-// resolveModuleViaUseChain returns the module name that provides functionName
-// resolveModuleViaUseChainWithOpts is like resolveModuleViaUseChain but uses
-// consumer-provided opts to resolve dynamic imports (e.g. `import unquote(mod)`).
-func (s *Server) resolveModuleViaUseChainWithOpts(moduleName, functionName string, consumerOpts map[string]string, visited map[string]bool) string {
-	return s.resolveModuleViaUseChainFor(moduleName, functionName, "", consumerOpts, visited)
-}
-
-// resolveModuleViaUseChainFor is resolveModuleViaUseChainWithOpts with the
-// dispatch atom from the `use` site (empty for an ordinary `use Module`).
-func (s *Server) resolveModuleViaUseChainFor(moduleName, functionName, which string, consumerOpts map[string]string, visited map[string]bool) string {
-	if !beginUsingVisit(visited, usingVisitKey(moduleName, which, consumerOpts)) {
-		return ""
-	}
-
-	entry := s.cachedUsing(moduleName)
-	if entry == nil {
-		return ""
-	}
-	body := entry.bodyFor(which)
-	if body == nil {
-		return ""
-	}
-
-	// Functions defined directly in the quote do block belong to the module
-	// that injected them, not to any imported module.
-	if _, ok := body.inlineDefs[functionName]; ok {
-		return moduleName
-	}
-
-	for j := len(body.imports) - 1; j >= 0; j-- {
-		if results, err := s.store.LookupPublicFunction(body.imports[j], functionName); err == nil && len(results) > 0 {
-			return body.imports[j]
-		}
-	}
-
-	for _, b := range body.optBindings {
-		mod, _ := bindingModule(b, consumerOpts)
-		if mod == "" {
-			continue
-		}
-		switch b.kind {
-		case "import":
-			if results, err := s.store.LookupPublicFunction(mod, functionName); err == nil && len(results) > 0 {
-				return mod
-			}
-		case "use":
-			if m := s.resolveModuleViaUseChainWithOpts(mod, functionName, bindingOpts(b, consumerOpts), visited); m != "" {
-				return m
-			}
-		}
-	}
-
-	for k := len(body.transCalls) - 1; k >= 0; k-- {
-		call := body.transCalls[k]
-		if mod := s.resolveModuleViaUseChainFor(call.Module, functionName, call.dispatchAtom(), callOpts(call, consumerOpts), visited); mod != "" {
-			return mod
-		}
-	}
-	for k := len(body.transUses) - 1; k >= 0; k-- {
-		if body.hasTransCall(body.transUses[k]) {
-			continue
-		}
-		if mod := s.resolveModuleViaUseChainWithOpts(body.transUses[k], functionName, nil, visited); mod != "" {
-			return mod
-		}
-	}
-
-	return ""
+	return rows
 }
 
 // usingEntryRef pairs a module with its parsed __using__ entry.
@@ -4084,29 +3838,9 @@ type usingEntryRef struct {
 // is dominated by I/O rather than parsing.
 func (s *Server) loadUsingEntries() []usingEntryRef {
 	s.usingCache.waitWarm()
-	usingModules, err := s.store.LookupUsingModules()
-	if err != nil {
-		return nil
-	}
-	usingModules = uniqueUsingModules(usingModules)
-
-	entries := make([]usingEntryRef, len(usingModules))
-	var wg sync.WaitGroup
-	for i, um := range usingModules {
-		wg.Add(1)
-		go func(i int, mod, path string) {
-			defer wg.Done()
-			defer s.index.reporter.Recover("request", "the __using__ cache")
-			// The file path from the index skips the per-module LookupModule
-			// query on a cache miss.
-			entry := s.cachedUsingWithPath(mod, path)
-			if entry != nil {
-				entries[i] = usingEntryRef{mod, entry}
-			}
-		}(i, um.Module, um.FilePath)
-	}
-	wg.Wait()
-
+	providers := s.usingProviders()
+	entries := make([]usingEntryRef, len(providers.unique))
+	s.visitUsingProviders(providers, "request", entries)
 	n := 0
 	for _, c := range entries {
 		if c.entry != nil {
@@ -4117,12 +3851,57 @@ func (s *Server) loadUsingEntries() []usingEntryRef {
 	return entries[:n]
 }
 
-// closeOverUsingChain walks the use chain upward from direct: if B.__using__
-// uses one of the direct modules, and A.__using__ uses B, both join the set.
+// openInjectorUsersFor returns open option-bound wrappers used in files that
+// reference targetModule directly or via an injected alias, using point
+// lookups (Function == "") so bystander function calls are never scanned.
+func (s *Server) openInjectorUsersFor(targetModule string, graph optionInjectors) []string {
+	if s == nil || s.store == nil || len(graph.openUsers) == 0 {
+		return nil
+	}
+	refs, _ := s.store.LookupReferences(targetModule, "")
+	var out []string
+	check := func(rows []store.ReferenceResult) {
+		for _, r := range rows {
+			for _, mod := range graph.openUsers[r.FilePath] {
+				if !slices.Contains(out, mod) {
+					out = append(out, mod)
+				}
+			}
+		}
+	}
+	check(refs)
+	if len(refs) > 0 {
+		adapted := make([]store.ModuleReferenceResult, 0, len(refs))
+		for _, r := range refs {
+			adapted = append(adapted, store.ModuleReferenceResult{Module: targetModule, FilePath: r.FilePath, Line: r.Line, Kind: r.Kind})
+		}
+		for _, ia := range s.findInjectedAliasesFor(targetModule, adapted) {
+			if targetModule == ia.module || strings.HasPrefix(targetModule, ia.module+".") {
+				written := ia.shortName + targetModule[len(ia.module):]
+				shortRefs, _ := s.store.LookupReferences(written, "")
+				check(shortRefs)
+			}
+		}
+	}
+	return out
+}
+
+// closeOverUsingChain walks the use chain upward from direct, including both
+// static transitive uses and dynamic `use unquote(mod)` wrappers.
 // seen must already hold the direct modules.
-func closeOverUsingChain(entries []usingEntryRef, direct []string, seen map[string]bool) []string {
+func (s *Server) closeOverUsingChain(entries []usingEntryRef, direct []string, seen map[string]bool) []string {
 	all := append([]string{}, direct...)
 	queue := append([]string{}, direct...)
+	var graph optionInjectors
+	hasGraph := false
+
+	add := func(mod string) {
+		if !seen[mod] {
+			seen[mod] = true
+			all = append(all, mod)
+			queue = append(queue, mod)
+		}
+	}
 
 	for len(queue) > 0 {
 		current := queue[0]
@@ -4136,9 +3915,7 @@ func closeOverUsingChain(entries []usingEntryRef, direct []string, seen map[stri
 				found := false
 				for _, tu := range body.graphUses() {
 					if tu == current {
-						seen[c.module] = true
-						all = append(all, c.module)
-						queue = append(queue, c.module)
+						add(c.module)
 						found = true
 						break
 					}
@@ -4146,6 +3923,18 @@ func closeOverUsingChain(entries []usingEntryRef, direct []string, seen map[stri
 				if found {
 					break
 				}
+			}
+		}
+		if s != nil && s.store != nil {
+			if !hasGraph {
+				graph = s.optionInjectorGraph()
+				hasGraph = true
+			}
+			for _, mod := range graph.users[current] {
+				add(mod)
+			}
+			for _, mod := range s.openInjectorUsersFor(current, graph) {
+				add(mod)
 			}
 		}
 	}
@@ -4162,16 +3951,22 @@ func closeOverUsingChain(entries []usingEntryRef, direct []string, seen map[stri
 // modules like String), this iterates over the small set of modules that
 // define __using__ and checks their cached import/transUse lists.
 func (s *Server) findModulesWhoseUsingImports(targetModule string) []string {
-	entries := s.loadUsingEntries()
+	return s.usingImporters(s.loadUsingEntries(), map[string]bool{targetModule: true})
+}
 
-	// Step 1: Find modules whose __using__ directly imports targetModule.
+// A single quote can export the same declaration through many consumers.
+// Search the cached bodies once for all their importers.
+func (s *Server) usingImporters(entries []usingEntryRef, targets map[string]bool) []string {
+	// Step 1: Find modules whose __using__ directly imports a target.
 	seen := make(map[string]bool)
 	var directInjectors []string
+	dynamic := false
 	for _, c := range entries {
 		for _, body := range c.entry.bodies() {
 			found := false
 			for _, imp := range body.imports {
-				if imp == targetModule {
+				dynamic = dynamic || imp.binding != nil
+				if targets[imp.module] || imp.binding != nil && targets[imp.binding.defaultMod] {
 					directInjectors = append(directInjectors, c.module)
 					seen[c.module] = true
 					found = true
@@ -4184,13 +3979,26 @@ func (s *Server) findModulesWhoseUsingImports(targetModule string) []string {
 		}
 	}
 
+	// An import unquote(mod) can take its module from the consumer.
+	// Restrict those candidates to users whose file names the target.
+	if dynamic {
+		graph := s.optionInjectorGraph()
+		for target := range targets {
+			for _, mod := range s.openInjectorUsersFor(target, graph) {
+				if !seen[mod] {
+					directInjectors = append(directInjectors, mod)
+					seen[mod] = true
+				}
+			}
+		}
+	}
 	if len(directInjectors) == 0 {
 		return nil
 	}
 
 	// Step 2: Walk upward — find modules whose __using__ transitively uses
-	// any of the direct injectors (via transUses in __using__ bodies).
-	return closeOverUsingChain(entries, directInjectors, seen)
+	// any of the direct injectors (via transUses or dynamic use unquote).
+	return s.closeOverUsingChain(entries, directInjectors, seen)
 }
 
 // injectedAlias is an alias that a __using__ block puts in the scope of every
@@ -4205,6 +4013,7 @@ type injectedAlias struct {
 
 type injectedAliasReference struct {
 	store.ModuleReferenceResult
+	arity   int
 	written string
 	columns []int
 }
@@ -4369,78 +4178,32 @@ func (s *Server) usingInjectsAlias(module, which string, consumerOpts map[string
 	return false
 }
 
-// lexicalScopeAt returns stable token positions for the block ancestry at a
-// 1-based line, or immediately before beforeToken when it is non-negative. A
-// token position is necessary for directives on lines that also open or close
-// another block.
-func lexicalScopeAt(tf *TokenizedFile, line, beforeToken int) []int {
-	w := parser.NewTokenWalker(tf.source, tf.tokens)
-	stack := make([]int, 0, 8)
-	typespecEnd := -1
-	for w.More() {
-		tok := w.Current()
-		if (beforeToken >= 0 && w.Pos() >= beforeToken) || (beforeToken < 0 && tok.Line > line) {
-			break
-		}
-		switch tok.Kind {
-		case parser.TokAttrType, parser.TokAttrSpec, parser.TokAttrCallback:
-			typespecEnd = parser.ScanTypespecEnd(tf.source, tf.tokens, tf.n, w.Pos())
-		case parser.TokDo, parser.TokFn:
-			// `do:` and `fn:` keyword keys do not open blocks.
-			next := parser.NextSigToken(tf.tokens, tf.n, w.Pos()+1)
-			if next >= tf.n || tf.tokens[next].Kind != parser.TokColon {
-				stack = append(stack, w.Pos())
-			}
-		case parser.TokEnd:
-			if len(stack) > 0 {
-				stack = stack[:len(stack)-1]
-			}
-		case parser.TokRightArrow:
-			if w.Depth() == 0 && w.Pos() >= typespecEnd && len(stack) > 0 {
-				stack[len(stack)-1] = w.Pos()
-			}
-		case parser.TokIdent:
-			switch w.CurrentText() {
-			case "else", "rescue", "catch", "after":
-				next := parser.NextSigToken(tf.tokens, tf.n, w.Pos()+1)
-				if w.Pos() >= typespecEnd && len(stack) > 0 && (next >= tf.n || tf.tokens[next].Kind != parser.TokColon) {
-					stack[len(stack)-1] = w.Pos()
-				}
-			}
-		}
-		w.Advance()
-	}
-	return stack
+// Both views are immutable. A module defined in multiple files has one
+// preferred source for body lookup, but every file can contain an alias.
+type usingProviders struct {
+	gen    uint64
+	unique []store.UsingModule
+	byFile map[string][]string
 }
 
-// moduleEncloses reports whether a `use` written in outer can inject into a
-// reference written in inner: the same module, or one nested inside it, since
-// an injected alias is lexically scoped like a written one. Name nesting is
-// necessary but not sufficient — two top-level modules can be named MyApp.A
-// and MyApp.A.B — so the caller still checks scopeContains on the same file.
-func moduleEncloses(outer, inner string) bool {
-	return outer == inner || strings.HasPrefix(inner, outer+".")
-}
-
-func scopeContains(scope, parent []int) bool {
-	if len(scope) < len(parent) {
-		return false
-	}
-	for i := range parent {
-		if scope[i] != parent[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// usingModulesByFile groups the modules that inject a body into their users by
-// the file that holds them. The __using__ definitions come from one small
-// indexed query, served by the partial index on them.
 func (s *Server) usingModulesByFile() map[string][]string {
+	return s.usingProviders().byFile
+}
+
+// Read the provider rows once per index generation. A references request
+// looks for imported names and injected aliases concurrently, so share the
+// result even on the first read after a write.
+func (s *Server) usingProviders() usingProviders {
+	c := s.index
+	c.providersMu.Lock()
+	defer c.providersMu.Unlock()
+	gen := s.store.WriteGeneration()
+	if c.providers.byFile != nil && c.providers.gen == gen {
+		return c.providers
+	}
 	usingModules, err := s.store.LookupUsingModules()
 	if err != nil {
-		return nil
+		return usingProviders{}
 	}
 	byFile := make(map[string][]string, len(usingModules))
 	for _, um := range usingModules {
@@ -4454,21 +4217,17 @@ func (s *Server) usingModulesByFile() map[string][]string {
 	// just as cheaply.
 	caseTemplates, err := s.store.LookupCaseTemplateModules()
 	if err != nil {
-		return byFile
+		return usingProviders{gen: gen, unique: uniqueUsingModules(usingModules), byFile: byFile} // Retry the failed query on the next request.
 	}
 	for _, ct := range caseTemplates {
-		alreadyPresent := false
-		for _, mod := range byFile[ct.FilePath] {
-			if mod == ct.Module {
-				alreadyPresent = true
-				break
-			}
-		}
-		if !alreadyPresent {
+		if !slices.Contains(byFile[ct.FilePath], ct.Module) {
 			byFile[ct.FilePath] = append(byFile[ct.FilePath], ct.Module)
 		}
+		usingModules = append(usingModules, store.UsingModule{Module: ct.Module, FilePath: ct.FilePath})
 	}
-	return byFile
+	providers := usingProviders{gen: gen, unique: uniqueUsingModules(usingModules), byFile: byFile}
+	c.providers = providers
+	return providers
 }
 
 // closeOverInjectors walks the use chain upward: a module whose own __using__
@@ -4561,8 +4320,9 @@ type optionInjectors struct {
 	// openUsers maps a file to the open wrappers that it uses: in such a
 	// file, a reference to a module (`use Wrapper, base: Injector`) can
 	// select that module.
-	openUsers map[string][]string
-	users     map[string][]string
+	openUsers      map[string][]string
+	users          map[string][]string
+	aliasProviders []string // modules that can introduce an alias, directly or via another use
 }
 
 type optionInjectorCache struct {
@@ -4595,16 +4355,26 @@ func (s *Server) buildOptionInjectorGraph() optionInjectors {
 	g := optionInjectors{users: make(map[string][]string), openUsers: make(map[string][]string)}
 	entries := s.loadUsingEntries()
 	open := make(map[string]bool)
+	aliases := make(map[string]bool)
 	for _, e := range entries {
 		for _, body := range e.entry.bodies() {
+			if len(body.aliasSteps) != 0 {
+				aliases[e.module] = true
+			}
 			for _, m := range body.optUses {
 				g.users[m] = append(g.users[m], e.module)
+			}
+			for _, imp := range body.imports {
+				if imp.binding != nil {
+					open[e.module] = true
+				}
 			}
 			for _, b := range body.optBindings {
 				if b.kind != "use" {
 					continue
 				}
 				open[e.module] = true
+				aliases[e.module] = true // dynamic use can select an alias provider
 				if b.defaultMod != "" && b.defaultMod != unknownOpt {
 					g.users[b.defaultMod] = append(g.users[b.defaultMod], e.module)
 				}
@@ -4615,57 +4385,198 @@ func (s *Server) buildOptionInjectorGraph() optionInjectors {
 	for changed := true; changed; {
 		changed = false
 		for _, e := range entries {
-			if open[e.module] {
+			if open[e.module] && aliases[e.module] {
 				continue
 			}
 			for _, body := range e.entry.bodies() {
+				if !aliases[e.module] {
+					for _, mod := range body.transUses {
+						if aliases[mod] {
+							aliases[e.module], changed = true, true
+							break
+						}
+					}
+				}
 				for _, c := range body.transCalls {
-					if c.forwardOpts && open[c.Module] {
+					if !open[e.module] && c.forwardOpts && open[c.Module] {
 						open[e.module], changed = true, true
 					}
 				}
 			}
 		}
 	}
+	g.aliasProviders = slices.Collect(maps.Keys(aliases))
+	if len(open) == 0 {
+		return g
+	}
+	// An earlier use can supply both the wrapper name and an option.
+	// Index rows still use the short spelling. These are candidates only;
+	// the binding at the call decides which module actually supplied it.
+	wrappers := make(map[string][]string, len(open))
 	for mod := range open {
-		refs, err := s.store.LookupReferences(mod, "")
+		wrappers[mod] = []string{mod}
+	}
+	for _, e := range entries {
+		for _, body := range e.entry.bodies() {
+			for short, full := range body.aliases {
+				for openMod := range open {
+					if openMod == full || strings.HasPrefix(openMod, full+".") {
+						written := short + openMod[len(full):]
+						if !slices.Contains(wrappers[written], openMod) {
+							wrappers[written] = append(wrappers[written], openMod)
+						}
+					}
+				}
+			}
+		}
+	}
+	for written, modules := range wrappers {
+		refs, err := s.store.LookupReferences(written, "")
 		if err != nil {
 			continue
 		}
 		for _, r := range refs {
-			if r.Kind == "use" && !slices.Contains(g.openUsers[r.FilePath], mod) {
-				g.openUsers[r.FilePath] = append(g.openUsers[r.FilePath], mod)
+			if r.Kind != "use" {
+				continue
+			}
+			for _, mod := range modules {
+				if !slices.Contains(g.openUsers[r.FilePath], mod) {
+					g.openUsers[r.FilePath] = append(g.openUsers[r.FilePath], mod)
+				}
 			}
 		}
 	}
 	return g
 }
 
-// injectedAliasRefs returns indexed references that name targetModule, or a
-// module under it, through an alias injected by a __using__ block. The files
-// holding them declare no alias of their own, so the index has them under the
-// bare short name and a lookup for the target's full name cannot see them.
-//
-// Only files that actually `use` an injector are kept: the same short name
-// written in a file with no such `use` is a different module.
-// A functionName narrows the result to calls of that function through the
-// injected alias (`Repo.all(...)` for MyApp.Repo.all); empty matches the
-// module itself and every module under it.
-func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs []store.ModuleReferenceResult, moduleSitesOnly bool) []injectedAliasReference {
+// filterOverriddenDirectCallRefs drops indexed qualified call rows where an
+// earlier local alias was overridden before the call by a `use`-injected alias.
+// Files with no preceding `use` line are kept without reading or tokenizing.
+func (s *Server) filterOverriddenDirectCallRefs(module, function string, refs []store.ReferenceResult) []store.ReferenceResult {
+	return s.filterOverriddenDirectCallRefsInModules([]string{module}, function, refs)
+}
+
+// Token storage is borrowed only for one file at a time. No editor buffer
+// or document cache retains it, and FileParser drops oversized buffers.
+var referenceParsers = sync.Pool{New: func() any { return new(parser.FileParser) }}
+
+func (s *Server) filterOverriddenDirectCallRefsInModules(modules []string, function string, refs []store.ReferenceResult) []store.ReferenceResult {
+	if function == "" || !slices.ContainsFunc(refs, func(r store.ReferenceResult) bool { return r.Kind == "call" }) {
+		return refs
+	}
+	// The first injected alias must come from a use the index can resolve.
+	// Only that use and later calls in its file can require source inspection.
+	lines, err := s.store.AliasUseLines(modules, function, s.optionInjectorGraph().aliasProviders)
+	if err == nil && len(lines) == 0 {
+		return refs
+	}
+	worker := referenceParsers.Get().(*parser.FileParser)
+	defer referenceParsers.Put(worker)
+	kept := refs[:0]
+	var sites []qualifiedSite
+	for len(refs) > 0 {
+		path := refs[0].FilePath
+		first := lines[path]
+		end := 1
+		// Batched module lookups sort each SQL chunk independently.
+		for end < len(refs) && refs[end].FilePath == path && refs[end].Line >= refs[end-1].Line {
+			end++
+		}
+		file := refs[:end]
+		refs = refs[end:]
+		if first == 0 && err == nil {
+			kept = append(kept, file...)
+			continue
+		}
+		var src []byte
+		if text, open := s.docs.GetIfOpen(string(pathToURI(path))); open {
+			src = []byte(text)
+		} else {
+			data, readErr := os.ReadFile(path)
+			if readErr != nil {
+				kept = append(kept, file...)
+				continue
+			}
+			src = data
+		}
+		tokens := worker.Tokenize(src)
+		tf := NewTokenizedFileFromCache(tokens.Tokens, src, tokens.LineStarts, tokens.Interp)
+		tf.interpSpans = tokens.InterpSpans
+		var quotes quoteSpans
+		sites = slices.Grow(sites[:0], len(file))
+		last := 0
+		for _, r := range file {
+			if r.Kind == "call" && r.Line >= first && r.Line != last {
+				sites = appendQualifiedSites(sites, tf, &quotes, r.Line, function)
+				last = r.Line
+			}
+		}
+		s.resolveQualifiedSites(tf, sites)
+		i := 0
+		for _, r := range file {
+			if r.Kind != "call" || r.Line < first {
+				kept = append(kept, r)
+				continue
+			}
+			for i < len(sites) && sites[i].line < r.Line {
+				i++
+			}
+			for _, site := range sites[i:] {
+				if site.line != r.Line {
+					break
+				}
+				if (r.Arity < 0 || site.arity < 0 || r.Arity == site.arity) && slices.Contains(modules, site.module) {
+					kept = append(kept, r)
+					break
+				}
+			}
+		}
+	}
+	return kept
+}
+
+// A reference row records a line, but two calls there can have different
+// receivers or arities. Resolve each written occurrence at its byte offset.
+func appendQualifiedSites(sites []qualifiedSite, tf *TokenizedFile, quotes *quoteSpans, line int, function string) []qualifiedSite {
+	for k, toks := range [][]parser.Token{tf.tokens, tf.interp} {
+		w := parser.NewTokenWalker(tf.source, toks)
+		w.SetPos(sort.Search(len(toks), func(i int) bool { return toks[i].Line >= line }))
+		for ; w.More() && w.Current().Line == line; w.Advance() {
+			if w.CurrentKind() != parser.TokIdent || w.CurrentText() != function {
+				continue
+			}
+			q, qualified := splitCallQualifier(tf.source, toks, w.Pos())
+			if !qualified || q == "" || strings.HasPrefix(q, "__MODULE__") && quotes.inCallerQuote(tf.source, tf.tokens, tf.interpSpans, w.Current().Start) {
+				continue
+			}
+			arity := qualifiedCallArity(tf, toks, w.Pos(), k == 1)
+			sites = append(sites, qualifiedSite{callTarget{q, function, arity}, w.Current().Start, line})
+		}
+	}
+	return sites
+}
+
+func qualifiedCallArity(tf *TokenizedFile, tokens []parser.Token, pos int, interp bool) int {
+	if interp {
+		return parser.InterpCallArity(tf.source, tf.interpSpans, tokens[pos])
+	}
+	return parser.CallArity(tf.source, tokens, pos)
+}
+
+// injectedAliasRefs finds references written through an alias injected by
+// use. Only files with candidate rows need their lexical bindings checked.
+func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs []store.ModuleReferenceResult, moduleSitesOnly bool) ([]injectedAliasReference, map[string]*importScanFile) {
+	return s.injectedAliasRefsVisited(targetModule, functionName, targetRefs, moduleSitesOnly, map[string]bool{targetModule: true})
+}
+
+func (s *Server) injectedAliasRefsVisited(targetModule, functionName string, targetRefs []store.ModuleReferenceResult, moduleSitesOnly bool, visited map[string]bool) ([]injectedAliasReference, map[string]*importScanFile) {
 	aliases := s.findInjectedAliasesFor(targetModule, targetRefs)
 	if len(aliases) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	var out []injectedAliasReference
-	type useSite struct {
-		filePath string
-		line     int
-		token    int
-		scope    []int
-	}
-	useSiteCache := make(map[string][]useSite)
-	useCallCache := make(map[string][]UseCall)
+	directivesCache := make(map[string][]scopedImport)
 	tokenizedFiles := make(map[string]*TokenizedFile)
 	missingFiles := make(map[string]bool)
 	type refKey struct {
@@ -4675,11 +4586,12 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 		function string
 	}
 	type refOccurrence struct {
-		token  int
+		offset int
 		column int
-		scope  []int
+		arity  int
 	}
 	refCache := make(map[refKey][]refOccurrence)
+	var importsByPath map[string]*importScanFile
 	tokenizedAt := func(filePath string) (*TokenizedFile, bool) {
 		tf, ok := tokenizedFiles[filePath]
 		if !ok {
@@ -4696,18 +4608,18 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 		}
 		return tf, true
 	}
-	moduleAt := func(filePath string, line int) (string, bool) {
+	directivesAt := func(filePath string) []scopedImport {
+		if dirs, ok := directivesCache[filePath]; ok {
+			return dirs
+		}
 		tf, ok := tokenizedAt(filePath)
 		if !ok {
-			return "", false
+			return nil
 		}
-		return extractEnclosingModuleFromTokens(tf.source, tf.tokens, line-1), true
+		dirs := scopedImports(tf.source, tf.tokens, 0, s)
+		directivesCache[filePath] = dirs
+		return dirs
 	}
-	// scanRefStream collects the occurrences of module (optionally followed by
-	// .function) on one line of a token stream. The interpolation stream is
-	// scanned the same way, but its tokens have no place in the main stream, so
-	// each occurrence borrows the position of the string token that holds it:
-	// that is what lexical scope and use-site ordering are measured against.
 	scanRefStream := func(tf *TokenizedFile, tokens []parser.Token, line int, module, function string, interp bool) []refOccurrence {
 		n := len(tokens)
 		var occurrences []refOccurrence
@@ -4718,37 +4630,61 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 			if tokens[i].Line > line {
 				break
 			}
-			if tokens[i].Line != line || tokens[i].Kind != parser.TokModule {
-				continue
+			next, arity := i+1, -1
+			if function != "" {
+				// The indexed line belongs to the function, not necessarily
+				// to its receiver. Recover split receivers from the dot.
+				if tokens[i].Kind != parser.TokIdent || parser.TokenText(tf.source, tokens[i]) != function {
+					continue
+				}
+				if q, ok := splitCallQualifier(tf.source, tokens, i); !ok || q != module {
+					continue
+				}
+				arity = qualifiedCallArity(tf, tokens, i, interp)
+			} else {
+				if tokens[i].Kind != parser.TokModule {
+					continue
+				}
+				modName, end := tokCollectModuleName(tf.source, tokens, n, i)
+				if modName != module {
+					continue
+				}
+				next = end
 			}
-			modName, next := tokCollectModuleName(tf.source, tokens, n, i)
-			if modName != module {
-				continue
-			}
-			if function != "" && (next+1 >= n || tokens[next].Kind != parser.TokDot || tokens[next+1].Kind != parser.TokIdent || parser.TokenText(tf.source, tokens[next+1]) != function) {
-				continue
-			}
-			position := i
 			column := tokens[i].Start - tf.lineStarts[line-1]
 			if interp {
-				// The last main-stream token starting at or before the
-				// interpolation is the string literal that encloses it.
-				position = sort.Search(tf.n, func(k int) bool { return tf.tokens[k].Start > tokens[i].Start }) - 1
-				if position < 0 {
-					position = 0
-				}
 				// LineStarts skips the newlines inside a string, so the column
 				// of a token in a heredoc comes from the source itself.
 				column = tokens[i].Start - bytes.LastIndexByte(tf.source[:tokens[i].Start], '\n') - 1
 			}
 			occurrences = append(occurrences, refOccurrence{
-				token:  position,
+				offset: tokens[i].Start,
 				column: column,
-				scope:  lexicalScopeAt(tf, line, position),
+				arity:  arity,
 			})
 			i = next - 1
 		}
 		return occurrences
+	}
+	importsAt := func(path string) *importScanFile {
+		if imports, ok := importsByPath[path]; ok {
+			return imports
+		}
+		tf, found := tokenizedAt(path)
+		if !found {
+			return nil
+		}
+		if importsByPath == nil {
+			importsByPath = make(map[string]*importScanFile)
+		}
+		p := &parsedSource{src: tf.source, tokens: tf.tokens, lineStarts: tf.lineStarts, interp: tf.interp, interpSpans: tf.interpSpans}
+		dirs := slices.Clone(directivesAt(path))
+		file := &importScanFile{
+			p: p, directives: dirs, imports: s.bindings(dirs, -1, "").imports,
+			calls: make(map[string][]bareCallHit),
+		}
+		importsByPath[path] = file
+		return file
 	}
 	refOccurrencesAt := func(filePath string, line int, module, function string) ([]refOccurrence, bool) {
 		key := refKey{filePath, line, module, function}
@@ -4768,43 +4704,81 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 		refCache[key] = occurrences
 		return occurrences, len(occurrences) > 0
 	}
-	useCallsAt := func(filePath string, line int) []UseCall {
-		tf, ok := tokenizedAt(filePath)
-		if !ok {
-			return nil
-		}
-		all, found := useCallCache[filePath]
-		if !found {
-			all = tf.ExtractUsesWithOpts(nil)
-			useCallCache[filePath] = all
-		}
-		var calls []UseCall
-		for _, call := range all {
-			if call.line == line {
-				calls = append(calls, call)
-			}
-		}
-		return calls
-	}
-	resolvedUseModule := func(tf *TokenizedFile, call UseCall, want string) string {
-		if call.Module == want {
-			return call.Module
-		}
-		aliases := extractAliasesFromTokens(tf.source, tf.tokens[:call.token], call.line-1)
-		current := extractEnclosingModuleFromTokens(tf.source, tf.tokens, call.line-1)
-		return parser.ResolveModuleRef(call.moduleExpr, aliases, current)
-	}
 	for _, ia := range aliases {
 		// Candidates come first: only a file holding one can yield a result, and
 		// an injector is typically used by far more files than contain the name.
 		// Tokenizing just those files is what keeps a hot target affordable.
+		// Discover any `use` sites of an injector that were themselves written
+		// via an injected alias (`use Root; use Base`), without touching
+		// already-visited targets or reading direct consumers prematurely.
+		var aliasedUseRefs map[string][]store.ReferenceResult
+		var extraUseFiles []string
+		extraSeen := make(map[string]bool)
+		for _, inj := range ia.injectors {
+			if visited[inj] {
+				continue
+			}
+			injModRefs, err := s.store.LookupReferences(inj, "")
+			if err != nil || len(injModRefs) == 0 {
+				continue
+			}
+			nextVisited := maps.Clone(visited)
+			nextVisited[inj] = true
+			expanded := s.withInjectedAliasReferencesVisited(inj, "", injModRefs, nil, nextVisited)
+			if len(expanded) == 0 {
+				continue
+			}
+			if aliasedUseRefs == nil {
+				aliasedUseRefs = make(map[string][]store.ReferenceResult)
+			}
+			for _, r := range expanded {
+				if r.Kind == "use" {
+					aliasedUseRefs[inj] = append(aliasedUseRefs[inj], r)
+					if !extraSeen[r.FilePath] {
+						extraSeen[r.FilePath] = true
+						extraUseFiles = append(extraUseFiles, r.FilePath)
+					}
+				}
+			}
+		}
+
+		firstSeg, _, _ := strings.Cut(ia.shortName, ".")
 		var functionRefs []store.ReferenceResult
 		var prefixRefs []store.ModuleReferenceResult
 		candidateFiles := make(map[string]bool)
+		var shortImports []store.ReferenceResult
 		if functionName != "" {
-			refs, err := s.store.LookupReferences(ia.shortName, functionName)
+			// Keep arity on a bare candidate even when a short name is
+			// supplied by use. Unrestricted imports can share the name.
+			refs, err := s.store.LookupReferencesInModules([]string{ia.shortName}, functionName)
 			if err != nil {
 				continue
+			}
+			// A consumer with an earlier local alias (`alias One, as: Tools; use Base`)
+			// had `Tools.work()` indexed under `One` instead of `Tools`.
+			if shadowed, sErr := s.store.LookupShadowedConsumerRefs(ia.injectors, extraUseFiles, firstSeg, functionName, ia.shortName); sErr == nil {
+				for _, r := range shadowed {
+					if r.Kind == "import" {
+						shortImports = append(shortImports, r)
+						candidateFiles[r.FilePath] = true
+						continue
+					}
+					refs = append(refs, r)
+				}
+			}
+			// A later "import Short, only: []" has no function row,
+			// but can still clear an earlier direct or use-injected import.
+			shortModuleRefs, _ := s.store.LookupReferences(ia.shortName, "")
+			for _, r := range shortModuleRefs {
+				if r.Kind == "import" {
+					shortImports = append(shortImports, r)
+					candidateFiles[r.FilePath] = true
+				}
+			}
+			for _, r := range targetRefs {
+				if r.Kind == "import" && r.Module == ia.module {
+					candidateFiles[r.FilePath] = true
+				}
 			}
 			functionRefs = refs
 			for _, r := range refs {
@@ -4824,84 +4798,140 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 				prefixRefs = append(prefixRefs, r)
 				candidateFiles[r.FilePath] = true
 			}
+			if shadowed, sErr := s.store.LookupShadowedConsumerModuleRefs(ia.injectors, extraUseFiles, firstSeg, ia.shortName, moduleSitesOnly); sErr == nil {
+				for _, r := range shadowed {
+					r.Module = ia.shortName
+					prefixRefs = append(prefixRefs, r)
+					candidateFiles[r.FilePath] = true
+				}
+			}
 		}
 		if len(candidateFiles) == 0 {
 			continue
 		}
 
-		// Exact lexical module scopes whose `use` brings this alias in. Keeping
-		// the line also prevents an earlier bare name in the same module from
-		// being mistaken for an alias that is introduced later. Sites are read
-		// only in candidate files, which depend on nothing but the short name
-		// within one call, so the cache key stays sound.
-		consumers := make(map[string][]useSite)
+		// Scope belongs to the individual directive. Whether it injects
+		// this alias depends only on the provider, dispatch and options.
+		consumers := make(map[string][]*scopedImport)
+		matches := make(map[string]bool)
 		for _, inj := range ia.injectors {
-			cacheKey := inj + "\x00" + ia.shortName + "\x00" + ia.module
-			sites, ok := useSiteCache[cacheKey]
-			if !ok {
-				if refs, err := s.store.LookupReferences(inj, ""); err == nil {
-					for _, r := range refs {
-						if r.Kind != "use" || !candidateFiles[r.FilePath] {
-							continue
-						}
-						tf, exists := tokenizedAt(r.FilePath)
-						if !exists {
-							continue
-						}
-						for _, call := range useCallsAt(r.FilePath, r.Line) {
-							if resolvedUseModule(tf, call, inj) != inj || call.local || !s.usingInjectsAlias(inj, call.dispatchAtom(), call.Opts, targetModule, ia.shortName, ia.module, make(map[string]bool)) {
-								continue
-							}
-							sites = append(sites, useSite{r.FilePath, r.Line, call.token, lexicalScopeAt(tf, r.Line, call.token)})
-						}
+			refs, _ := s.store.LookupReferences(inj, "")
+			for _, r := range append(refs, aliasedUseRefs[inj]...) {
+				if r.Kind != "use" || !candidateFiles[r.FilePath] {
+					continue
+				}
+				dirs := directivesAt(r.FilePath)
+				for i := range dirs {
+					d := &dirs[i]
+					if d.use == nil || d.line != r.Line || d.module != inj {
+						continue
+					}
+					which := d.use.dispatchAtom()
+					key := usingVisitKey(inj, which, d.use.Opts)
+					match, known := matches[key]
+					if !known {
+						match = s.usingInjectsAlias(inj, which, d.use.Opts, targetModule, ia.shortName, ia.module, make(map[string]bool))
+						matches[key] = match
+					}
+					if match {
+						consumers[r.FilePath] = append(consumers[r.FilePath], d)
 					}
 				}
-				useSiteCache[cacheKey] = sites
-			}
-			for _, site := range sites {
-				consumers[site.filePath] = append(consumers[site.filePath], site)
 			}
 		}
 		if len(consumers) == 0 {
 			continue
 		}
-		consumerColumns := func(filePath string, line int, module, function string) []int {
+		consumerColumns := func(filePath string, line int, module, function string, arity int) []int {
 			useSites := consumers[filePath]
 			if len(useSites) == 0 {
-				return nil
-			}
-			refModule, ok := moduleAt(filePath, line)
-			if !ok {
 				return nil
 			}
 			occurrences, ok := refOccurrencesAt(filePath, line, module, function)
 			if !ok {
 				return nil
 			}
+			tf, _ := tokenizedAt(filePath)
 			var columns []int
 			for _, site := range useSites {
 				if site.line > line {
 					continue
 				}
-				useModule, found := moduleAt(filePath, site.line)
-				if !found || !moduleEncloses(useModule, refModule) {
-					continue
-				}
 				for _, occurrence := range occurrences {
-					if site.line == line && site.token >= occurrence.token {
+					if arity >= 0 && occurrence.arity >= 0 && occurrence.arity != arity {
 						continue
 					}
-					if scopeContains(occurrence.scope, site.scope) && !slices.Contains(columns, occurrence.column) {
-						columns = append(columns, occurrence.column)
+					if !site.inScope(occurrence.offset) || slices.Contains(columns, occurrence.column) {
+						continue
 					}
+					if tf != nil {
+						active := s.aliasesAt(tf, line-1, occurrence.column)
+						short, _, _ := strings.Cut(ia.shortName, ".")
+						if active[short] != "" && resolveModule(ia.shortName, active) != ia.module {
+							continue
+						}
+					}
+					columns = append(columns, occurrence.column)
 				}
 			}
 			return columns
 		}
 
 		if functionName != "" {
+			for _, r := range targetRefs {
+				if r.Kind == "import" && r.Module == ia.module && len(consumers[r.FilePath]) != 0 {
+					importsAt(r.FilePath)
+				}
+			}
+			for _, r := range shortImports {
+				if len(consumers[r.FilePath]) != 0 && len(consumerColumns(r.FilePath, r.Line, ia.shortName, "", -1)) > 0 {
+					importsAt(r.FilePath)
+				}
+			}
 			for _, r := range functionRefs {
-				columns := consumerColumns(r.FilePath, r.Line, ia.shortName, functionName)
+				// For a call imported through an injected alias, the short
+				// module name is written on the import, not the call. Check
+				// the same lexical use scope there as for a qualified call.
+				line, fn := r.Line, functionName
+				if _, bare := parser.ImportFilterForRef(r.Kind); bare || r.Kind == "import_only" || r.Kind == parser.RefCallUsing {
+					if len(consumers[r.FilePath]) == 0 {
+						continue
+					}
+					file := importsAt(r.FilePath)
+					if file == nil {
+						continue
+					}
+					line, fn = 0, ""
+					switch r.Kind {
+					case "import_only":
+						for _, imp := range file.imports {
+							if imp.written != ia.shortName || imp.module != ia.module {
+								continue
+							}
+							for _, key := range imp.opts.Keys {
+								if key.Line == r.Line && key.Name == functionName {
+									line = imp.line
+								}
+							}
+						}
+					case parser.RefCallUsing:
+						for i := len(file.directives) - 1; i >= 0; i-- {
+							d := &file.directives[i]
+							if d.use != nil && d.written == ia.shortName && d.module == ia.module && d.line <= r.Line && (d.end == 0 || r.Line <= d.end) {
+								line = d.line
+								break
+							}
+						}
+					default:
+						if imp, ok := file.importForRef(ia.module, ia.shortName, functionName, r.Line, r.Arity); ok && imp != nil {
+							line = imp.line
+						}
+					}
+					if line == 0 {
+						continue
+					}
+				}
+				columns := consumerColumns(r.FilePath, line, ia.shortName, fn, r.Arity)
 				if len(columns) == 0 {
 					continue
 				}
@@ -4913,6 +4943,7 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 						Kind:     r.Kind,
 					},
 					written: ia.shortName,
+					arity:   r.Arity,
 					columns: columns,
 				})
 			}
@@ -4920,24 +4951,38 @@ func (s *Server) injectedAliasRefs(targetModule, functionName string, targetRefs
 		}
 
 		for _, r := range prefixRefs {
-			columns := consumerColumns(r.FilePath, r.Line, r.Module, "")
+			columns := consumerColumns(r.FilePath, r.Line, r.Module, "", -1)
 			if len(columns) == 0 {
 				continue
 			}
 			written := r.Module
 			r.Module = ia.module + r.Module[len(ia.shortName):]
-			out = append(out, injectedAliasReference{ModuleReferenceResult: r, written: written, columns: columns})
+			out = append(out, injectedAliasReference{ModuleReferenceResult: r, written: written, columns: columns, arity: -1})
 		}
 	}
+	return out, importsByPath
+}
+
+// withInjectedAliasReferences merges direct and injected references for the References
+// handler. moduleRefs are the module-level references to fullModule, which
+// carry the alias line inside the injecting __using__ body.
+func (s *Server) withInjectedAliasReferences(fullModule, functionName string, moduleRefs, direct []store.ReferenceResult) []store.ReferenceResult {
+	out, _ := s.withInjectedAliasBindings(fullModule, functionName, moduleRefs, direct)
 	return out
 }
 
-// injectedAliasReferences is injectedAliasRefs shaped for the References
-// handler. moduleRefs are the module-level references to fullModule, which
-// carry the alias line inside the injecting __using__ body.
-func (s *Server) injectedAliasReferences(fullModule, functionName string, moduleRefs []store.ReferenceResult) []store.ReferenceResult {
+func (s *Server) withInjectedAliasReferencesVisited(fullModule, functionName string, moduleRefs, direct []store.ReferenceResult, visited map[string]bool) []store.ReferenceResult {
+	out, _ := s.withInjectedAliasBindingsVisited(fullModule, functionName, moduleRefs, direct, visited)
+	return out
+}
+
+func (s *Server) withInjectedAliasBindings(fullModule, functionName string, moduleRefs, direct []store.ReferenceResult) ([]store.ReferenceResult, map[string]*importScanFile) {
+	return s.withInjectedAliasBindingsVisited(fullModule, functionName, moduleRefs, direct, map[string]bool{fullModule: true})
+}
+
+func (s *Server) withInjectedAliasBindingsVisited(fullModule, functionName string, moduleRefs, direct []store.ReferenceResult, visited map[string]bool) ([]store.ReferenceResult, map[string]*importScanFile) {
 	if len(moduleRefs) == 0 {
-		return nil
+		return direct, nil
 	}
 	adapted := make([]store.ModuleReferenceResult, 0, len(moduleRefs))
 	for _, r := range moduleRefs {
@@ -4948,41 +4993,45 @@ func (s *Server) injectedAliasReferences(fullModule, functionName string, module
 			Kind:     r.Kind,
 		})
 	}
-	injected := s.injectedAliasRefs(fullModule, functionName, adapted, functionName == "")
-	if len(injected) == 0 {
-		return nil
-	}
-	out := make([]store.ReferenceResult, 0, len(injected))
+	injected, bindings := s.injectedAliasRefsVisited(fullModule, functionName, adapted, functionName == "", visited)
+	out := direct
 	for _, r := range injected {
 		// A module lookup answers with the alias/import/use sites that name
 		// the module, not with every call made through it — the same
 		// convention the direct lookup follows, which asks for refs with no
 		// function. A function lookup wants exactly the call sites.
+		if r.Kind == "import" && r.Module != fullModule {
+			continue
+		}
 		if functionName == "" && r.Kind != "alias" && r.Kind != "import" && r.Kind != "use" && r.Kind != "quoted_use" && r.Kind != "require" {
 			continue
 		}
-		out = append(out, store.ReferenceResult{FilePath: r.FilePath, Line: r.Line, Kind: r.Kind, Arity: -1})
+		out = append(out, store.ReferenceResult{FilePath: r.FilePath, Line: r.Line, Kind: r.Kind, Arity: r.arity})
 	}
-	return out
+	// Only a use can hide the fact that two different import receivers
+	// name one provider. Apply its effective filter to both sets of rows
+	// and carry the current category through the provider check.
+	if len(bindings) > 0 {
+		kept := out[:0]
+		for _, r := range out {
+			if _, bare := parser.ImportFilterForRef(r.Kind); bare {
+				imp, ok := bindings[r.FilePath].importForRef(fullModule, "", functionName, r.Line, r.Arity)
+				if !ok {
+					continue
+				}
+				if imp != nil {
+					r.Kind = imp.filter.ReferenceKind()
+				}
+			}
+			kept = append(kept, r)
+		}
+		out = kept
+	}
+	return out, bindings
 }
 
-// addCompletionsFromUsing adds completion items injected by a module's __using__
-// body — inline defs, imported functions, and transitive uses — into items.
-func (s *Server) addCompletionsFromUsingFor(moduleName, which string, consumerOpts map[string]string, funcPrefix string, seen map[string]bool, items *[]protocol.CompletionItem, visited map[string]bool, inPipe bool, useSnippets bool) {
-	if !beginUsingVisit(visited, usingVisitKey(moduleName, which, consumerOpts)) {
-		return
-	}
-
-	entry := s.cachedUsing(moduleName)
-	if entry == nil {
-		return
-	}
-	body := entry.bodyFor(which)
-	if body == nil {
-		return
-	}
-
-	for funcName, defs := range body.inlineDefs {
+func (q quotedDefs) addCompletions(funcPrefix string, seen map[string]bool, items *[]protocol.CompletionItem, inPipe, useSnippets bool) {
+	for funcName, defs := range q.defs {
 		if !strings.HasPrefix(funcName, funcPrefix) {
 			continue
 		}
@@ -4990,6 +5039,9 @@ func (s *Server) addCompletionsFromUsingFor(moduleName, which string, consumerOp
 			continue
 		}
 		for _, d := range defs {
+			if !q.visible(d) {
+				continue
+			}
 			key := funcKey(funcName, d.arity)
 			if !seen[key] {
 				seen[key] = true
@@ -4998,7 +5050,7 @@ func (s *Server) addCompletionsFromUsingFor(moduleName, which string, consumerOp
 					Kind:   kindToCompletionItemKind(d.kind),
 					Detail: d.kind,
 					Data: map[string]interface{}{
-						"filePath": entry.filePath,
+						"filePath": q.path,
 						"line":     d.line,
 					},
 				}
@@ -5008,181 +5060,74 @@ func (s *Server) addCompletionsFromUsingFor(moduleName, which string, consumerOp
 		}
 	}
 
-	addModule := func(mod string) {
-		results, err := s.store.ListModuleFunctions(mod, true)
-		if err != nil {
-			return
-		}
-		for _, r := range results {
-			key := funcKey(r.Function, r.Arity)
-			if strings.HasPrefix(r.Function, funcPrefix) && !seen[key] {
-				if useSnippets && elixirFormSnippets[r.Function] != "" {
-					continue
-				}
-				seen[key] = true
-				item := protocol.CompletionItem{
-					Label:  r.Function,
-					Kind:   kindToCompletionItemKind(r.Kind),
-					Detail: r.Module + " (" + r.Kind + ")",
-					Data: map[string]interface{}{
-						"filePath": r.FilePath,
-						"line":     r.Line,
-					},
-				}
-				applySnippet(&item, r.Function, r.Arity, r.Params, r.Kind, inPipe, useSnippets)
-				*items = append(*items, item)
-			}
-		}
-		s.addGeneratedFunctionCompletions(mod, "", funcPrefix, seen, items, inPipe, useSnippets)
-	}
-	for _, mod := range body.imports {
-		addModule(mod)
-	}
+}
 
-	for _, binding := range body.optBindings {
-		mod, _ := bindingModule(binding, consumerOpts)
-		if mod == "" {
+func (s *Server) addImportCompletions(mod string, filter parser.ImportOptions, funcPrefix string, seen map[string]bool, items *[]protocol.CompletionItem, inPipe, useSnippets bool) {
+	results, err := s.store.CompleteModuleMembers(mod, funcPrefix, false)
+	if err != nil {
+		return
+	}
+	for _, r := range results {
+		if !parser.IsFunctionKind(r.Kind) || !filter.AllowsKind(r.Kind) || !filter.Allows(r.Function, r.Arity) {
 			continue
 		}
-		switch binding.kind {
-		case "import":
-			addModule(mod)
-		case "use":
-			s.addCompletionsFromUsingFor(mod, "", bindingOpts(binding, consumerOpts), funcPrefix, seen, items, visited, inPipe, useSnippets)
+		key := funcKey(r.Function, r.Arity)
+		if !seen[key] {
+			if useSnippets && elixirFormSnippets[r.Function] != "" {
+				continue
+			}
+			seen[key] = true
+			item := protocol.CompletionItem{
+				Label:  r.Function,
+				Kind:   kindToCompletionItemKind(r.Kind),
+				Detail: r.Module + " (" + r.Kind + ")",
+				Data: map[string]interface{}{
+					"filePath": r.FilePath,
+					"line":     r.Line,
+				},
+			}
+			applySnippet(&item, r.Function, r.Arity, r.Params, r.Kind, inPipe, useSnippets)
+			*items = append(*items, item)
 		}
 	}
-
-	for _, call := range body.transCalls {
-		s.addCompletionsFromUsingFor(call.Module, call.dispatchAtom(), callOpts(call, consumerOpts), funcPrefix, seen, items, visited, inPipe, useSnippets)
-	}
-	for _, transModule := range body.transUses {
-		if !body.hasTransCall(transModule) {
-			s.addCompletionsFromUsingFor(transModule, "", nil, funcPrefix, seen, items, visited, inPipe, useSnippets)
-		}
-	}
-}
-
-// resolveBareFunctionModule finds the module that defines a bare function name.
-// Mirrors the go-to-definition priority: current file modules → imports → use chains → Kernel.
-// Callers should pass pre-computed aliases to avoid redundant ExtractAliases scans.
-func (s *Server) resolveBareFunctionModule(filePath, text string, tf *TokenizedFile, lineNum int, functionName string, aliases map[string]string) string {
-	module, _ := s.resolveBareFunctionModuleWithOrigin(filePath, text, tf, lineNum, functionName, aliases)
-	return module
-}
-
-// hasCallable reports whether results hold a function or macro, not only a
-// type of the name.
-func hasCallable(results []store.LookupResult) bool {
-	for _, r := range results {
-		if isFunctionKind(r.Kind) {
-			return true
-		}
-	}
-	return false
-}
-
-// resolveBareFunctionModuleWithOrigin also reports whether the winner is an
-// explicit definition in the cursor file. References uses that provenance to
-// distinguish a consumer override from a function supplied by its use chain:
-// both resolve to the consumer module, but only the latter should expand across
-// other consumers of the injector.
-func (s *Server) resolveBareFunctionModuleWithOrigin(filePath, text string, tf *TokenizedFile, lineNum int, functionName string, aliases map[string]string) (module string, definedInFile bool) {
-	if tf == nil {
-		tf = NewTokenizedFile(text)
-	}
-	// The module around the cursor, read from the tokens: the index has no
-	// module end lines, so after a nested module's end it would name the
-	// nested module. A bare call there is a call of the outer module's.
-	if enclosing := extractEnclosingModuleFromTokens(tf.source, tf.tokens, lineNum); enclosing != "" {
-		if defs, err := s.store.LookupFunction(enclosing, functionName); err == nil && hasCallable(defs) {
-			return enclosing, true
-		}
-	}
-	// Check all modules in the current file with a single query, preferring
-	// the one closest to the cursor line (handles sibling nested modules).
-	if mod, ok := s.store.LookupFunctionInFile(filePath, functionName, lineNum+1); ok {
-		return mod, true
-	}
-
-	// Explicit imports (direct definitions only — fast store lookup)
-	imports := tf.ExtractImports()
-	for _, mod := range imports {
-		if results, err := s.store.LookupPublicFunction(mod, functionName); err == nil && len(results) > 0 {
-			return mod, false
-		}
-	}
-
-	// Use chains — use opts-aware resolution so `import unquote(mod)` patterns
-	// resolve to the consumer-provided module rather than always using the default.
-	useCalls := tf.usesVisibleAt(aliases, lineNum+1)
-	for i := len(useCalls) - 1; i >= 0; i-- {
-		uc := useCalls[i]
-		if mod := s.resolveModuleViaUseChainFor(uc.Module, functionName, uc.dispatchAtom(), uc.Opts, map[string]bool{}); mod != "" {
-			return mod, false
-		}
-	}
-
-	// Kernel is always in scope
-	if results, err := s.store.LookupPublicFunction("Kernel", functionName); err == nil && len(results) > 0 {
-		return "Kernel", false
-	}
-
-	// An imported module can export a function that a macro generated, which
-	// only its BEAM knows about.
-	for _, mod := range imports {
-		if _, found := s.generatedSymbol(mod, "", functionName); found {
-			return mod, false
-		}
-	}
-
-	// Slow fallback: function may be injected into an imported module via its
-	// own use chain (e.g. MyApp.Factory uses ExMachina, which injects `insert`).
-	for _, mod := range imports {
-		if results := s.lookupThroughUseOf(mod, functionName); len(results) > 0 {
-			return mod, false
-		}
-	}
-
-	return "", false
+	s.addFilteredGeneratedCompletions(mod, "", filter, funcPrefix, seen, items, inPipe, useSnippets)
 }
 
 func resolveModule(moduleRef string, aliases map[string]string) string {
-	if resolved, ok := aliases[moduleRef]; ok {
-		return resolved
-	}
-	if parts := strings.SplitN(moduleRef, ".", 2); len(parts) == 2 {
-		if resolved, ok := aliases[parts[0]]; ok {
-			return resolved + "." + parts[1]
+	return parser.ExpandAliasPrefix(moduleRef, aliases)
+}
+
+func (s *Server) resolveCursorModule(tf *TokenizedFile, moduleRef, filePath string, lineNum, col int, withNesting bool) string {
+	if moduleRef == "__MODULE__" || strings.HasPrefix(moduleRef, "__MODULE__.") {
+		var quotes quoteSpans
+		offset := parser.LineColToOffset(tf.lineStarts, lineNum, col)
+		if quotes.inCallerQuote(tf.source, tf.tokens, tf.interpSpans, offset) {
+			return ""
 		}
+		// __MODULE__ is already canonical. Its first segment need not
+		// mean the same thing as a written alias at this cursor.
+		return tf.ResolveModuleExpr(moduleRef, lineNum)
 	}
-	return moduleRef
+	aliases := s.aliasesAt(tf, lineNum, col)
+	if withNesting {
+		return s.resolveModuleWithNesting(moduleRef, aliases, filePath, lineNum)
+	}
+	return resolveModule(moduleRef, aliases)
 }
 
-// mergeAliasesFromUse augments the alias map with aliases injected by `use`
-// declarations in the file. For example, if the file has `use MyApp.Schema`
-// and MyApp.Schema.__using__ contains `alias MyApp.Repo`, then Repo is added.
-func (s *Server) mergeAliasesFromUse(text string, aliases map[string]string) {
-	s.mergeAliasesFromUseCalls(ExtractUsesWithOpts(text, aliases), aliases)
-}
-
-func (s *Server) mergeAliasesFromUseTokenized(tf *TokenizedFile, aliases map[string]string) {
-	if tf == nil {
+func (s *Server) expandUseAliases(uc UseCall, record func(short, full string)) {
+	if s == nil || s.store == nil {
 		return
 	}
-	s.mergeAliasesFromUseCalls(tf.ExtractUsesWithOpts(aliases), aliases)
+	s.collectUseAliases(uc.Module, uc.dispatchAtom(), uc.Opts, record, &usePath{})
 }
 
-func (s *Server) mergeAliasesFromUseCalls(useCalls []UseCall, aliases map[string]string) {
-	visited := make(map[string]bool)
-	for _, uc := range useCalls {
-		s.mergeAliasesFromUsingEntryFor(uc.Module, uc.dispatchAtom(), uc.Opts, aliases, visited)
-	}
-}
-
-func (s *Server) mergeAliasesFromUsingEntryFor(moduleName, which string, consumerOpts map[string]string, aliases map[string]string, visited map[string]bool) {
-	if !beginUsingVisit(visited, usingVisitKey(moduleName, which, consumerOpts)) {
+func (s *Server) collectUseAliases(moduleName, which string, consumerOpts map[string]string, record func(short, full string), path *usePath) {
+	key := usingVisitKey(moduleName, which, consumerOpts)
+	if !path.enter(key) {
 		return
 	}
+	defer delete(path.active, key)
 
 	entry := s.cachedUsing(moduleName)
 	if entry == nil {
@@ -5193,28 +5138,32 @@ func (s *Server) mergeAliasesFromUsingEntryFor(moduleName, which string, consume
 		return
 	}
 
-	for short, full := range body.aliases {
-		if _, exists := aliases[short]; !exists {
-			aliases[short] = full
+	call, binding := 0, 0
+	expandTo := func(calls, bindings int) {
+		for call < calls || binding < bindings {
+			if binding == bindings || call < body.optBindings[binding].callsBefore {
+				uc := body.transCalls[call]
+				call++
+				s.collectUseAliases(uc.Module, uc.dispatchAtom(), callOpts(uc, consumerOpts), record, path)
+				continue
+			}
+			b := body.optBindings[binding]
+			binding++
+			if b.kind == "use" {
+				if mod, ok := bindingModule(b, consumerOpts); ok && mod != "" {
+					s.collectUseAliases(mod, "", bindingOpts(b, consumerOpts), record, path)
+				}
+			}
 		}
 	}
-	for _, binding := range body.optBindings {
-		if binding.kind != "use" {
-			continue
-		}
-		mod, _ := bindingModule(binding, consumerOpts)
-		if mod != "" {
-			s.mergeAliasesFromUsingEntryFor(mod, "", bindingOpts(binding, consumerOpts), aliases, visited)
-		}
+	for _, a := range body.aliasSteps {
+		expandTo(a.callsBefore, a.bindingsBefore)
+		record(a.short, a.full)
 	}
-
-	// Follow transitive uses
-	for _, call := range body.transCalls {
-		s.mergeAliasesFromUsingEntryFor(call.Module, call.dispatchAtom(), callOpts(call, consumerOpts), aliases, visited)
-	}
+	expandTo(len(body.transCalls), len(body.optBindings))
 	for _, transModule := range body.transUses {
 		if !body.hasTransCall(transModule) {
-			s.mergeAliasesFromUsingEntryFor(transModule, "", nil, aliases, visited)
+			s.collectUseAliases(transModule, "", nil, record, path)
 		}
 	}
 }
@@ -5518,17 +5467,23 @@ func (s *Server) Declaration(ctx context.Context, params *protocol.DeclarationPa
 	currentModule := ""
 	functionName := ""
 	arity := -1
+	var tf *TokenizedFile
+	ensureTF := func() *TokenizedFile {
+		if tf == nil {
+			tf = s.docs.GetTokenizedFile(docURI)
+			if tf == nil {
+				tf = NewTokenizedFile(text)
+			}
+		}
+		return tf
+	}
 	if mod, fn, ar, _, found := s.store.LookupEnclosingFunction(path, lineNum+1); found {
 		currentModule = mod
 		functionName = fn
 		arity = ar
 	}
 	if functionName == "" {
-		tf := s.docs.GetTokenizedFile(docURI)
-		if tf == nil {
-			tf = NewTokenizedFile(text)
-		}
-		exprCtx := tf.ExpressionAtCursor(lineNum, col)
+		exprCtx := ensureTF().ExpressionAtCursor(lineNum, col)
 		if exprCtx.Empty() {
 			s.debugf("Declaration: no expression at cursor")
 			return nil, nil
@@ -5538,6 +5493,10 @@ func (s *Server) Declaration(ctx context.Context, params *protocol.DeclarationPa
 			s.debugf("Declaration: no function name in expression")
 			return nil, nil
 		}
+	}
+	if currentModule == "" {
+		t := ensureTF()
+		currentModule = extractEnclosingModuleFromTokens(t.source, t.tokens, lineNum)
 	}
 
 	s.debugf("Declaration: module=%s function=%s arity=%d", currentModule, functionName, arity)
@@ -5580,14 +5539,10 @@ func (s *Server) Declaration(ctx context.Context, params *protocol.DeclarationPa
 		}
 	}
 
-	// Fallback: walk the transitive use-chain (including modules surfaced via
-	// keywordModuleRe from `Keyword.put_new/pop`) looking for @callback definitions.
-	// This handles dynamic `use unquote(mod)` patterns where the concrete module
-	// is specified as a keyword opt (e.g. oban_module: Oban.Pro.Worker).
+	// Fallback: walk the enclosing module's transitive use-chain (including
+	// dynamic `use unquote(mod)` options) looking for @callback definitions.
 	if len(locations) == 0 && functionName != "" {
-		aliases := ExtractAliasesInScope(text, lineNum)
-		s.mergeAliasesFromUse(text, aliases)
-		if callbacks := s.findCallbacksViaUseChain(text, functionName, arity, aliases); len(callbacks) > 0 {
+		if callbacks := s.findCallbacksViaUseChain(ensureTF(), currentModule, functionName, arity); len(callbacks) > 0 {
 			s.debugf("Declaration: found %d callbacks via use-chain for %s/%d", len(callbacks), functionName, arity)
 			for _, cb := range callbacks {
 				locations = append(locations, protocol.Location{
@@ -5640,22 +5595,23 @@ func extractImplAnnotation(lines []string, lineNum int) string {
 	return ""
 }
 
-// findCallbacksViaUseChain walks the transitive use-chain of the file (using
-// the same cached __using__ entries as go-to-definition) and collects @callback
-// definitions matching functionName/arity. This resolves dynamic `use unquote(mod)`
-// patterns where the concrete module appears as a keyword opt in the chain.
-func (s *Server) findCallbacksViaUseChain(text, functionName string, arity int, aliases map[string]string) []store.CallbackResult {
-	uses := ExtractUsesWithOpts(text, aliases)
+// findCallbacksViaUseChain walks the transitive use-chain of currentModule
+// (using the same cached __using__ entries and lexical alias/option resolution
+// as navigation) and collects @callback definitions matching functionName/arity.
+func (s *Server) findCallbacksViaUseChain(tf *TokenizedFile, currentModule, functionName string, arity int) []store.CallbackResult {
 	visited := make(map[string]bool)
 	var results []store.CallbackResult
-	for _, call := range uses {
-		s.collectCallbacksInChainFor(call.Module, call.dispatchAtom(), functionName, arity, visited, &results)
+	for _, call := range s.moduleLevelUses(tf) {
+		if currentModule != "" && call.owner != "" && call.owner != currentModule {
+			continue
+		}
+		s.collectCallbacksInChainFor(call.Module, call.dispatchAtom(), call.Opts, functionName, arity, visited, &results)
 	}
 	return results
 }
 
-func (s *Server) collectCallbacksInChainFor(moduleName, which, functionName string, arity int, visited map[string]bool, results *[]store.CallbackResult) {
-	if !beginUsingVisit(visited, usingVisitKey(moduleName, which, nil)) {
+func (s *Server) collectCallbacksInChainFor(moduleName, which string, opts map[string]string, functionName string, arity int, visited map[string]bool, results *[]store.CallbackResult) {
+	if !beginUsingVisit(visited, usingVisitKey(moduleName, which, opts)) {
 		return
 	}
 
@@ -5676,12 +5632,22 @@ func (s *Server) collectCallbacksInChainFor(moduleName, which, functionName stri
 		return
 	}
 	for _, call := range body.transCalls {
-		s.collectCallbacksInChainFor(call.Module, call.dispatchAtom(), functionName, arity, visited, results)
+		s.collectCallbacksInChainFor(call.Module, call.dispatchAtom(), callOpts(call, opts), functionName, arity, visited, results)
+	}
+	for _, b := range body.optBindings {
+		if b.kind == "use" {
+			if mod, ok := bindingModule(b, opts); ok && mod != "" {
+				s.collectCallbacksInChainFor(mod, "", bindingOpts(b, opts), functionName, arity, visited, results)
+			}
+		}
 	}
 	for _, transModule := range body.transUses {
 		if !body.hasTransCall(transModule) {
-			s.collectCallbacksInChainFor(transModule, "", functionName, arity, visited, results)
+			s.collectCallbacksInChainFor(transModule, "", nil, functionName, arity, visited, results)
 		}
+	}
+	for _, optMod := range body.optUses {
+		s.collectCallbacksInChainFor(optMod, "", nil, functionName, arity, visited, results)
 	}
 }
 
@@ -6327,13 +6293,14 @@ func (s *Server) DocumentSymbol(ctx context.Context, params *protocol.DocumentSy
 }
 
 func defKindToSymbolKind(kind string) protocol.SymbolKind {
+	if parser.IsFunctionKind(kind) {
+		return protocol.SymbolKindFunction
+	}
 	switch kind {
 	case "module", "defimpl":
 		return protocol.SymbolKindModule
 	case "defprotocol":
 		return protocol.SymbolKindInterface
-	case "def", "defp", "defmacro", "defmacrop", "defguard", "defguardp", "defdelegate":
-		return protocol.SymbolKindFunction
 	case "type", "typep", "opaque":
 		return protocol.SymbolKindTypeParameter
 	case "callback", "macrocallback":
@@ -6515,7 +6482,7 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 		tf = NewTokenizedFile(text)
 	}
 
-	exprCtx := tf.ExpressionAtCursor(lineNum, col)
+	exprCtx := s.expressionAtCursor(tf, lineNum, col)
 	if exprCtx.Empty() {
 		return nil, nil
 	}
@@ -6525,8 +6492,7 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 		return s.erlangHover(ctx, uriToPath(params.TextDocument.URI), exprCtx.ModuleRef[1:], exprCtx.FunctionName)
 	}
 
-	expr := tf.ResolveModuleExpr(exprCtx.Expr(), lineNum)
-	moduleRef, functionName := ExtractModuleAndFunction(expr)
+	moduleRef, functionName := exprCtx.ModuleRef, exprCtx.FunctionName
 
 	// Inside a multi-line alias block like "alias MyModule.{ Something }",
 	// prepend the parent so "Something" resolves to "MyModule.Something".
@@ -6536,8 +6502,20 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 		}
 	}
 
-	aliases := tf.ExtractAliasesInScope(lineNum)
-	s.mergeAliasesFromUseTokenized(tf, aliases)
+	if functionName != "" && tf.typeNameAt(lineNum, col) {
+		path := uriToPath(params.TextDocument.URI)
+		defs := s.cursorTypeDefinitions(path, tf, lineNum, col, moduleRef, functionName)
+		if len(defs) == 0 {
+			if moduleRef == "" && !tf.typeParameterAt(lineNum, col, functionName) {
+				return s.erlangHover(ctx, path, "erlang", functionName)
+			}
+			return nil, nil
+		}
+		if defs[0].FilePath == path {
+			return s.hoverFromBuffer(tf, text, defs[0].Line-1)
+		}
+		return s.hoverFromFile(functionName, defs[0])
+	}
 
 	if moduleRef == "" {
 		if functionName == "" {
@@ -6554,42 +6532,37 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 			}
 		}
 
-		currentModule := tf.FirstDefmodule()
-		fullModule := s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, functionName, aliases)
-
-		if fullModule != "" {
-			// Current module — hover from the buffer directly. In a typespec the
-			// bare name is the type, everywhere else the function.
-			if fullModule == currentModule {
-				find := tf.FindFunctionDefinition
-				if tf.InTypespec(lineNum) {
-					find = tf.FindTypeDefinition
-				} else if arity, ok := tf.callArityAt(lineNum, col, functionName); ok {
-					// The heads of the module the call resolved to.
-					find = func(name string) (int, bool) { return tf.FindFunctionDefinitionArity(name, fullModule, arity) }
-				}
-				if line, found := find(functionName); found {
-					return s.hoverFromBuffer(tf, text, line-1)
-				}
-			}
-
-			// Look up via store
-			var results []store.LookupResult
-			var err error
-			if s.followDelegates {
-				results, err = s.store.LookupFollowDelegate(fullModule, functionName)
-			} else {
-				results, err = s.store.LookupFunction(fullModule, functionName)
-			}
-			if err == nil && len(results) > 0 {
-				hits := byArityAt(tf, lineNum, col, functionName, byKindForContext(tf, lineNum, results))
-				return s.hoverFromFile(functionName, hits[0])
-			}
+		call, currentModule := s.resolveBareCursor(uriToPath(params.TextDocument.URI), tf, lineNum, col, functionName)
+		fullModule := call.module
+		if call.injector != "" {
+			return s.hoverFromFile(functionName, call.rows[0])
+		}
+		if len(call.generated) > 0 {
+			return s.hoverGeneratedFunctions(fullModule, call.generated), nil
 		}
 
-		// Fallback for use-chain inline defs (not stored as module definitions)
-		if results := s.lookupThroughUse(text, functionName, aliases); len(results) > 0 {
-			return s.hoverFromFile(functionName, byArityAt(tf, lineNum, col, functionName, results)[0])
+		if fullModule != "" {
+			if line, found := call.bufferLine(tf, currentModule); found {
+				return s.hoverFromBuffer(tf, text, line-1)
+			}
+			// The resolver already applied the import's visibility and
+			// selection, even when only another arity was available.
+			if len(call.rows) > 0 && (!s.followDelegates || !allDelegates(call.rows)) {
+				return s.hoverFromFile(functionName, call.rows[0])
+			}
+			var results []store.LookupResult
+			if s.followDelegates {
+				results, _ = s.store.LookupFollowDelegate(fullModule, functionName)
+			} else {
+				results, _ = s.store.LookupFunction(fullModule, functionName)
+			}
+			if fullModule != currentModule || allDelegates(call.rows) {
+				results = filterPublic(results)
+			}
+			if len(results) > 0 {
+				hits := byArityAt(tf, lineNum, col, functionName, filterOutTypes(results))
+				return s.hoverFromFile(functionName, hits[0])
+			}
 		}
 
 		// Generated functions have no source definition to hover: a macro emitted
@@ -6598,6 +6571,9 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 		enclosing := s.store.LookupEnclosingModule(uriToPath(protocol.DocumentURI(docURI)), lineNum+1)
 		if enclosing == "" {
 			enclosing = currentModule
+			if enclosing == "" {
+				enclosing = tf.FirstDefmodule()
+			}
 		}
 		if hover := s.hoverFromGeneratedModules(enclosing, func() []string {
 			return s.enclosingBlockPath(docURI, lineNum, col)
@@ -6614,7 +6590,10 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 		return nil, nil
 	}
 
-	fullModule := s.resolveModuleWithNesting(moduleRef, aliases, uriToPath(protocol.DocumentURI(docURI)), lineNum)
+	fullModule := s.resolveCursorModule(tf, moduleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, true)
+	if fullModule == "" {
+		return nil, nil
+	}
 
 	if functionName != "" {
 		results, err := s.store.LookupFunction(fullModule, functionName)
@@ -6634,14 +6613,21 @@ func (s *Server) Hover(ctx context.Context, params *protocol.HoverParams) (*prot
 				}
 			}
 		}
-		if err == nil && len(results) == 0 {
-			// A function that a use chain injects, as Definition finds it.
-			// A function that only the compiled module has goes to
-			// hoverFromGenerated below.
-			results = filterOutTypes(s.lookupThroughUseOfWithFollow(fullModule, functionName, s.followDelegates))
+		if err == nil {
+			arity, known := tf.callArityAt(lineNum, col, functionName)
+			if !known {
+				arity = -1
+			}
+			call, _ := s.selectMember(callTarget{fullModule, functionName, arity}, results, NameLookupOptions{Kind: NameKindCallable, publicOnly: true})
+			if arity >= 0 && len(call.rows) > 0 && !call.exact() {
+				if exact := s.generatedOverload(call.callTarget); len(exact) > 0 {
+					return s.hoverGeneratedFunctions(fullModule, exact), nil
+				}
+			}
+			results = call.rows
 		}
 		if err == nil && len(results) > 0 {
-			hit := byArityAt(tf, lineNum, col, functionName, byKindForContext(tf, lineNum, results))[0]
+			hit := byArityAt(tf, lineNum, col, functionName, filterOutTypes(results))[0]
 			doc, spec, signature, ok := s.hoverParts(functionName, hit)
 			if !ok {
 				return nil, nil
@@ -6690,15 +6676,14 @@ func (s *Server) Implementation(ctx context.Context, params *protocol.Implementa
 	if tf == nil {
 		tf = NewTokenizedFile(text)
 	}
-	exprCtx := tf.ExpressionAtCursor(lineNum, col)
+	exprCtx := s.expressionAtCursor(tf, lineNum, col)
 	functionName := exprCtx.FunctionName
 	if functionName == "" {
 		// On a protocol's name: its defimpl blocks and derives.
 		if exprCtx.ModuleRef == "" {
 			return nil, nil
 		}
-		aliases := tf.ExtractAliasesInScope(lineNum)
-		impls, ok := s.ProtocolImplementations(s.resolveModuleWithNesting(exprCtx.ModuleRef, aliases, uriToPath(params.TextDocument.URI), lineNum))
+		impls, ok := s.ProtocolImplementations(s.resolveCursorModule(tf, exprCtx.ModuleRef, uriToPath(params.TextDocument.URI), lineNum, col, true))
 		if !ok {
 			return nil, nil
 		}
@@ -6796,9 +6781,13 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 	if tf == nil {
 		tf = NewTokenizedFile(text)
 	}
-	exprCtx := tf.ExpressionAtCursor(lineNum, col)
+	exprCtx := s.expressionAtCursor(tf, lineNum, col)
 	moduleRef, functionName := exprCtx.ModuleRef, exprCtx.FunctionName
 	exprStart := exprCtx.ExprStart
+	isType := functionName != "" && tf.typeNameAt(lineNum, col)
+	if isType && (moduleRef != "" || !tf.typeParameterAt(lineNum, col, functionName)) {
+		return nil, nil
+	}
 
 	// For bare identifiers (no module qualifier), check tree-sitter variables
 	// first — a local variable shadows a same-named function in Elixir.
@@ -6822,10 +6811,12 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 		}
 	}
 
+	// Never look up a type parameter as a function.
+	if isType {
+		return nil, nil
+	}
 	// Try module/function rename via the index
 	if !exprCtx.Empty() {
-		aliases := tf.ExtractAliasesInScope(lineNum)
-
 		// Detect `as:` aliases — these are file-local renames, not module renames.
 		// An `as:` alias has a short name that differs from the last segment of
 		// the resolved module (e.g. TransactionReceiptSchema → MyApp.Billing.TransactionReceipt).
@@ -6833,7 +6824,7 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 		// declarations live in another file's __using__ macro and must not be
 		// treated as file-local renames.
 		if moduleRef != "" && functionName == "" {
-			if resolved, ok := aliases[moduleRef]; ok && moduleLastSegment(resolved) != moduleRef {
+			if resolved, ok := tf.aliasesAt(lineNum, col)[moduleRef]; ok && moduleLastSegment(resolved) != moduleRef {
 				// File-local alias rename: find all occurrences in this file
 				return &protocol.Range{
 					Start: s.outPos(lines, lineNum, exprStart),
@@ -6842,63 +6833,19 @@ func (s *Server) PrepareRename(ctx context.Context, params *protocol.PrepareRena
 			}
 		}
 
-		s.mergeAliasesFromUseTokenized(tf, aliases)
-
 		var tokenName string
-		var fullModule string
 		found := false
-
 		if functionName != "" {
 			tokenName = functionName
-			if moduleRef != "" {
-				fullModule = resolveModule(moduleRef, aliases)
-			} else {
-				fullModule = s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, functionName, aliases)
-			}
-			found = fullModule != ""
+			_, found = s.renameCall(uriToPath(params.TextDocument.URI), tf, lineNum, col, moduleRef, functionName)
 		} else if moduleRef != "" {
 			tokenName = moduleLastSegment(moduleRef)
-			fullModule = resolveModule(moduleRef, aliases)
-			if defResults, err := s.store.LookupModule(fullModule); err == nil && len(defResults) > 0 {
-				found = true
-			}
+			fullModule := s.resolveCursorModule(tf, moduleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, false)
+			defResults, err := s.store.LookupModule(fullModule)
+			found = err == nil && s.hasProjectDefinition(defResults)
 		}
 
 		if found {
-			// Reject stdlib and dependency symbols
-			var defPaths []string
-			if functionName != "" {
-				if results, err := s.store.LookupFunction(fullModule, functionName); err == nil {
-					for _, r := range results {
-						defPaths = append(defPaths, r.FilePath)
-					}
-				}
-				// Not directly defined — check if injected via fullModule's use chain
-				// (e.g. Oban.Worker injects `new`). Block rename if from a dep.
-				if len(defPaths) == 0 {
-					for _, r := range s.lookupThroughUseOf(fullModule, functionName) {
-						defPaths = append(defPaths, r.FilePath)
-					}
-				}
-			} else {
-				if results, err := s.store.LookupModule(fullModule); err == nil {
-					for _, r := range results {
-						defPaths = append(defPaths, r.FilePath)
-					}
-				}
-			}
-			hasFirstPartyDef := false
-			for _, p := range defPaths {
-				if s.isStdlibPath(p) || s.isDepsFile(p) {
-					continue
-				}
-				hasFirstPartyDef = true
-				break
-			}
-			if len(defPaths) > 0 && !hasFirstPartyDef {
-				return nil, nil
-			}
-
 			exprInLine := lines[lineNum][exprStart:]
 			tokenOffset := findTokenColumn(exprInLine, tokenName)
 			if tokenOffset >= 0 {
@@ -6945,14 +6892,15 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 		tf = NewTokenizedFile(text)
 	}
 
-	cursorCtx := tf.ExpressionAtCursor(lineNum, col)
+	cursorCtx := s.expressionAtCursor(tf, lineNum, col)
 	if cursorCtx.Empty() {
 		s.debugf("References: no expression at cursor")
 		return nil, nil
 	}
 
+	isType := cursorCtx.FunctionName != "" && tf.typeNameAt(lineNum, col)
 	// Special case: cursor on defmacro __using__ — find all `use ModuleName` sites.
-	if cursorCtx.Expr() == "__using__" {
+	if !isType && cursorCtx.Expr() == "__using__" {
 		moduleName := tf.FirstDefmodule()
 		if moduleName != "" {
 			s.debugf("References: __using__ in module %s — looking up use sites", moduleName)
@@ -6967,21 +6915,17 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 		return nil, nil
 	}
 
-	expr := tf.ResolveModuleExpr(cursorCtx.Expr(), lineNum)
-	moduleRef, functionName := ExtractModuleAndFunction(expr)
-
+	moduleRef, functionName := cursorCtx.ModuleRef, cursorCtx.FunctionName
 	if moduleRef != "" {
 		if aliasParent, inBlock := tf.ExtractAliasBlockParent(lineNum); inBlock {
 			moduleRef = aliasParent + "." + moduleRef
 		}
 	}
 
-	aliases := tf.ExtractAliasesInScope(lineNum)
-	s.mergeAliasesFromUseTokenized(tf, aliases)
-	s.debugf("References: expr=%q module=%q function=%q", expr, moduleRef, functionName)
+	s.debugf("References: module=%q function=%q", moduleRef, functionName)
 
 	var fullModule string
-	var definedInCursorFile bool
+	var quoted []store.LookupResult
 	var generatedInjectors []string
 	var generatedProvider string
 	// Same-file occurrences of a name written in a typespec — see the note
@@ -7022,7 +6966,7 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 						},
 					})
 				}
-				if !tf.InTypespec(lineNum) {
+				if !isType || tf.typeParameterAt(lineNum, col, functionName) {
 					s.debugf("References: returning %d variable occurrences", len(locations))
 					return locations, nil
 				}
@@ -7030,18 +6974,24 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 			}
 		}
 
-		// Bare function — resolve to its defining module
-		fullModule, definedInCursorFile = s.resolveBareFunctionModuleWithOrigin(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, functionName, aliases)
+		if isType {
+			fullModule = s.typeModule(uriToPath(params.TextDocument.URI), tf, lineNum, col, "")
+		} else {
+			call := s.resolveCursorCall(uriToPath(params.TextDocument.URI), tf, lineNum, col, "", functionName)
+			fullModule, quoted = call.declarationModule(), call.quotedRows()
+		}
 		s.debugf("References: resolved bare %q -> %q", functionName, fullModule)
-		if fullModule == "" {
+		if !isType && fullModule == "" {
 			currentModule := s.store.LookupEnclosingModule(uriToPath(protocol.DocumentURI(docURI)), lineNum+1)
 			if provider, _, found := s.generatedSymbolInScope(currentModule, func() []string {
 				return s.enclosingBlockPath(docURI, lineNum, col)
 			}, functionName); found {
 				fullModule = provider.module
 				generatedProvider = provider.module
-				for _, useCall := range tf.ExtractUsesWithOpts(aliases) {
-					generatedInjectors = append(generatedInjectors, useCall.Module)
+				for _, useCall := range s.moduleLevelUses(tf) {
+					if currentModule == "" || useCall.owner == "" || useCall.owner == currentModule {
+						generatedInjectors = append(generatedInjectors, useCall.Module)
+					}
 				}
 				s.debugf("References: generated bare %q provider=%s injectors=%v", functionName, fullModule, generatedInjectors)
 			}
@@ -7055,44 +7005,39 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 			return nil, nil
 		}
 	} else {
+		docPath := uriToPath(params.TextDocument.URI)
 		// When cursor is on a defmodule line, use the store's fully-qualified
 		// name directly — the user is asking about the module being defined,
 		// not a reference that might be shadowed by an alias with the same name.
 		if _, isDefmod := IsDefmoduleLine(text, lineNum); isDefmod {
-			if enclosing := s.store.LookupEnclosingModule(uriToPath(params.TextDocument.URI), lineNum+1); enclosing != "" {
+			if enclosing := s.store.LookupEnclosingModule(docPath, lineNum+1); enclosing != "" {
 				fullModule = enclosing
 			} else {
-				fullModule = resolveModule(moduleRef, aliases)
+				fullModule = s.resolveCursorModule(tf, moduleRef, docPath, lineNum, col, false)
 			}
 		} else {
-			fullModule = s.resolveModuleWithNesting(moduleRef, aliases, uriToPath(params.TextDocument.URI), lineNum)
+			if functionName != "" && !isType {
+				call := s.resolveCursorCall(docPath, tf, lineNum, col, moduleRef, functionName)
+				if call.module != "" && !call.exact() && s.injectedCall(call.callTarget, false).private() {
+					return nil, nil
+				}
+				fullModule, quoted = call.declarationModule(), call.quotedRows()
+			} else {
+				fullModule = s.resolveCursorModule(tf, moduleRef, docPath, lineNum, col, true)
+			}
+		}
+		if fullModule == "" {
+			return nil, nil
 		}
 		s.debugf("References: resolved module %q -> %q", moduleRef, fullModule)
 	}
 
 	s.debugf("References: looking up refs for %s.%s", fullModule, functionName)
 
-	// Check the cursor file's own use chains with consumer opts first — this is
-	// fast (cache reads only) and catches dynamic opt-binding injectors like
-	// `import unquote(mod)`. If we find injectors here we can skip the expensive
-	// findModulesWhoseUsingImports scan entirely.
-	injectors := generatedInjectors
-	if functionName != "" && moduleRef == "" && !definedInCursorFile && len(injectors) == 0 {
-		useCalls := tf.ExtractUsesWithOpts(aliases)
-		for i := len(useCalls) - 1; i >= 0; i-- {
-			uc := useCalls[i]
-			if s.lookupInUsingEntryFor(uc.Module, functionName, uc.dispatchAtom(), uc.Opts, map[string]bool{}) != nil {
-				injectors = append(injectors, uc.Module)
-				s.debugf("References: opt-binding injector for %s: %s", functionName, uc.Module)
-				break
-			}
-		}
-	}
-
 	kind := NameKindCallable
 	if functionName == "" {
 		kind = NameKindAny
-	} else if tf.InTypespec(lineNum) {
+	} else if isType {
 		kind = NameKindType
 	}
 	// The function at the cursor is one arity of the name (or the range of
@@ -7107,7 +7052,8 @@ func (s *Server) References(ctx context.Context, params *protocol.ReferenceParam
 		FollowDelegates:    s.followDelegates,
 		IncludeDeclaration: params.Context.IncludeDeclaration,
 		ExcludeStdlib:      true,
-		InjectorModules:    injectors,
+		InjectorModules:    generatedInjectors,
+		quoted:             quoted,
 		GeneratedProvider:  generatedProvider,
 		Arity:              arity,
 		HasArity:           hasArity,
@@ -7190,8 +7136,12 @@ func (s *Server) renameEdit(ctx context.Context, params *protocol.RenameParams) 
 	if tf == nil {
 		tf = NewTokenizedFile(text)
 	}
-	renameCtx := tf.ExpressionAtCursor(lineNum, col)
+	renameCtx := s.expressionAtCursor(tf, lineNum, col)
 	moduleRef, functionName := renameCtx.ModuleRef, renameCtx.FunctionName
+	isType := functionName != "" && tf.typeNameAt(lineNum, col)
+	if isType && (moduleRef != "" || !tf.typeParameterAt(lineNum, col, functionName)) {
+		return nil, fmt.Errorf("cannot rename %s: the cursor is on a type, not a function", functionName)
+	}
 
 	// For bare identifiers, check tree-sitter variables first — a local
 	// variable shadows a same-named function in Elixir.
@@ -7220,16 +7170,17 @@ func (s *Server) renameEdit(ctx context.Context, params *protocol.RenameParams) 
 		}
 	}
 
+	if isType {
+		return nil, nil
+	}
 	// Try module/function rename via the index
 	if !renameCtx.Empty() {
-		aliases := tf.ExtractAliasesInScope(lineNum)
-
 		// Detect `as:` aliases — file-local rename of the alias name, not
 		// the underlying module. This check runs before merging use-injected
 		// aliases because those declarations live in another file's __using__
 		// macro and must not be treated as file-local renames.
 		if moduleRef != "" && functionName == "" {
-			if resolved, ok := aliases[moduleRef]; ok && moduleLastSegment(resolved) != moduleRef {
+			if resolved, ok := tf.aliasesAt(lineNum, col)[moduleRef]; ok && moduleLastSegment(resolved) != moduleRef {
 				if !isValidModuleName(params.NewName) {
 					return nil, fmt.Errorf("invalid alias name %q: must start with an uppercase letter", params.NewName)
 				}
@@ -7262,16 +7213,15 @@ func (s *Server) renameEdit(ctx context.Context, params *protocol.RenameParams) 
 			}
 		}
 
-		s.mergeAliasesFromUseTokenized(tf, aliases)
-
 		if functionName != "" {
-			var fullModule string
-			if moduleRef != "" {
-				fullModule = resolveModule(moduleRef, aliases)
-			} else {
-				fullModule = s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, functionName, aliases)
-			}
-			if fullModule != "" {
+			call, safe := s.renameCall(uriToPath(params.TextDocument.URI), tf, lineNum, col, moduleRef, functionName)
+			if fullModule := call.module; fullModule != "" {
+				if !safe {
+					if len(call.generated) > 0 {
+						return nil, fmt.Errorf("cannot safely rename %s: %s.%s/%d is generated", functionName, fullModule, functionName, call.generated[0].Arity)
+					}
+					return nil, fmt.Errorf("cannot safely rename %s inside a use quote", functionName)
+				}
 				if !isValidFunctionName(params.NewName) {
 					return nil, fmt.Errorf("invalid function name %q: must match [a-z_][a-z0-9_?!]*", params.NewName)
 				}
@@ -7280,7 +7230,7 @@ func (s *Server) renameEdit(ctx context.Context, params *protocol.RenameParams) 
 				return s.renameFunctionEdits(ctx, fullModule, functionName, params.NewName, requesterEditor, nil)
 			}
 		} else if moduleRef != "" {
-			fullModule := resolveModule(moduleRef, aliases)
+			fullModule := s.resolveCursorModule(tf, moduleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, false)
 			if defResults, err := s.store.LookupModule(fullModule); err == nil && len(defResults) > 0 {
 				// PrepareRename highlights just the last segment, so the user's
 				// input replaces that segment. Prepend the parent namespace.
@@ -7686,13 +7636,12 @@ type moduleRename struct {
 	// them.
 	files       map[string]moduleFileInfo
 	tokenized   map[string]*TokenizedFile
-	fileAliases map[string]map[string]string        // a file with one alias scope: aliasesAt
+	fileAliases map[string]*renameAliasScope        // stable alias scopes after module directives
 	multiModule map[string]bool                     // a file with more than one defmodule: aliasesAt
 	mentions    map[string]bool                     // file + name: keepsShort
 	dropped     map[string]map[int]bool             // file: droppedAliasLines
 	groupDrops  map[string]map[int]moduleEditResult // file: droppedAliasLines
 	codeCols    map[string]map[[2]int]bool          // file: line and column of each module token in code; isCode
-	scoped      map[string]bool                     // file: has an alias inside a function body; aliasesAt
 	refuse      error                               // an edit that Dexter cannot make; see refusal
 	defines     map[string][]string                 // module: its files; definesModule
 	moveRoots   map[string]string                   // moved file: the root of its namespace directories; see conventionalNewPath
@@ -7844,6 +7793,9 @@ func (mr *moduleRename) collectSites() error {
 		return fmt.Errorf("cannot rename %s: the index query failed (%v). Rename again", mr.oldModule, err)
 	}
 	for _, r := range refs {
+		if _, bare := parser.ImportFilterForRef(r.Kind); bare || r.Kind == parser.RefCallUsing || r.Kind == "import_only" {
+			continue
+		}
 		if _, ok := mr.moduleRenames[r.Module]; !ok {
 			newMod := mr.newModule + r.Module[len(mr.oldModule):]
 			mr.moduleRenames[r.Module] = newMod
@@ -7864,7 +7816,8 @@ func (mr *moduleRename) collectSites() error {
 	// the file as the injected alias. A site written through an `as:` name
 	// needs no edit: the alias line inside the __using__ body carries the
 	// rename.
-	for _, r := range mr.server.injectedAliasRefs(mr.oldModule, "", refs, false) {
+	injected, _ := mr.server.injectedAliasRefs(mr.oldModule, "", refs, false)
+	for _, r := range injected {
 		if _, ok := mr.moduleRenames[r.Module]; !ok {
 			newMod := mr.newModule + r.Module[len(mr.oldModule):]
 			mr.moduleRenames[r.Module] = newMod
@@ -8014,7 +7967,7 @@ func (mr *moduleRename) findModuleEdits(fp string, line int, lineText, token str
 		return nil
 	}
 	if columns != nil {
-		return mr.findShortEdits(fp, line, lineText, token, newToken, false)
+		return mr.findShortEdits(fp, line, lineText, token, newToken, false, columns)
 	}
 	_, full := mr.moduleRenames[token]
 	var results []moduleEditResult
@@ -8026,7 +7979,8 @@ func (mr *moduleRename) findModuleEdits(fp string, line int, lineText, token str
 		if full && !strings.HasSuffix(lineText[:col], "Elixir.") {
 			// An alias in scope can make the first segment of the new name
 			// mean another module (`alias X.Zed`, new name Zed.Bar).
-			spelled = fullSpelling(newToken, mr.aliasesAt(fp, line))
+			all, _ := mr.aliasesAt(fp, line, col)
+			spelled = fullSpelling(newToken, all)
 		}
 		results = append(results, moduleEditResult{col, len(token), spelled + mr.aliasAs(fp, line, lineText, col, token, newToken)})
 	}
@@ -8045,7 +7999,7 @@ func (mr *moduleRename) findModuleEdits(fp string, line int, lineText, token str
 	// spelling counts only through an alias of the file; one with no alias
 	// there (an injected alias) has its own site with columns.
 	spelledHere := len(results) > 0 || len(self) > 0
-	return mergeEdits(results, self, mr.findShortEdits(fp, line, lineText, token, newToken, spelledHere))
+	return mergeEdits(results, self, mr.findShortEdits(fp, line, lineText, token, newToken, spelledHere, nil))
 }
 
 // mergeEdits joins edit lists, leaving out an edit that overlaps an earlier
@@ -8089,7 +8043,8 @@ func (mr *moduleRename) selfEdits(fp string, line int, lineText, token, newToken
 		if name != rel && !strings.HasPrefix(name, rel+".") {
 			continue
 		}
-		repl := fullSpelling(newToken, mr.aliasesAt(fp, line))
+		all, _ := mr.aliasesAt(fp, line, col)
+		repl := fullSpelling(newToken, all)
 		if strings.HasPrefix(newToken, enclosing+".") {
 			repl = self + newToken[len(enclosing)+1:]
 		}
@@ -8125,9 +8080,8 @@ func (mr *moduleRename) aliasAs(fp string, line int, lineText string, col int, t
 
 // findShortEdits finds the spellings of token through an alias; see
 // findModuleEdits.
-func (mr *moduleRename) findShortEdits(fp string, line int, lineText, token, newToken string, aliasOnly bool) []moduleEditResult {
+func (mr *moduleRename) findShortEdits(fp string, line int, lineText, token, newToken string, aliasOnly bool, columns []int) []moduleEditResult {
 	segs := strings.Split(token, ".")
-	var aliases map[string]string
 	var results []moduleEditResult
 	for first := 1; first < len(segs); first++ {
 		written := strings.Join(segs[first:], ".")
@@ -8135,59 +8089,79 @@ func (mr *moduleRename) findShortEdits(fp string, line int, lineText, token, new
 		if len(cols) == 0 {
 			continue
 		}
-		if aliases == nil {
-			aliases = mr.aliasesAt(fp, line)
-		}
 		head := segs[first]
 		target := strings.Join(segs[:first+1], ".")
-		inFile := false
-		if t, ok := aliases[head]; ok {
-			if t != target {
-				continue // here the segment names a different module
-			}
-			inFile = true
-		} else if aliasOnly {
-			continue
-		}
-		var repl string
-		if enclosing := strings.Join(segs[:first], "."); mr.multiModule[fp] && mr.definesModule(fp, enclosing) && mr.definesModule(fp, target) {
-			repl = mr.nestedSpelling(enclosing, newToken, aliases)
-		} else {
-			repl = mr.shortSpelling(fp, head, target, inFile, written, newToken, aliases)
-		}
-		if repl == written {
-			continue
-		}
 		for _, col := range cols {
-			results = append(results, moduleEditResult{col, len(written), repl})
+			if columns != nil && !slices.Contains(columns, col) {
+				continue
+			}
+			all, local := mr.aliasesAt(fp, line, col)
+			inFile := false
+			if t, ok := all[head]; ok {
+				if t != target {
+					continue // here the segment names a different module
+				}
+				inFile = local[head] == target
+			} else if aliasOnly {
+				continue
+			}
+			var repl string
+			if enclosing := strings.Join(segs[:first], "."); mr.multiModule[fp] && mr.definesModule(fp, enclosing) && mr.definesModule(fp, target) {
+				repl = mr.nestedSpelling(enclosing, newToken, all)
+			} else {
+				repl = mr.shortSpelling(fp, head, target, inFile, written, newToken, all)
+			}
+			if repl != written {
+				results = append(results, moduleEditResult{col, len(written), repl})
+			}
 		}
 	}
-	if aliases == nil {
-		aliases = mr.aliasesAt(fp, line)
-	}
-	return mergeEdits(results, mr.asAliasEdits(lineText, token, newToken, aliases))
+	return mergeEdits(results, mr.asAliasEdits(fp, line, lineText, token, newToken, columns))
 }
 
 // asAliasEdits finds spellings of token through an `as:` alias of a namespace
 // above it (`alias A.Foo, as: F` and `F.Bar`): the alias line does not
 // change, so the spelling keeps the alias when the new name is still in that
 // namespace, and gets the full new name otherwise.
-func (mr *moduleRename) asAliasEdits(lineText, token, newToken string, aliases map[string]string) []moduleEditResult {
+func (mr *moduleRename) asAliasEdits(fp string, line int, lineText, token, newToken string, columns []int) []moduleEditResult {
+	// An alias can be introduced and rebound between two semicolons.
+	// Find the written namespace heads, not the aliases at the line's ends.
 	var out []moduleEditResult
-	for name, target := range aliases {
-		if moduleLastSegment(target) == name || !strings.HasPrefix(token, target+".") || mr.renamed(target) != target {
+	for from := 0; from < len(lineText); {
+		dot := strings.IndexByte(lineText[from:], '.')
+		if dot < 0 {
+			break
+		}
+		dot += from
+		from = dot + 1
+		if from == len(lineText) || lineText[from] < 'A' || lineText[from] > 'Z' {
 			continue
 		}
-		written := name + token[len(target):]
-		repl := fullSpelling(newToken, aliases)
+		name, _ := qualifierEndingAt(lineText, dot)
+		if name == "" || strings.Contains(name, ".") {
+			continue
+		}
+		col := dot - len(name)
+		if columns != nil && !slices.Contains(columns, col) {
+			continue
+		}
+		atCol, _ := mr.aliasesAt(fp, line, col)
+		target := atCol[name]
+		if target == "" || moduleLastSegment(target) == name || !strings.HasPrefix(token, target+".") || mr.renamed(target) != target {
+			continue
+		}
+		suffix := token[len(target):]
+		end := dot + len(suffix)
+		if !strings.HasPrefix(lineText[dot:], suffix) || !isTokenBoundary(lineText, col, end-col) ||
+			end < len(lineText) && lineText[end] == ':' && !strings.HasPrefix(lineText[end:], "::") {
+			continue
+		}
+		repl := fullSpelling(newToken, atCol)
 		if strings.HasPrefix(newToken, target+".") {
 			repl = name + newToken[len(target):]
 		}
-		if repl == written {
-			continue
-		}
-		for _, col := range shortColumns(lineText, written) {
-			out = append(out, moduleEditResult{col, len(written), repl})
+		if repl != lineText[col:end] {
+			out = append(out, moduleEditResult{col, end - col, repl})
 		}
 	}
 	return out
@@ -8309,7 +8283,7 @@ func (mr *moduleRename) collectImplSites(refs []store.ModuleReferenceResult, add
 			continue
 		}
 		tf := NewTokenizedFile(text)
-		proto := parser.ResolveModuleRef(m[1], tf.ExtractAliasesInScope(r.Line-1), mr.server.store.LookupEnclosingModule(r.FilePath, r.Line))
+		proto := parser.ResolveModuleRef(m[1], mr.server.aliasesAt(tf, r.Line-1, len(lines[r.Line-1])), mr.server.store.LookupEnclosingModule(r.FilePath, r.Line))
 		if proto == "" {
 			continue
 		}
@@ -8471,81 +8445,77 @@ func (mr *moduleRename) hasAsName(fp, name string) bool {
 	return false
 }
 
-// aliasesAt returns the aliases in scope at the 1-based line of fp. A file
-// with one module (defmodule, defimpl, or defprotocol) has one alias scope,
-// so its aliases are read once.
-func (mr *moduleRename) aliasesAt(fp string, line int) map[string]string {
-	if a, ok := mr.fileAliases[fp]; ok {
-		return a
-	}
-	tf, ok := mr.tokenized[fp]
-	if !ok {
-		lines := mr.files[fp].lines
-		tf = NewTokenizedFile(strings.Join(lines, "\n"))
-		if mr.tokenized == nil {
-			mr.tokenized = make(map[string]*TokenizedFile)
-			mr.fileAliases = make(map[string]map[string]string)
-		}
-		mr.tokenized[fp] = tf
-		modules := 0
-		for _, l := range lines {
-			if strings.Contains(l, "defmodule") || strings.Contains(l, "defimpl") || strings.Contains(l, "defprotocol") {
-				modules++
-			}
-		}
-		if modules > 1 {
-			if mr.multiModule == nil {
-				mr.multiModule = make(map[string]bool)
-			}
-			mr.multiModule[fp] = true
-		} else if !aliasInBody(tf.source, tf.tokens) {
-			a := tf.ExtractAliases()
-			mr.fileAliases[fp] = a
-			return a
-		}
-		if aliasInBody(tf.source, tf.tokens) {
-			if mr.scoped == nil {
-				mr.scoped = make(map[string]bool)
-			}
-			mr.scoped[fp] = true
-		}
-	}
-	if mr.scoped[fp] {
-		return aliasesInBodyScope(tf, line)
-	}
-	return tf.ExtractAliasesInScope(line - 1)
+// In a single module, all functions after the last binding share one
+// alias environment. Earlier sites still require exact cursor resolution.
+type renameAliasScope struct {
+	from, until int
+	hasUse      bool
+	all, local  map[string]string
 }
 
-// aliasesInBodyScope is ExtractAliasesInScope with the scope of a function
-// body: an alias in another function's body does not reach the line. The
-// other bodies (each a whole def ... end) are left out of the tokens.
-func aliasesInBodyScope(tf *TokenizedFile, line int) map[string]string {
-	spans := bodySpansBefore(tf.source, tf.tokens, len(tf.tokens))
-	tokens := make([]parser.Token, 0, len(tf.tokens))
-	next := 0
-	for _, b := range spans {
-		end := min(b[1], len(tf.tokens))
-		if tf.tokens[b[0]].Line <= line && line <= tf.tokens[end-1].EndLine(tf.source) {
-			continue // the body that holds the line
-		}
-		tokens = append(tokens, tf.tokens[next:b[0]]...)
-		next = end
+func (mr *moduleRename) tf(fp string) *TokenizedFile {
+	if tf, ok := mr.tokenized[fp]; ok {
+		return tf
 	}
-	tokens = append(tokens, tf.tokens[next:]...)
-	return extractAliasesFromTokens(tf.source, tokens, line-1)
+	lines := mr.files[fp].lines
+	tf := NewTokenizedFile(strings.Join(lines, "\n"))
+	if mr.tokenized == nil {
+		mr.tokenized = make(map[string]*TokenizedFile)
+		mr.fileAliases = make(map[string]*renameAliasScope)
+	}
+	mr.tokenized[fp] = tf
+	scope := &renameAliasScope{from: -1, until: len(tf.source)}
+	mr.fileAliases[fp] = scope
+	modules := 0
+	hasBindings := false
+	w := parser.NewTokenWalker(tf.source, tf.tokens)
+	for ; w.More(); w.Advance() {
+		switch {
+		case w.IsModuleDefiningToken():
+			modules++
+		case w.CurrentKind() == parser.TokAlias || w.CurrentKind() == parser.TokRequire || w.CurrentKind() == parser.TokUse:
+			hasBindings = true
+			scope.hasUse = scope.hasUse || w.CurrentKind() == parser.TokUse
+			scope.from = -1
+		case w.IsFunctionDefiningToken() && scope.from < 0 && w.BlockDepth() == 1 && w.Depth() == 0:
+			scope.from = w.Current().Start
+		case w.CurrentKind() == parser.TokEnd && w.BlockDepth() == 1 && scope.from >= 0:
+			scope.until = min(scope.until, w.Current().Start)
+		}
+	}
+	if modules > 1 {
+		if mr.multiModule == nil {
+			mr.multiModule = make(map[string]bool)
+		}
+		mr.multiModule[fp] = true
+		scope.from = -1
+	} else if !hasBindings {
+		scope.from, scope.until = 0, len(tf.source)
+		scope.all = map[string]string{}
+		scope.local = scope.all
+	}
+	return tf
 }
 
-// aliasInBody reports whether an alias statement is inside a function body,
-// where its scope is that body and not the whole module.
-func aliasInBody(source []byte, tokens []parser.Token) bool {
-	for _, b := range bodySpansBefore(source, tokens, len(tokens)) {
-		for i := b[0]; i < b[1] && i < len(tokens); i++ {
-			if tokens[i].Kind == parser.TokAlias {
-				return true
-			}
-		}
+// aliasesAt returns the active aliases (including use-injected aliases) and
+// the file-local aliases at the 1-based line and 0-based byte column of fp.
+func (mr *moduleRename) aliasesAt(fp string, line, col int) (all, local map[string]string) {
+	tf := mr.tf(fp)
+	scope := mr.fileAliases[fp]
+	offset := parser.LineColToOffset(tf.lineStarts, line-1, col)
+	stable := scope.from >= 0 && offset >= scope.from && offset < scope.until
+	if stable && scope.all != nil {
+		return scope.all, scope.local
 	}
-	return false
+	local = tf.aliasesAt(line-1, col)
+	all = local
+	if scope.hasUse {
+		all = mr.server.aliasesAt(tf, line-1, col)
+	}
+	if stable {
+		scope.all, scope.local = all, local
+	}
+	return all, local
 }
 
 // isCode reports whether a module token starts at the 1-based line and
@@ -8555,12 +8525,11 @@ func (mr *moduleRename) isCode(fp string, line, col int) bool {
 	cols, ok := mr.codeCols[fp]
 	if !ok {
 		cols = make(map[[2]int]bool)
-		src := []byte(strings.Join(mr.files[fp].lines, "\n"))
-		res := parser.TokenizeFull(src)
-		for _, toks := range [][]parser.Token{res.Tokens, res.Interp} {
+		tf := mr.tf(fp)
+		for _, toks := range [][]parser.Token{tf.tokens, tf.interp} {
 			for _, t := range toks {
-				if t.Kind == parser.TokModule && t.Line-1 < len(res.LineStarts) {
-					cols[[2]int{t.Line, t.Start - res.LineStarts[t.Line-1]}] = true
+				if t.Kind == parser.TokModule && t.Line-1 < len(tf.lineStarts) {
+					cols[[2]int{t.Line, t.Start - tf.lineStarts[t.Line-1]}] = true
 				}
 			}
 		}
@@ -9099,7 +9068,8 @@ func (mr *moduleRename) reindex(fileCache map[string]moduleFileInfo, movedFiles,
 type renameSite struct {
 	filePath       string
 	line           int
-	includeKeyword bool // true for import-only lines where keyword keys ARE function names
+	includeKeyword bool  // keyword keys name functions (callbacks and defoverridable)
+	importCols     []int // exact columns of import keys and calls through imports
 	// fromIndex is true when the index lists a reference or definition of
 	// the function on this line, so the line must hold the token.
 	fromIndex bool
@@ -9120,9 +9090,8 @@ type renameSite struct {
 	// them, or whose arity cannot be read, is that module's own function.
 	localArities map[int]bool
 	// ownArities, when set, are the arities that the renamed module defines
-	// of the name, for a line in the module itself: an unqualified call of
-	// another arity is a function that the module imports, and stays. A
-	// call whose arity cannot be read changes.
+	// or that an import admits. Leave unqualified calls of another arity
+	// alone. A call whose arity cannot be read changes.
 	ownArities map[int]bool
 	// delegateAs, when set, is the name a defdelegate on this line forwards
 	// to without `as:`: the renamed facade itself. The rename adds
@@ -9834,14 +9803,17 @@ func (s *Server) notifyHeldFiles(h *heldFiles) {
 		"Dexter: %s are also open in another editor, so their rename is in this editor as unsaved changes; save them here.", notify.Summarize(paths)))
 }
 
+const maxFileLineBytes = 16 << 20
+
+// A hierarchy request reads one line for each target. Reuse the initial
+// buffer, never the larger allocations for unusually long generated lines.
+var fileLineBuffers = sync.Pool{New: func() any { return new([64 * 1024]byte) }}
+
 // getFileLine returns the text of line lineNum (1-based) from the file at
 // filePath, preferring the in-memory document store for editor-owned
 // buffers. Transient entries loaded via GetOrLoad fall through to the
 // disk path. For closed files, only reads up to the target line instead
 // of the whole file.
-// maxFileLineBytes is the longest line getFileLine reads from disk.
-const maxFileLineBytes = 16 << 20
-
 func (s *Server) getFileLine(filePath string, lineNum int) (string, bool) {
 	// Editor-owned buffer: extract the single line from memory
 	uri := string(uri.File(filePath))
@@ -9861,7 +9833,9 @@ func (s *Server) getFileLine(filePath string, lineNum int) (string, bool) {
 	scanner := bufio.NewScanner(f)
 	// The default 64 KiB limit stops at a long generated line and hides
 	// every line after it.
-	scanner.Buffer(make([]byte, 0, 64*1024), maxFileLineBytes)
+	buf := fileLineBuffers.Get().(*[64 * 1024]byte)
+	defer fileLineBuffers.Put(buf)
+	scanner.Buffer(buf[:0], maxFileLineBytes)
 	current := 0
 	for scanner.Scan() {
 		current++
@@ -9875,11 +9849,7 @@ func (s *Server) getFileLine(filePath string, lineNum int) (string, bool) {
 // findBareCallRefs scans definition files for bare intra-module calls to
 // functionName (not indexed in the store) and returns them as ReferenceResults.
 // withArity reads the arity of each call, for a request that filters by it.
-func (s *Server) findBareCallRefs(module, functionName string, withArity bool) []store.ReferenceResult {
-	defResults, err := s.store.LookupFunction(module, functionName)
-	if err != nil {
-		return nil
-	}
+func (s *Server) findBareCallRefs(module, functionName string, withArity bool, defResults []store.LookupResult) []store.ReferenceResult {
 	defFilePaths := make(map[string]bool, len(defResults))
 	own := make(map[int]bool, len(defResults))
 	for _, r := range defResults {
@@ -9888,14 +9858,26 @@ func (s *Server) findBareCallRefs(module, functionName string, withArity bool) [
 		defFilePaths[r.FilePath] = true
 		own[r.Arity] = true
 	}
+	checkedExports := false
+	addExports := func() {
+		checkedExports = true
+		generated, _ := s.generatedSymbol(module, "", functionName)
+		for _, fn := range generated {
+			own[fn.Arity] = true
+		}
+	}
 	if len(defResults) == 0 {
 		// A function that a `use` injects has its def in a quote of another
 		// module; the module's own files hold its bare calls. The index
 		// records them as calls of the module that the `use` names.
-		if injected := s.lookupThroughUseOfWithFollow(module, functionName, false); len(injected) > 0 {
-			for _, r := range injected {
-				own[r.Arity] = true
-			}
+		injected := s.injectedCall(callTarget{module, functionName, -1}, false)
+		for _, r := range injected.rows {
+			own[r.Arity] = true
+		}
+		if len(own) == 0 {
+			addExports()
+		}
+		if len(own) > 0 {
 			if mods, err := s.store.LookupModule(module); err == nil {
 				for _, m := range mods {
 					defFilePaths[m.FilePath] = true
@@ -9909,35 +9891,40 @@ func (s *Server) findBareCallRefs(module, functionName string, withArity bool) [
 		if !ok || !strings.Contains(fileText, functionName) {
 			continue
 		}
-		src := []byte(fileText)
-		res := parser.TokenizeFull(src)
-		p := &parsedSource{text: fileText, src: src, tokens: res.Tokens, interp: res.Interp, interpSpans: res.InterpSpans, lineStarts: res.LineStarts}
-		var arities map[int][]int
-		if withArity {
-			arities = p.bareCallArities(functionName)
-		}
-		// A bare name inside a typespec names the type, not the function, so
-		// it is recorded under its own kind — the same split the indexed refs
-		// use. A nested or a sibling module in the file does not see the
-		// module's functions unqualified (see siteCollector.collect).
-		// A call of an arity that the module does not define is a function
-		// that it imports.
-		for _, lineNum := range ownBareCallLines(p, functionName, own) {
-			if enclosing := p.moduleAt(lineNum); enclosing != "" && enclosing != module {
-				continue
+		p := newParsedSource(fileText)
+		var quotes quoteSpans
+		tf := NewTokenizedFileFromCache(p.tokens, p.src, p.lineStarts, p.interp)
+		tf.interpSpans = p.interpSpans
+		// Filter each call at its token, before combining references on
+		// the same line. An import can share the name at another arity.
+		walkBareCalls(p.src, p.tokens, p.interp, p.interpSpans, functionName, true, func(tok parser.Token, a int) {
+			if enclosing := p.moduleAt(tok.Line); enclosing != "" && enclosing != module {
+				return
 			}
-			kind := kindAt(p, lineNum)
-			lineArities, scanned := arities[lineNum]
-			if scanned && len(lineArities) == 0 {
-				continue // only a definition head
+			if len(own) > 0 && a >= 0 && !own[a] {
+				// Check the BEAM only if a call needs another overload.
+				if !checkedExports {
+					addExports()
+				}
+				if !own[a] {
+					return
+				}
 			}
-			if len(lineArities) == 0 {
-				lineArities = []int{-1}
+			if len(quotes.local(s, tf, module, tok.Start).lookup(functionName, a)) > 0 {
+				return
 			}
-			for _, a := range lineArities {
-				refs = append(refs, store.ReferenceResult{FilePath: filePath, Line: lineNum, Kind: kind, Arity: a})
+			if !withArity {
+				a = -1
 			}
-		}
+			kind := siteCall
+			if p.inTypespecAt(tok.Start) {
+				kind = siteTypespec
+			}
+			if n := len(refs); n > 0 && refs[n-1].FilePath == filePath && refs[n-1].Line == tok.Line && refs[n-1].Arity == a && refs[n-1].Kind == kind {
+				return
+			}
+			refs = append(refs, store.ReferenceResult{FilePath: filePath, Line: tok.Line, Kind: kind, Arity: a})
+		})
 	}
 	return refs
 }
@@ -9959,7 +9946,7 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 		tf = NewTokenizedFile(text)
 	}
 
-	funcExpr, argIndex, found := tf.CallContextAtCursor(lineNum, col)
+	funcExpr, argIndex, tok, arity, found := tf.callContext(lineNum, col)
 	if !found {
 		return nil, nil
 	}
@@ -9969,23 +9956,45 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 		return nil, nil
 	}
 
-	aliases := tf.ExtractAliasesInScope(lineNum)
-	s.mergeAliasesFromUseTokenized(tf, aliases)
+	lineNum = tok.Line - 1
+	col = tok.Start - tf.lineStarts[lineNum]
+	if tf.typeNameAt(lineNum, col) {
+		return nil, nil
+	}
 
 	// Resolve the function to a store lookup result
 	var result *store.LookupResult
 	var generatedModule string
 	var generatedFunctions []beam.Function
 	if moduleRef != "" {
-		fullModule := resolveModule(moduleRef, aliases)
-		if results, err := s.store.LookupFunction(fullModule, functionName); err == nil && len(results) > 0 {
-			result = &results[0]
+		fullModule := s.resolveCursorModule(tf, moduleRef, uriToPath(protocol.DocumentURI(docURI)), lineNum, col, true)
+		call := s.resolveQualifiedCall(callTarget{fullModule, functionName, arity})
+		if arity >= 0 && !call.exact() {
+			functions, _ := s.generatedSymbol(fullModule, "", functionName)
+			if exact := generatedAtArity(functions, arity); len(exact) > 0 {
+				return s.generatedSignature(exact, fullModule, argIndex), nil
+			}
+		}
+		if len(call.rows) == 0 && arity >= 0 {
+			call = s.injectedCall(callTarget{fullModule, functionName, -1}, true)
+		}
+		if len(call.rows) > 0 {
+			result = &call.rows[0]
 		} else if functions, found := s.generatedSymbol(fullModule, "", functionName); found {
 			generatedModule, generatedFunctions = fullModule, functions
 		}
 	} else {
 		// Bare function — check buffer, imports, use chains, Kernel
-		if defLine, found := tf.FindFunctionDefinition(functionName); found {
+		enclosing := extractEnclosingModuleFromTokens(tf.source, tf.tokens, lineNum)
+		var quotes quoteSpans
+		local := quotes.local(s, tf, enclosing, tok.Start)
+		localDefinition := func(arity int) (int, bool) {
+			if rows := local.lookup(functionName, arity); len(rows) > 0 {
+				return rows[0].Line, true
+			}
+			return tf.localDefinition(functionName, enclosing, arity)
+		}
+		if defLine, found := localDefinition(arity); found {
 			// Build signature from buffer
 			paramNames := extractParamNames(lines, defLine-1)
 			if paramNames == nil {
@@ -9999,25 +10008,29 @@ func (s *Server) SignatureHelp(ctx context.Context, params *protocol.SignatureHe
 			}, nil
 		}
 
-		for _, mod := range tf.ExtractImports() {
-			mod = resolveModule(mod, aliases)
-			if results, err := s.store.LookupPublicFunction(mod, functionName); err == nil && len(results) > 0 {
-				result = &results[0]
+		scope := s.visibleImports(tf, lineNum, tok.Start, enclosing)
+
+		// While typing an unfinished call, prefer a matching arity, then
+		// offer another visible head. Never drop the import's selection.
+		for {
+			call := scope.importedCall(s, callTarget{enclosing, functionName, arity})
+			if !call.exact() {
+				call = scope.lookupKernel(s, functionName, arity)
+			}
+			if len(call.rows) > 0 {
+				result = &call.rows[0]
 				break
 			}
-		}
-
-		if result == nil {
-			if results := s.lookupThroughUse(text, functionName, aliases); len(results) > 0 {
-				result = &results[0]
+			if arity < 0 {
+				break
 			}
-		}
-
-		if result == nil {
-			if results, err := s.store.LookupFollowDelegate("Kernel", functionName); err == nil && len(results) > 0 {
-				if results = publicOnly(results); len(results) > 0 {
-					result = &results[0]
-				}
+			if compiled := scope.generatedCall(s, callTarget{enclosing, functionName, arity}); len(compiled.generated) > 0 {
+				return s.generatedSignature(compiled.generated, compiled.module, argIndex), nil
+			}
+			arity = -1
+			if line, ok := localDefinition(arity); ok {
+				result = &store.LookupResult{FilePath: uriToPath(params.TextDocument.URI), Line: line}
+				break
 			}
 		}
 
@@ -10165,26 +10178,8 @@ func (s *Server) TypeDefinition(ctx context.Context, params *protocol.TypeDefini
 		return nil, nil
 	}
 
-	aliases := tf.ExtractAliasesInScope(lineNum)
-	s.mergeAliasesFromUseTokenized(tf, aliases)
-	fullModule := s.resolveModuleWithNesting(typeCtx.ModuleRef, aliases, uriToPath(protocol.DocumentURI(docURI)), lineNum)
-
-	results, err := s.store.LookupFunction(fullModule, typeName)
-	if err != nil {
-		return nil, nil
-	}
-
-	// Filter to only type definitions
-	var locations []protocol.Location
-	for _, r := range results {
-		if r.Kind == "type" || r.Kind == "typep" || r.Kind == "opaque" {
-			locations = append(locations, protocol.Location{
-				URI:   uri.File(r.FilePath),
-				Range: lineRange(r.Line - 1),
-			})
-		}
-	}
-	return locations, nil
+	defs := s.cursorTypeDefinitions(uriToPath(params.TextDocument.URI), tf, lineNum, col, typeCtx.ModuleRef, typeName)
+	return storeResultsToLocations(defs), nil
 }
 func (s *Server) WillSave(ctx context.Context, params *protocol.WillSaveTextDocumentParams) error {
 	return nil
@@ -10232,63 +10227,55 @@ func (s *Server) PrepareCallHierarchy(ctx context.Context, params *protocol.Call
 	if tf == nil {
 		tf = NewTokenizedFile(text)
 	}
-	callCtx := tf.ExpressionAtCursor(lineNum, col)
+	callCtx := s.expressionAtCursor(tf, lineNum, col)
 	functionName := callCtx.FunctionName
-	if functionName == "" {
+	if functionName == "" || tf.InTypespecAt(lineNum, col) {
 		return nil, nil
 	}
 
-	aliases := tf.ExtractAliasesInScope(lineNum)
-	s.mergeAliasesFromUseTokenized(tf, aliases)
-	var fullModule string
-	if callCtx.ModuleRef != "" {
-		fullModule = resolveModule(callCtx.ModuleRef, aliases)
-	} else {
-		fullModule = s.resolveBareFunctionModule(uriToPath(protocol.DocumentURI(docURI)), text, tf, lineNum, functionName, aliases)
-	}
-	var generatedFunctions []beam.Function
-	if fullModule == "" {
-		currentModule := s.store.LookupEnclosingModule(uriToPath(protocol.DocumentURI(docURI)), lineNum+1)
-		if provider, functions, found := s.generatedSymbolInScope(currentModule, func() []string {
-			return s.enclosingBlockPath(docURI, lineNum, col)
-		}, functionName); found {
-			fullModule, generatedFunctions = provider.module, functions
+	path := uriToPath(params.TextDocument.URI)
+	call := s.resolveCursorCall(path, tf, lineNum, col, callCtx.ModuleRef, functionName)
+	fullModule, defResults := call.module, call.rows
+	// A best guess at another arity isn't a hierarchy target. The requested
+	// arity can still be generated alongside a source declaration.
+	if !call.exact() {
+		var functions []beam.Function
+		if fullModule == "" {
+			currentModule := s.store.LookupEnclosingModule(path, lineNum+1)
+			provider, generated, _ := s.generatedSymbolInScope(currentModule, func() []string {
+				return s.enclosingBlockPath(docURI, lineNum, col)
+			}, functionName)
+			fullModule, functions = provider.module, generated
 		} else {
+			functions, _ = s.generatedSymbol(fullModule, "", functionName)
+		}
+		if call.arity >= 0 {
+			functions = generatedAtArity(functions, call.arity)
+		}
+		if len(functions) == 0 {
 			return nil, nil
 		}
-	}
-
-	defResults, err := s.store.LookupFunction(fullModule, functionName)
-	if err == nil && len(defResults) == 0 && len(generatedFunctions) == 0 {
-		// A function that `use` injects, as definition finds it.
-		defResults = s.lookupThroughUseOfWithFollow(fullModule, functionName, false)
-	}
-	if err != nil || len(defResults) == 0 {
-		if len(generatedFunctions) == 0 {
-			generatedFunctions, _ = s.generatedSymbol(fullModule, "", functionName)
-		}
-		if len(generatedFunctions) == 0 {
-			return nil, nil
-		}
-		defResults, _ = s.generatedDefinitionResultsFor(fullModule, "", generatedFunctions)
+		defResults, _ = s.generatedNameResults(fullModule, functions, NameLookupOptions{})
 		if len(defResults) == 0 {
 			return nil, nil
 		}
 	}
 
-	// The function at the cursor is one arity of the name.
-	arity, _, hasArity := tf.arityRangeAt(lineNum, col, functionName)
-	if hasArity {
-		defResults = filterArity(defResults, NameLookupOptions{CallArity: arity, HasArity: true})
-	}
 	r := defResults[0]
-	if len(generatedFunctions) > 0 {
-		r.Arity = generatedFunctions[0].Arity
-		r.Kind = generatedFunctions[0].Kind
+	displayModule, dataModule := fullModule, fullModule
+	quoted := call.injector != ""
+	if quoted {
+		dataModule = call.injector
+		if callCtx.ModuleRef == "" {
+			displayModule = dataModule
+		}
 	}
-	data := map[string]string{"module": fullModule, "function": functionName}
-	if hasArity {
-		data["arity"] = strconv.Itoa(arity)
+	data := map[string]string{"module": dataModule, "function": functionName}
+	if quoted {
+		data["quoted"] = "true"
+	}
+	if call.arity >= 0 {
+		data["arity"] = strconv.Itoa(call.arity)
 	}
 	nameCol := 0
 	defLine, _ := s.getFileLine(r.FilePath, r.Line)
@@ -10297,7 +10284,7 @@ func (s *Server) PrepareCallHierarchy(ctx context.Context, params *protocol.Call
 	}
 
 	item := protocol.CallHierarchyItem{
-		Name:   fmt.Sprintf("%s.%s/%d", fullModule, functionName, r.Arity),
+		Name:   fmt.Sprintf("%s.%s/%d", displayModule, functionName, r.Arity),
 		Kind:   protocol.SymbolKindFunction,
 		Detail: r.Kind,
 		URI:    protocol.DocumentURI(uri.File(r.FilePath)),
@@ -10311,41 +10298,55 @@ func (s *Server) PrepareCallHierarchy(ctx context.Context, params *protocol.Call
 	return []protocol.CallHierarchyItem{item}, nil
 }
 
-// extractCallHierarchyData extracts module and function from a CallHierarchyItem's
-// Data field. Handles both map[string]string (direct Go calls) and
-// map[string]interface{} (after JSON round-trip).
-func extractCallHierarchyData(data interface{}) (module, function string) {
-	module, function, _, _ = extractCallHierarchyArity(data)
-	return
+// The item can come directly from PrepareCallHierarchy or back through JSON.
+func hierarchyField(data any, key string) string {
+	switch fields := data.(type) {
+	case map[string]any:
+		value, _ := fields[key].(string)
+		return value
+	case map[string]string:
+		return fields[key]
+	}
+	return ""
 }
 
-// extractCallHierarchyArity is extractCallHierarchyData with the arity of
-// the item's function, when PrepareCallHierarchy knew it.
-func extractCallHierarchyArity(data interface{}) (module, function string, arity int, hasArity bool) {
-	var arityText string
-	if m, ok := data.(map[string]interface{}); ok {
-		module, _ = m["module"].(string)
-		function, _ = m["function"].(string)
-		arityText, _ = m["arity"].(string)
-	} else if m, ok := data.(map[string]string); ok {
-		module = m["module"]
-		function = m["function"]
-		arityText = m["arity"]
+func extractCallHierarchyArity(data any) (module, function string, arity int, hasArity bool) {
+	module, function = hierarchyField(data, "module"), hierarchyField(data, "function")
+	arity, err := strconv.Atoi(hierarchyField(data, "arity"))
+	if err != nil || arity < 0 {
+		return module, function, -1, false
 	}
-	if a, err := strconv.Atoi(arityText); err == nil && arityText != "" {
-		arity, hasArity = a, true
+	return module, function, arity, true
+}
+
+// Both directions must distinguish unknown arity from /0. A stale quote
+// must never fall back to the same-named export of the injector.
+func (s *Server) hierarchyTarget(item protocol.CallHierarchyItem) (module, name string, arity int, quoted []store.LookupResult, ok bool) {
+	module, name, arity, _ = extractCallHierarchyArity(item.Data)
+	ok = module != "" && name != ""
+	if ok && hierarchyField(item.Data, "quoted") == "true" {
+		quoted = s.quotedDeclaration(module, name, uriToPath(item.URI), int(item.Range.Start.Line)+1, arity)
+		ok = len(quoted) > 0
 	}
 	return
 }
 
 func (s *Server) IncomingCalls(ctx context.Context, params *protocol.CallHierarchyIncomingCallsParams) ([]protocol.CallHierarchyIncomingCall, error) {
-	module, functionName, arity, hasArity := extractCallHierarchyArity(params.Item.Data)
-	if module == "" || functionName == "" {
+	module, functionName, arity, quoted, ok := s.hierarchyTarget(params.Item)
+	if !ok {
 		return nil, nil
 	}
+	hasArity := arity >= 0
 
 	// The same sites as find-references, the CLI, and MCP.
+	var quotedCallers map[int][]Caller
+	if len(quoted) > 0 {
+		quotedCallers = make(map[int][]Caller)
+	}
 	refs, err := s.ReferenceNames(module, functionName, NameReferenceOptions{
+		Context:         ctx,
+		quoted:          quoted,
+		quotedCallers:   quotedCallers,
 		Kind:            NameKindCallable,
 		FollowDelegates: s.followDelegates,
 		ExcludeStdlib:   true,
@@ -10358,30 +10359,38 @@ func (s *Server) IncomingCalls(ctx context.Context, params *protocol.CallHierarc
 
 	type callerKey struct {
 		filePath string
-		line     int
-		name     string
+		caller   Caller
 	}
 	index := make(map[callerKey]int)
 	var calls []protocol.CallHierarchyIncomingCall
 	resolver := s.NewCallerResolver()
+	resolver.quoted = quoted
 	for _, r := range refs {
 		if r.Kind == "import_only" {
 			// A key of an import's only: list names the function; it is
 			// not a call.
 			continue
 		}
-		caller := resolver.CallerAt(r.FilePath, r.Line)
-		k := callerKey{r.FilePath, caller.Line, caller.Name()}
-		callRange := lineRange(r.Line - 1)
-		if at, ok := index[k]; ok {
-			calls[at].FromRanges = append(calls[at].FromRanges, callRange)
-			continue
+		var callers []Caller
+		if len(quoted) > 0 && r.FilePath == quoted[0].FilePath {
+			callers = quotedCallers[r.Line]
 		}
-		index[k] = len(calls)
-		calls = append(calls, protocol.CallHierarchyIncomingCall{
-			From:       s.callerItem(r.FilePath, caller),
-			FromRanges: []protocol.Range{callRange},
-		})
+		if len(callers) == 0 {
+			callers = resolver.CallersOf(r.FilePath, r.Line, module, functionName, arity, hasArity)
+		}
+		for _, caller := range callers {
+			k := callerKey{r.FilePath, caller}
+			callRange := lineRange(r.Line - 1)
+			if at, ok := index[k]; ok {
+				calls[at].FromRanges = append(calls[at].FromRanges, callRange)
+				continue
+			}
+			index[k] = len(calls)
+			calls = append(calls, protocol.CallHierarchyIncomingCall{
+				From:       s.callerItem(r.FilePath, caller),
+				FromRanges: []protocol.Range{callRange},
+			})
+		}
 	}
 	return calls, nil
 }
@@ -10392,7 +10401,10 @@ func (s *Server) callerItem(filePath string, caller Caller) protocol.CallHierarc
 	lineText, _ := s.getFileLine(filePath, caller.Line)
 	token := caller.Function
 	kind := protocol.SymbolKindFunction
-	data := map[string]string{"module": caller.Module, "function": caller.Function}
+	data := map[string]string{"module": caller.Module, "function": caller.Function, "arity": strconv.Itoa(caller.Arity)}
+	if caller.quoted {
+		data["quoted"] = "true"
+	}
 	if caller.Function == "" {
 		kind = protocol.SymbolKindModule
 		token = moduleLastSegment(caller.Module)
@@ -10420,11 +10432,17 @@ func (s *Server) callerItem(filePath string, caller Caller) protocol.CallHierarc
 }
 
 func (s *Server) OutgoingCalls(ctx context.Context, params *protocol.CallHierarchyOutgoingCallsParams) ([]protocol.CallHierarchyOutgoingCall, error) {
-	module, functionName := extractCallHierarchyData(params.Item.Data)
-	if module == "" || functionName == "" {
+	module, functionName, arity, quoted, ok := s.hierarchyTarget(params.Item)
+	if !ok {
 		return nil, nil
 	}
-	callees, err := s.CalleesOf(module, functionName)
+	var callees []Callee
+	var err error
+	if len(quoted) > 0 {
+		callees, err = s.calleesFrom(module, functionName, arity, quoted)
+	} else {
+		callees, err = s.calleesOf(module, functionName, arity)
+	}
 	if err != nil {
 		return nil, nil
 	}
@@ -10439,6 +10457,13 @@ func (s *Server) OutgoingCalls(ctx context.Context, params *protocol.CallHierarc
 		for _, l := range c.Calls {
 			ranges = append(ranges, lineRange(l-1))
 		}
+		data := map[string]string{"module": c.Module, "function": c.Function}
+		if c.quotedBy != "" {
+			data["module"], data["quoted"] = c.quotedBy, "true"
+		}
+		if c.Arity >= 0 {
+			data["arity"] = strconv.Itoa(c.Arity)
+		}
 		calls = append(calls, protocol.CallHierarchyOutgoingCall{
 			To: protocol.CallHierarchyItem{
 				Name:  fmt.Sprintf("%s.%s", c.Module, c.Function),
@@ -10449,7 +10474,7 @@ func (s *Server) OutgoingCalls(ctx context.Context, params *protocol.CallHierarc
 					Start: s.outPosLine(lineText, c.Line-1, nameCol),
 					End:   s.outPosLine(lineText, c.Line-1, nameCol+len(c.Function)),
 				},
-				Data: map[string]string{"module": c.Module, "function": c.Function},
+				Data: data,
 			},
 			FromRanges: ranges,
 		})

@@ -71,7 +71,9 @@ func (c *usingCache) injectable(gen uint64, entries func() []usingEntryRef) (map
 				names[name] = true
 			}
 			for _, imp := range body.imports {
-				imported[imp] = true
+				if imp.module != "" {
+					imported[imp.module] = true
+				}
 			}
 		}
 	}

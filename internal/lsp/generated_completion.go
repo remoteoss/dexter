@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/remoteoss/dexter/internal/beam"
+	"github.com/remoteoss/dexter/internal/parser"
 	"github.com/remoteoss/dexter/internal/store"
 	"github.com/remoteoss/dexter/internal/treesitter"
 	"go.lsp.dev/protocol"
@@ -366,7 +367,9 @@ func (s *Server) loadCompiledFunctionDelta(module, beamPath string) ([]beam.Func
 	}
 	seen := make(map[string]bool, len(indexed))
 	for _, function := range indexed {
-		seen[funcKey(function.Name, function.Arity)] = true
+		if !function.IsType {
+			seen[funcKey(function.Name, function.Arity)] = true
+		}
 	}
 
 	missing := make([]beam.Function, 0, len(exports))
@@ -513,12 +516,13 @@ func (s *Server) hoverFromGenerated(module, beamPath, functionName string) *prot
 		return nil
 	}
 
-	// functions is sorted by name, so every arity of one function is contiguous.
-	start := sort.Search(len(functions), func(i int) bool { return functions[i].Name >= functionName })
+	return s.hoverGeneratedFunctions(module, generatedFunctionsNamed(functions, functionName))
+}
+
+func (s *Server) hoverGeneratedFunctions(module string, functions []beam.Function) *protocol.Hover {
 	var signatures []string
 	docIndex := -1
-	for i := start; i < len(functions) && functions[i].Name == functionName; i++ {
-		function := functions[i]
+	for i, function := range functions {
 		keyword := "def"
 		if function.Kind == "defmacro" {
 			keyword = "defmacro"
@@ -537,7 +541,7 @@ func (s *Server) hoverFromGenerated(module, beamPath, functionName string) *prot
 
 	entry, _ := s.generatedCache.get(module)
 	doc := generatedFunctionDoc(&entry, functions, docIndex)
-	s.debugf("Hover: generated function module=%s function=%s signatures=%d beam=%s docs=%t", module, functionName, len(signatures), entry.beamPath, doc != "")
+	s.debugf("Hover: generated function module=%s function=%s signatures=%d beam=%s docs=%t", module, functions[0].Name, len(signatures), entry.beamPath, doc != "")
 
 	content := formatHoverContent(doc, "", strings.Join(signatures, "\n"))
 	if content == "" {
@@ -622,6 +626,10 @@ func (s *Server) cacheGeneratedMiss(module string) {
 // being sorted by name, so the matches form one contiguous range found by binary
 // search rather than a full scan.
 func (s *Server) addGeneratedFunctionCompletions(module, beamPath, prefix string, seen map[string]bool, items *[]protocol.CompletionItem, inPipe, useSnippets bool) {
+	s.addFilteredGeneratedCompletions(module, beamPath, parser.ImportOptions{}, prefix, seen, items, inPipe, useSnippets)
+}
+
+func (s *Server) addFilteredGeneratedCompletions(module, beamPath string, filter parser.ImportOptions, prefix string, seen map[string]bool, items *[]protocol.CompletionItem, inPipe, useSnippets bool) {
 	functions := s.generatedFunctionsFor(module, beamPath)
 	if len(functions) == 0 {
 		return
@@ -631,6 +639,9 @@ func (s *Server) addGeneratedFunctionCompletions(module, beamPath, prefix string
 	for _, function := range functions[start:] {
 		if !strings.HasPrefix(function.Name, prefix) {
 			break
+		}
+		if !filter.AllowsKind(function.Kind) || !filter.Allows(function.Name, function.Arity) {
+			continue
 		}
 		key := funcKey(function.Name, function.Arity)
 		if seen[key] {
@@ -815,21 +826,17 @@ func (s *Server) generatedSignature(functions []beam.Function, module string, ar
 // in indexing.
 func (s *Server) prewarmGeneratedFunctions(path, text string) {
 	tf := NewTokenizedFile(text)
-	aliases := tf.ExtractAliases()
-	// This uses the existing usingCache-backed chain resolver. Besides aliases
-	// injected by `use`, it ensures opening a document and later lookup/completion
-	// do not independently walk the same __using__ chain.
-	s.mergeAliasesFromUseTokenized(tf, aliases)
+	// Walk aliases, imports, and uses together in one lexical pass so opening
+	// a document warms the shared __using__ cache alongside compiled modules.
+	var directives []scopedImport
+	aliases := readBindings(tf.source, tf.tokens, -1, -1, bindingOptions{server: s, imports: &directives})
 
-	modules := make(map[string]bool, len(aliases)+8)
+	modules := make(map[string]bool, len(aliases)+len(directives)+4)
 	for _, module := range aliases {
 		modules[module] = true
 	}
-	for _, module := range tf.ExtractImports() {
-		modules[resolveModule(module, aliases)] = true
-	}
-	for _, useCall := range tf.ExtractUsesWithOpts(aliases) {
-		modules[useCall.Module] = true
+	for _, d := range directives {
+		modules[d.module] = true
 	}
 	if currentModules, err := s.store.LookupModulesInFile(path); err == nil {
 		for _, module := range currentModules {

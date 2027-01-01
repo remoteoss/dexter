@@ -515,3 +515,32 @@ func TestScanQuoteEnd(t *testing.T) {
 		}
 	}
 }
+
+func TestScanQuoteBodyWithOptions_TrailingQuoteOptions(t *testing.T) {
+	cases := []struct {
+		src       string
+		wantBody  string
+		wantAllow bool
+	}{
+		{`quote(do: :ok, file: __MODULE__.path())`, `:ok`, true},
+		{`quote(do: :ok, line: __MODULE__.line())`, `:ok`, true},
+		{`quote(do: :ok, location: :keep)`, `:ok`, true},
+		{`quote(do: :ok, context: __MODULE__)`, `:ok`, true},
+		{`quote(do: :ok, generated: true)`, `:ok`, true},
+		{`quote(do: :ok, location: :keep, unquote: false)`, `:ok`, false},
+		{`quote(do: :ok, file: __MODULE__.path(), bind_quoted: [x: 1])`, `:ok`, false},
+		{`quote([do: :ok, file: __MODULE__.path(), unquote: false])`, `:ok`, false},
+	}
+	for _, tc := range cases {
+		raw := []byte(tc.src)
+		tokens := Tokenize(raw)
+		start, end, allow := ScanQuoteBodyWithOptions(raw, tokens, 1)
+		if start >= end {
+			t.Fatalf("%s: empty quote body [%d, %d)", tc.src, start, end)
+		}
+		got := string(raw[tokens[start].Start:tokens[end-1].End])
+		if got != tc.wantBody || allow != tc.wantAllow {
+			t.Errorf("%s: got body=%q allow=%v, want body=%q allow=%v", tc.src, got, allow, tc.wantBody, tc.wantAllow)
+		}
+	}
+}

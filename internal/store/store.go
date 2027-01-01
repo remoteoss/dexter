@@ -1587,22 +1587,48 @@ func (s *Store) SearchSubmoduleSegments(parentModule string, segmentPrefix strin
 	return segments, rows.Err()
 }
 
-func (s *Store) ListModuleFunctions(module string, publicOnly bool) ([]CompletionResult, error) {
-	query := "SELECT d.module, d.function, d.arity, d.kind, f.path, d.line, d.params FROM definitions d JOIN files f ON f.id = d.file_id WHERE d.module = ? AND d.function != '' AND d.kind NOT IN ('callback', 'macrocallback')"
-	if publicOnly {
-		query += " AND kind IN ('def', 'defmacro', 'defguard', 'defdelegate', 'defstruct', 'defexception', 'type', 'opaque')"
-	}
-	query += " GROUP BY function, arity ORDER BY function, arity LIMIT 100"
+// Collapse clauses within a namespace, never a type and a callable. Keep
+// GROUP BY and ORDER BY identical so SQLite can use one sort for both.
+const (
+	moduleMembersQuery = "SELECT d.module, d.function, d.arity, d.kind, f.path, d.line, d.params FROM definitions d JOIN files f ON f.id = d.file_id WHERE d.module = ? AND d.function != ''"
+	publicMemberKinds  = " IN ('def', 'defmacro', 'defguard', 'defdelegate', 'defstruct', 'defexception', 'type', 'opaque')"
+	typeMemberKinds    = " IN ('type', 'typep', 'opaque')"
+	memberGroup        = "d.function, d.arity, d.kind" + typeMemberKinds
+	memberLimit        = " GROUP BY " + memberGroup + " ORDER BY " + memberGroup + " LIMIT 100"
+)
 
-	rows, err := s.db.Query(query, module)
+func (s *Store) ListModuleFunctions(module string, publicOnly bool) ([]CompletionResult, error) {
+	if publicOnly {
+		return s.CompleteModuleMembers(module, "", false)
+	}
+	return s.queryModuleMembers(moduleMembersQuery+" AND d.kind NOT IN ('callback', 'macrocallback')"+memberLimit, module)
+}
+
+// CompleteModuleMembers applies the prefix and namespace before the limit.
+// Ordinary code can also offer a type when no callable has that signature.
+func (s *Store) CompleteModuleMembers(module, prefix string, typesOnly bool) ([]CompletionResult, error) {
+	query := moduleMembersQuery + " AND d.kind" + publicMemberKinds
+	if typesOnly {
+		query = moduleMembersQuery + " AND d.kind IN ('type', 'opaque')"
+	}
+	if prefix == "" {
+		return s.queryModuleMembers(query+memberLimit, module)
+	}
+	// BINARY collation: 0xff sorts after every valid UTF-8 suffix. Unlike
+	// LIKE this is case sensitive and treats underscores literally.
+	return s.queryModuleMembers(query+" AND d.function >= ? AND d.function < ?"+memberLimit, module, prefix, prefix+"\xff")
+}
+
+func (s *Store) queryModuleMembers(query string, args ...any) ([]CompletionResult, error) {
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 
 	var results []CompletionResult
+	var r CompletionResult
 	for rows.Next() {
-		var r CompletionResult
 		if err := rows.Scan(&r.Module, &r.Function, &r.Arity, &r.Kind, &r.FilePath, &r.Line, &r.Params); err != nil {
 			return nil, err
 		}
@@ -1659,10 +1685,11 @@ func (s *Store) Stats() (IndexStats, error) {
 	return st, nil
 }
 
-// FunctionKey identifies a function by name and arity.
+// FunctionKey distinguishes a source type from a callable of the same arity.
 type FunctionKey struct {
-	Name  string
-	Arity int
+	Name   string
+	Arity  int
+	IsType bool
 }
 
 // ModuleFunctionKeys returns every public function, macro, guard, delegate and
@@ -1675,12 +1702,10 @@ type FunctionKey struct {
 // derived from that is wrong. The predicate matches ListModuleFunctions with
 // publicOnly so the two agree on what counts as public.
 //
-// Only the two columns needed are selected and no join is performed, so despite
-// being unbounded this is cheaper than the completion query. It is covered by
-// idx_definitions_module_function.
+// Only the key is selected; no file join or parameter lookup is needed.
 func (s *Store) ModuleFunctionKeys(module string) ([]FunctionKey, error) {
 	rows, err := s.db.Query(
-		"SELECT DISTINCT function, arity FROM definitions WHERE module = ? AND function != '' AND kind IN ('def', 'defmacro', 'defguard', 'defdelegate', 'defstruct', 'defexception', 'type', 'opaque')",
+		"SELECT DISTINCT function, arity, kind"+typeMemberKinds+" FROM definitions WHERE module = ? AND function != '' AND kind"+publicMemberKinds,
 		module,
 	)
 	if err != nil {
@@ -1689,9 +1714,9 @@ func (s *Store) ModuleFunctionKeys(module string) ([]FunctionKey, error) {
 	defer func() { _ = rows.Close() }()
 
 	var keys []FunctionKey
+	var key FunctionKey
 	for rows.Next() {
-		var key FunctionKey
-		if err := rows.Scan(&key.Name, &key.Arity); err != nil {
+		if err := rows.Scan(&key.Name, &key.Arity, &key.IsType); err != nil {
 			return nil, err
 		}
 		keys = append(keys, key)
@@ -1992,6 +2017,56 @@ func (s *Store) UseLines(filePath string) (map[int]bool, error) {
 	return lines, rows.Err()
 }
 
+// AliasUseLines returns the earliest potentially shadowing use in each file
+// calling modules.function. Reduce the covering index to one row per file
+// before probing idx_refs_file_id, not one probe per call in the file.
+func (s *Store) AliasUseLines(modules []string, function string, providers []string) (map[string]int, error) {
+	var lines map[string]int
+	const chunk = 500
+	for i := 0; i < len(modules); i += chunk {
+		mods := modules[i:min(i+chunk, len(modules))]
+		for j := 0; j < len(providers); j += chunk {
+			uses := providers[j:min(j+chunk, len(providers))]
+			args := make([]any, 0, len(mods)+len(uses)+1)
+			for _, m := range mods {
+				args = append(args, m)
+			}
+			args = append(args, function)
+			for _, m := range uses {
+				args = append(args, m)
+			}
+			rows, err := s.db.Query(
+				"SELECT f.path, min(u.line) FROM (SELECT file_id, max(line) AS last_call FROM refs "+
+					"WHERE module IN (?"+strings.Repeat(",?", len(mods)-1)+") AND function=? AND kind='call' GROUP BY file_id) r "+
+					"JOIN files f ON f.id=r.file_id CROSS JOIN refs u ON u.file_id=r.file_id "+
+					"WHERE u.kind='use' AND u.line<=r.last_call AND u.module IN (?"+strings.Repeat(",?", len(uses)-1)+") GROUP BY r.file_id", args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var path string
+				var line int
+				if err := rows.Scan(&path, &line); err != nil {
+					_ = rows.Close()
+					return nil, err
+				}
+				if lines == nil {
+					lines = make(map[string]int)
+				}
+				if prev := lines[path]; prev == 0 || line < prev {
+					lines[path] = line
+				}
+			}
+			err = rows.Err()
+			_ = rows.Close()
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return lines, nil
+}
+
 // LookupUseSites returns the `use Module` lines and the module that each is
 // in. It is LookupBehaviourImplementors without @behaviour, and with the line.
 func (s *Store) LookupUseSites(module string) ([]DeriveResult, error) {
@@ -2072,9 +2147,8 @@ type ReferenceResult struct {
 	FilePath string
 	Line     int
 	Kind     string
-	Function string // set by LookupReferencesInModules only
-	// Arity is the call's arity, or -1 when it is not known (set by
-	// LookupReferences and LookupReferencesInModules).
+	Function string // set by queries that select multiple names
+	// Arity is the call's arity, or -1 when unknown or not requested.
 	Arity int
 }
 
@@ -2108,7 +2182,7 @@ func (s *Store) LookupReferencesInModules(modules []string, function string) ([]
 		if err != nil {
 			return nil, err
 		}
-		part, err := scanSortedReferences(rows, true)
+		part, err := scanSortedReferences(rows, refFunctionAndArity)
 		if err != nil {
 			return nil, err
 		}
@@ -2156,19 +2230,31 @@ func (s *Store) ModuleArities(function string, modules []string) (map[string]map
 	return out, nil
 }
 
-func scanSortedReferences(rows *sql.Rows, withFunction bool) ([]ReferenceResult, error) {
+type refProjection uint8
+
+const (
+	refSite refProjection = iota
+	refSiteAndArity
+	refFunctionAndArity
+)
+
+func scanSortedReferences(rows *sql.Rows, columns refProjection) ([]ReferenceResult, error) {
 	defer func() { _ = rows.Close() }()
+	// Scan takes pointers that escape. Reuse the destination across the
+	// result set and append the value, not a pointer, for each hit.
+	r := ReferenceResult{Arity: -1}
+	var dest []any
+	switch columns {
+	case refSite:
+		dest = []any{&r.FilePath, &r.Line, &r.Kind}
+	case refSiteAndArity:
+		dest = []any{&r.FilePath, &r.Line, &r.Kind, &r.Arity}
+	case refFunctionAndArity:
+		dest = []any{&r.FilePath, &r.Line, &r.Kind, &r.Function, &r.Arity}
+	}
 	var results []ReferenceResult
 	for rows.Next() {
-		var r ReferenceResult
-		var err error
-		if withFunction {
-			err = rows.Scan(&r.FilePath, &r.Line, &r.Kind, &r.Function, &r.Arity)
-		} else {
-			err = rows.Scan(&r.FilePath, &r.Line, &r.Kind)
-			r.Arity = -1
-		}
-		if err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		results = append(results, r)
@@ -2201,27 +2287,7 @@ func (s *Store) LookupReferences(module, function string) ([]ReferenceResult, er
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-
-	var results []ReferenceResult
-	for rows.Next() {
-		var r ReferenceResult
-		r.Arity = -1
-		if err := rows.Scan(&r.FilePath, &r.Line, &r.Kind); err != nil {
-			return nil, err
-		}
-		results = append(results, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].FilePath != results[j].FilePath {
-			return results[i].FilePath < results[j].FilePath
-		}
-		return results[i].Line < results[j].Line
-	})
-	return results, nil
+	return scanSortedReferences(rows, refSite)
 }
 
 // LookupReferencesWithArity is LookupReferences for the calls of the arities
@@ -2231,37 +2297,25 @@ func (s *Store) LookupReferencesWithArity(module, function string, arities []int
 	if len(arities) == 0 {
 		return s.LookupReferences(module, function)
 	}
-	args := make([]any, 0, len(arities)+2)
-	args = append(args, module, function)
-	for _, a := range arities {
-		args = append(args, a)
+	const query = "SELECT f.path, r.line, r.kind, r.arity FROM refs r JOIN files f ON f.id = r.file_id WHERE r.module = ? AND r.function = ? AND (r.arity = -1 OR r.arity IN (?"
+	var rows *sql.Rows
+	var err error
+	if len(arities) == 1 {
+		// The usual editor lookup needs neither a dynamic query nor an
+		// argument slice for a variable number of placeholders.
+		rows, err = s.db.Query(query+"))", module, function, arities[0])
+	} else {
+		args := make([]any, 0, len(arities)+2)
+		args = append(args, module, function)
+		for _, a := range arities {
+			args = append(args, a)
+		}
+		rows, err = s.db.Query(query+strings.Repeat(",?", len(arities)-1)+"))", args...)
 	}
-	rows, err := s.db.Query(
-		"SELECT f.path, r.line, r.kind, r.arity FROM refs r JOIN files f ON f.id = r.file_id WHERE r.module = ? AND r.function = ? AND (r.arity = -1 OR r.arity IN (?"+strings.Repeat(",?", len(arities)-1)+"))",
-		args...)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = rows.Close() }()
-
-	var results []ReferenceResult
-	for rows.Next() {
-		var r ReferenceResult
-		if err := rows.Scan(&r.FilePath, &r.Line, &r.Kind, &r.Arity); err != nil {
-			return nil, err
-		}
-		results = append(results, r)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].FilePath != results[j].FilePath {
-			return results[i].FilePath < results[j].FilePath
-		}
-		return results[i].Line < results[j].Line
-	})
-	return results, nil
+	return scanSortedReferences(rows, refSiteAndArity)
 }
 
 // ModuleReferenceResult is like ReferenceResult but also carries the module
@@ -2295,6 +2349,83 @@ func (s *Store) LookupReferencesByPrefix(prefix string) ([]ModuleReferenceResult
 	for rows.Next() {
 		var r ModuleReferenceResult
 		if err := rows.Scan(&r.Module, &r.FilePath, &r.Line, &r.Kind); err != nil {
+			return nil, err
+		}
+		results = append(results, r)
+	}
+	return results, rows.Err()
+}
+
+func shadowedConsumerFileIDsSQL(numInjectors, numExtraFiles int, args *[]any, injectors, extraFiles []string, shortFirstSeg string) string {
+	var parts []string
+	if numInjectors > 0 {
+		parts = append(parts, "SELECT u.file_id FROM refs u WHERE u.function = '' AND u.kind = 'use' AND u.module IN (?"+strings.Repeat(",?", numInjectors-1)+")")
+		for _, m := range injectors {
+			*args = append(*args, m)
+		}
+	}
+	if numExtraFiles > 0 {
+		parts = append(parts, "SELECT id FROM files WHERE path IN (?"+strings.Repeat(",?", numExtraFiles-1)+")")
+		for _, p := range extraFiles {
+			*args = append(*args, p)
+		}
+	}
+	suffix := "." + shortFirstSeg
+	*args = append(*args, len(suffix), suffix)
+	return "SELECT DISTINCT c.file_id FROM (" + strings.Join(parts, " UNION ") + ") c WHERE " +
+		"EXISTS (SELECT 1 FROM refs a WHERE a.file_id = c.file_id AND a.kind IN ('alias', 'require')) OR " +
+		"EXISTS (SELECT 1 FROM definitions d WHERE d.file_id = c.file_id AND d.function = '' AND d.kind IN ('module', 'defprotocol') AND substr(d.module, -?) = ?)"
+}
+
+// LookupShadowedConsumerRefs finds candidate function/import rows in files that
+// `use` one of injectors (or extraFiles) and also declare a local alias or
+// nested module that could have shadowed shortFirstSeg before the `use`.
+// Bystander consumer files without local aliases or matching function rows are
+// rejected inside SQLite without allocating paths or reading files.
+func (s *Store) LookupShadowedConsumerRefs(injectors, extraFiles []string, shortFirstSeg, functionName, shortName string) ([]ReferenceResult, error) {
+	if len(injectors) == 0 && len(extraFiles) == 0 {
+		return nil, nil
+	}
+	var args []any
+	sub := shadowedConsumerFileIDsSQL(len(injectors), len(extraFiles), &args, injectors, extraFiles, shortFirstSeg)
+	args = append(args, shortName, functionName)
+	rows, err := s.db.Query(
+		"SELECT f.path, r.line, r.kind, r.function, r.arity FROM refs r JOIN files f ON f.id = r.file_id "+
+			"WHERE r.file_id IN ("+sub+") AND r.module != ? AND (r.function = ? OR (r.function = '' AND r.kind = 'import'))",
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return scanSortedReferences(rows, refFunctionAndArity)
+}
+
+// LookupShadowedConsumerModuleRefs is the module-level counterpart of
+// LookupShadowedConsumerRefs (when functionName is empty).
+func (s *Store) LookupShadowedConsumerModuleRefs(injectors, extraFiles []string, shortFirstSeg, shortName string, moduleSitesOnly bool) ([]ModuleReferenceResult, error) {
+	if len(injectors) == 0 && len(extraFiles) == 0 {
+		return nil, nil
+	}
+	var args []any
+	sub := shadowedConsumerFileIDsSQL(len(injectors), len(extraFiles), &args, injectors, extraFiles, shortFirstSeg)
+	args = append(args, shortName, shortName+".", shortName+"/")
+	kindClause := ""
+	if moduleSitesOnly {
+		kindClause = " AND r.kind IN ('alias', 'import', 'use', 'quoted_use', 'require')"
+	}
+	rows, err := s.db.Query(
+		"SELECT DISTINCT f.path, r.line, r.kind FROM refs r JOIN files f ON f.id = r.file_id "+
+			"WHERE r.file_id IN ("+sub+") AND r.module != ? AND NOT (r.module >= ? AND r.module < ?)"+kindClause+" ORDER BY f.path, r.line",
+		args...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var results []ModuleReferenceResult
+	for rows.Next() {
+		var r ModuleReferenceResult
+		if err := rows.Scan(&r.FilePath, &r.Line, &r.Kind); err != nil {
 			return nil, err
 		}
 		results = append(results, r)
@@ -2631,13 +2762,15 @@ type OutgoingRef struct {
 	Module   string
 	Function string
 	Line     int
+	Arity    int
 }
 
-// LookupRefsInRange returns all call refs in filePath between startLine and
-// endLine (inclusive, 1-based). Used for outgoing call hierarchy.
+// LookupRefsInRange returns ordinary calls between startLine and endLine
+// (inclusive, 1-based). Outgoing hierarchy resolves explicit
+// imports in the bare-call walk, where the provider's kind is known.
 func (s *Store) LookupRefsInRange(filePath string, startLine, endLine int) ([]OutgoingRef, error) {
 	rows, err := s.db.Query(
-		"SELECT module, function, line FROM refs WHERE file_id = "+fileIDSubquery+" AND line >= ? AND line <= ? AND kind = 'call' AND function != ''",
+		"SELECT module, function, line, arity FROM refs WHERE file_id = "+fileIDSubquery+" AND line >= ? AND line <= ? AND kind = 'call' AND function != ''",
 		filePath, startLine, endLine,
 	)
 	if err != nil {
@@ -2648,7 +2781,7 @@ func (s *Store) LookupRefsInRange(filePath string, startLine, endLine int) ([]Ou
 	var results []OutgoingRef
 	for rows.Next() {
 		var r OutgoingRef
-		if err := rows.Scan(&r.Module, &r.Function, &r.Line); err != nil {
+		if err := rows.Scan(&r.Module, &r.Function, &r.Line, &r.Arity); err != nil {
 			return nil, err
 		}
 		results = append(results, r)

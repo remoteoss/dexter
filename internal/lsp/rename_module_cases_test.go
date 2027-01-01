@@ -67,6 +67,16 @@ func TestRenameModule_AliasCases(t *testing.T) {
 			want: map[string]string{"lib/a/u.ex": "F.Baz.hi()"},
 		},
 		{
+			name: "same-line namespace alias rebinding",
+			files: map[string]string{
+				"lib/a/foo/bar.ex": bar,
+				"lib/b/foo/bar.ex": "defmodule B.Foo.Bar do\n  def hi, do: :other\nend\n",
+				"lib/a/u.ex":       "defmodule A.U do\n  alias A.Foo, as: F; def x, do: F.Bar.hi(); alias B.Foo, as: F; def y, do: F.Bar.hi()\nend\n",
+			},
+			from: "A.Foo.Bar", to: "A.Foo.Baz",
+			want: map[string]string{"lib/a/u.ex": "alias A.Foo, as: F; def x, do: F.Baz.hi(); alias B.Foo, as: F; def y, do: F.Bar.hi()"},
+		},
+		{
 			name: "as: alias of an ancestor namespace, leaving it",
 			files: map[string]string{
 				"lib/a/u.ex":         "defmodule A.U do\n  alias A.Foo, as: F\n  def x, do: F.Bar.hi()\n  def y, do: F.Thing.t()\nend\n",
@@ -165,6 +175,35 @@ func TestRenameModule_AliasCases(t *testing.T) {
 				"lib/a/foo/bar.ex": bar,
 			},
 			from: "A.Foo.Bar", to: "Zed.Bar",
+		},
+		{
+			name: "file alias shadowed later by use-injected as: alias",
+			files: map[string]string{
+				"lib/shared_lib/tools.ex": "defmodule SharedLib.Tools do\n  def work(x), do: {:one, x}\nend\n",
+				"lib/shared_lib/two.ex":   "defmodule SharedLib.Two do\n  def work(x), do: {:two, x}\nend\n",
+				"lib/shared_lib/base.ex":  "defmodule SharedLib.Base do\n  defmacro __using__(_) do\n    quote do\n      alias SharedLib.Two, as: Tools\n    end\n  end\nend\n",
+				"lib/my_app/worker.ex":    "defmodule MyApp.Worker do\n  alias SharedLib.Tools\n  def before_use(x), do: Tools.work(x)\n  use SharedLib.Base\n  def after_use(x), do: Tools.work(x)\nend\n",
+			},
+			from: "SharedLib.Tools", to: "SharedLib.Renamed",
+			want: map[string]string{
+				"lib/my_app/worker.ex": "def before_use(x), do: Renamed.work(x)\n  use SharedLib.Base\n  def after_use(x), do: Tools.work(x)",
+			},
+			notWant: map[string]string{
+				"lib/my_app/worker.ex": "def after_use(x), do: Renamed.work(x)",
+			},
+		},
+		{
+			name: "use-injected alias overrides earlier file alias of different module",
+			files: map[string]string{
+				"lib/other_lib/two.ex":   "defmodule OtherLib.Two do\n  def other(x), do: {:other, x}\nend\n",
+				"lib/shared_lib/two.ex":  "defmodule SharedLib.Two do\n  def work(x), do: {:two, x}\nend\n",
+				"lib/shared_lib/base.ex": "defmodule SharedLib.Base do\n  defmacro __using__(_) do\n    quote do\n      alias SharedLib.Two\n    end\n  end\nend\n",
+				"lib/my_app/worker.ex":   "defmodule MyApp.Worker do\n  alias OtherLib.Two\n  def before_use(x), do: Two.other(x)\n  use SharedLib.Base\n  def after_use(x), do: Two.work(x)\nend\n",
+			},
+			from: "SharedLib.Two", to: "SharedLib.TwoRenamed",
+			want: map[string]string{
+				"lib/my_app/worker.ex": "def before_use(x), do: Two.other(x)\n  use SharedLib.Base\n  def after_use(x), do: TwoRenamed.work(x)",
+			},
 		},
 	}
 	for _, c := range cases {

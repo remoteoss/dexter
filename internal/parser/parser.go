@@ -57,12 +57,12 @@ type Reference struct {
 	Arity    int
 	Line     int
 	FilePath string
-	Kind     string // "call", "alias", "import", "use", "quoted_use" (a use in a macro's quote)
+	Kind     string // calls, import candidates (ImportFilterForRef), aliases, uses and other references
 }
 
 // FileParser reuses token storage across files parsed by one worker. Its zero
-// value is ready to use. Results remain valid after the next call, but calls
-// on the same FileParser must not overlap.
+// value is ready to use. Calls on the same FileParser must not overlap.
+// Parsed definitions and references remain valid after the next call.
 type FileParser struct {
 	tokens []Token
 }
@@ -101,11 +101,18 @@ func (p *FileParser) parseBytes(path string, source []byte) (defs []Definition, 
 			defs, refs, err = nil, nil, fmt.Errorf("internal parser error: %v", value)
 		}
 	}()
+	result := p.Tokenize(source)
+	return parseTextFromTokens(path, source, result.Tokens, result.Interp, result.InterpSpans)
+}
+
+// Tokenize is TokenizeFull with scratch storage. The returned tokens are
+// borrowed until the next call to Tokenize or ParseFile on p.
+func (p *FileParser) Tokenize(source []byte) TokenResult {
 	result := tokenizeFull(source, p.tokens)
 	if cap(result.Tokens) <= maxRetainedTokens {
 		p.tokens = result.Tokens[:0]
 	}
-	return parseTextFromTokens(path, source, result.Tokens, result.Interp, result.InterpSpans)
+	return result
 }
 
 // ScanFuncName reads a function/type name ([a-z_][a-z0-9_?!]*) from the start of s.
@@ -175,6 +182,9 @@ func NestedModuleName(raw, current string) (name, aliasShort, aliasFull string) 
 // `Accounts.Users` becomes `SharedLib.Accounts.Users`. It leaves __MODULE__
 // alone — see resolveModule for that.
 func ExpandAliasPrefix(modRef string, aliases map[string]string) string {
+	if rest, ok := strings.CutPrefix(modRef, "Elixir."); ok && len(rest) > 0 && rest[0] >= 'A' && rest[0] <= 'Z' {
+		return rest
+	}
 	if len(aliases) == 0 {
 		return modRef
 	}
@@ -207,12 +217,19 @@ func copyMap(m map[string]string) map[string]string {
 	return cp
 }
 
-func copyBoolMap(m map[string]bool) map[string]bool {
-	cp := make(map[string]bool, len(m))
-	for k, v := range m {
-		cp[k] = v
+// IsFunctionKind reports whether a definition kind is a function or macro
+// (with an arity), not a module or a type.
+func IsFunctionKind(kind string) bool {
+	switch kind {
+	case "def", "defmacro", "defguard", "defdelegate":
+		return true
 	}
-	return cp
+	return IsPrivateFunctionKind(kind)
+}
+
+// IsPrivateFunctionKind identifies callables visible only to their defining module.
+func IsPrivateFunctionKind(kind string) bool {
+	return kind == "defp" || kind == "defmacrop" || kind == "defguardp"
 }
 
 func IsElixirFile(path string) bool {

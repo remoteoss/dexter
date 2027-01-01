@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"bytes"
 	"maps"
 	"slices"
 	"sort"
@@ -112,21 +113,35 @@ func (tf *TokenizedFile) ResolveModuleExpr(expr string, targetLine int) string {
 	return expr
 }
 
-// FindFunctionDefinition searches for a def/defp/defmacro/defmacrop or @type/@typep/@opaque
-// matching the given function name. Returns the 1-based line number and true if found.
-func (tf *TokenizedFile) FindFunctionDefinition(functionName string) (int, bool) {
-	return tf.findDefinition(functionName, false)
-}
-
-// FindFunctionDefinitionArity is FindFunctionDefinition for the function of
+// FindFunctionDefinitionArity returns the 1-based line of the function of
 // one arity: the first head whose arities (a range with default arguments)
 // have it, else the first head of the name.
 // Only heads in module, the module the call resolved to, count: a nested
 // module's function of that name and arity is another function.
 func (tf *TokenizedFile) FindFunctionDefinitionArity(functionName, module string, arity int) (int, bool) {
+	if line, ok := tf.localDefinition(functionName, module, arity); ok {
+		return line, true
+	}
+	return tf.findDefinitionInModule(functionName, module, false)
+}
+
+func skipQuoteTokens(source []byte, tokens []parser.Token, i int) int {
+	if tokens[i].Kind == parser.TokIdent && parser.TokenText(source, tokens[i]) == "quote" && !parser.FollowsDotAt(source, tokens, i) {
+		if end := parser.ScanQuoteEnd(source, tokens, i+1); end > i+1 {
+			return end - 1
+		}
+	}
+	return i
+}
+
+func (tf *TokenizedFile) localDefinition(functionName, module string, arity int) (int, bool) {
 	// Matching heads arrive in source order, so resume at the previous match.
 	owners := newModuleWalker(tf.source, tf.tokens)
 	for i := 0; i < tf.n; i++ {
+		if next := skipQuoteTokens(tf.source, tf.tokens, i); next > i {
+			i = next
+			continue
+		}
 		switch tf.tokens[i].Kind {
 		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
 			parser.TokDefguard, parser.TokDefguardp, parser.TokDefdelegate:
@@ -135,50 +150,40 @@ func (tf *TokenizedFile) FindFunctionDefinitionArity(functionName, module string
 				continue
 			}
 			lo, hi, known := tokenArity(tf.source, tf.tokens, nameIdx)
-			if !known || arity < lo || arity > hi {
+			if arity >= 0 && (!known || arity < lo || arity > hi) {
 				continue
 			}
-			if owners.atLine(tf.tokens[i].Line) == module {
+			if module == "" || owners.atLine(tf.tokens[i].Line) == module {
 				return tf.tokens[i].Line, true
 			}
 		}
 	}
-	return tf.FindFunctionDefinition(functionName)
+	return 0, false
 }
 
-// FindTypeDefinition is FindFunctionDefinition with the opposite preference:
-// use it when the cursor sits in a typespec, where a bare name refers to the
-// type rather than to a function of the same name.
-func (tf *TokenizedFile) FindTypeDefinition(functionName string) (int, bool) {
-	return tf.findDefinition(functionName, true)
-}
-
-// findDefinition returns the line of the first matching definition. A module
-// may declare both a type and a function under one name — Ecto.Schema has
-// `@type schema` above `defmacro schema/2` — so file order alone cannot decide
-// which one a bare reference means. preferType says which kind wins; the other
-// kind is still returned when no match of the preferred kind exists.
-func (tf *TokenizedFile) findDefinition(functionName string, preferType bool) (int, bool) {
-	funcLine, typeLine := 0, 0
+// findDefinitionInModule returns the line of the first matching definition in
+// module (or any module when module is empty), skipping quote blocks whose
+// declarations belong to macro consumers rather than the defining module.
+func (tf *TokenizedFile) findDefinitionInModule(functionName, module string, typeOnly bool) (int, bool) {
+	typeLine := 0
+	owners := newModuleWalker(tf.source, tf.tokens)
 
 	for i := 0; i < tf.n; i++ {
+		if next := skipQuoteTokens(tf.source, tf.tokens, i); next > i {
+			i = next
+			continue
+		}
 		tok := tf.tokens[i]
 
 		switch tok.Kind {
 		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
 			parser.TokDefguard, parser.TokDefguardp, parser.TokDefdelegate:
-			if funcLine != 0 {
+			if typeOnly {
 				continue
 			}
 			name, _, ok := parser.StaticDeclarationName(tf.source, tf.tokens, tf.n, i)
-			if !ok {
-				continue
-			}
-			if name == functionName {
-				funcLine = tok.Line
-				if !preferType {
-					return funcLine, true
-				}
+			if ok && name == functionName && (module == "" || owners.atLine(tok.Line) == module) {
+				return tok.Line, true
 			}
 
 		case parser.TokAttrType:
@@ -186,25 +191,16 @@ func (tf *TokenizedFile) findDefinition(functionName string, preferType bool) (i
 				continue
 			}
 			name, _, ok := parser.StaticDeclarationName(tf.source, tf.tokens, tf.n, i)
-			if !ok {
+			if !ok || name != functionName || module != "" && owners.atLine(tok.Line) != module {
 				continue
 			}
-			if name == functionName {
-				typeLine = tok.Line
-				if preferType {
-					return typeLine, true
-				}
+			typeLine = tok.Line
+			if typeOnly {
+				return typeLine, true
 			}
 		}
 	}
-
-	if funcLine != 0 {
-		return funcLine, true
-	}
-	if typeLine != 0 {
-		return typeLine, true
-	}
-	return 0, false
+	return typeLine, typeLine != 0
 }
 
 // InTypespec reports whether the given 0-based line sits inside a @type,
@@ -222,10 +218,100 @@ func (tf *TokenizedFile) InTypespec(targetLine int) bool {
 			if end >= tf.n || tf.tokens[end].Line >= targetLine1 {
 				return true
 			}
-			i = end
+			if end > i {
+				i = end - 1
+			}
 		}
 	}
 	return false
+}
+
+// InTypespecAt is InTypespec at an exact 0-based (line, col) cursor position,
+// distinguishing `@spec run() :: status(); def run(), do: status()`.
+func (tf *TokenizedFile) InTypespecAt(line, col int) bool {
+	offset := parser.LineColToOffset(tf.lineStarts, line, col)
+	if offset < 0 {
+		return tf.InTypespec(line)
+	}
+	return tf.typespecAt(line, offset) >= 0
+}
+
+// Only the head name of a spec or callback denotes a callable. A type
+// declaration, the arguments and the return type use the type namespace.
+func (tf *TokenizedFile) typeNameAt(line, col int) bool {
+	offset := parser.LineColToOffset(tf.lineStarts, line, col)
+	attr := tf.typespecAt(line, offset)
+	if attr < 0 {
+		return false
+	}
+	if tf.tokens[attr].Kind == parser.TokAttrType {
+		return true
+	}
+	_, head, ok := parser.StaticDeclarationName(tf.source, tf.tokens, tf.n, attr)
+	return !ok || offset < tf.tokens[head].Start || offset > tf.tokens[head].End
+}
+
+// A parameter such as the t in @type wrapper(t) :: t is a variable,
+// not a type declaration. Only the variable path may rename it.
+func (tf *TokenizedFile) typeParameterAt(line, col int, name string) bool {
+	offset := parser.LineColToOffset(tf.lineStarts, line, col)
+	attr := tf.typespecAt(line, offset)
+	if attr < 0 {
+		return false
+	}
+	_, head, ok := parser.StaticDeclarationName(tf.source, tf.tokens, tf.n, attr)
+	if !ok || offset <= tf.tokens[head].End {
+		return false
+	}
+	pos := parser.TokenAtOffset(tf.tokens, offset)
+	if pos < 0 || tf.tokens[pos].Kind != parser.TokIdent {
+		pos = parser.TokenAtOffset(tf.tokens, offset-1)
+	}
+	if pos < 0 || pos+1 < tf.n && tf.tokens[pos+1].Kind == parser.TokOpenParen {
+		return false
+	}
+	end := parser.ScanTypespecEnd(tf.source, tf.tokens, tf.n, attr)
+	w := parser.NewTokenWalker(tf.source, tf.tokens[:end])
+	w.AdvanceTo(head + 1)
+	inParams, inWhen := tf.tokens[attr].Kind == parser.TokAttrType, false
+	for ; w.More(); w.Advance() {
+		switch w.CurrentKind() {
+		case parser.TokDoubleColon:
+			inParams = false
+		case parser.TokWhen:
+			inWhen = true
+		case parser.TokIdent:
+			if (inParams || inWhen && w.PeekKind(1) == parser.TokColon) && w.CurrentText() == name {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (tf *TokenizedFile) typespecAt(line, offset int) int {
+	targetLine1 := line + 1
+	for i := 0; i < tf.n; i++ {
+		tok := tf.tokens[i]
+		if tok.Line > targetLine1 || tok.Start > offset {
+			break
+		}
+		switch tok.Kind {
+		case parser.TokAttrType, parser.TokAttrSpec, parser.TokAttrCallback:
+			end := parser.ScanTypespecEnd(tf.source, tf.tokens, tf.n, i)
+			endByte := len(tf.source)
+			if end < tf.n {
+				endByte = tf.tokens[end].Start
+			}
+			if offset >= tok.Start && offset < endByte {
+				return i
+			}
+			if end > i {
+				i = end - 1
+			}
+		}
+	}
+	return -1
 }
 
 // ExtractAliasesInScope parses alias declarations visible at the given 0-based line.
@@ -233,29 +319,19 @@ func (tf *TokenizedFile) ExtractAliasesInScope(targetLine int) map[string]string
 	return extractAliasesFromTokens(tf.source, tf.tokens, targetLine)
 }
 
+// An alias can change or leave scope between two calls on the same line.
+// Keep the complete stream for finding the ends of grouped bodies.
+func (tf *TokenizedFile) aliasesAt(line, col int) map[string]string {
+	return readBindings(tf.source, tf.tokens, line, parser.LineColToOffset(tf.lineStarts, line, col), bindingOptions{})
+}
+
+func (s *Server) aliasesAt(tf *TokenizedFile, line, col int) map[string]string {
+	return readBindings(tf.source, tf.tokens, line, parser.LineColToOffset(tf.lineStarts, line, col), bindingOptions{server: s})
+}
+
 // ExtractAliases parses all alias declarations from the tokenized file.
 func (tf *TokenizedFile) ExtractAliases() map[string]string {
 	return extractAliasesFromTokens(tf.source, tf.tokens, -1)
-}
-
-// ExtractImports returns all import declarations from the tokenized file.
-func (tf *TokenizedFile) ExtractImports() []string {
-	return extractImportsFromTokens(tf.source, tf.tokens)
-}
-
-// ExtractUses returns module names from all `use Module` declarations.
-func (tf *TokenizedFile) ExtractUses() []string {
-	return extractUsesFromTokens(tf.source, tf.tokens)
-}
-
-// ExtractUsesWithOpts parses all `use Module` declarations with keyword opts.
-func (tf *TokenizedFile) ExtractUsesWithOpts(aliases map[string]string) []UseCall {
-	return extractUsesWithOptsFromTokens(tf.source, tf.tokens, aliases)
-}
-
-// FindBufferFunctions scans the tokenized file for all function and type definitions.
-func (tf *TokenizedFile) FindBufferFunctions() []BufferFunction {
-	return findBufferFunctionsFromTokens(tf.source, tf.tokens)
 }
 
 // ExtractAliasBlockParent detects whether targetLine is inside a multi-line alias block.
@@ -268,6 +344,10 @@ type CompletionContext struct {
 	Prefix   string
 	AfterDot bool
 	StartCol int
+	InPipe   bool
+	// Module text edits must stay on the cursor line. Leave an earlier
+	// receiver, including its line breaks and comments, untouched.
+	keepPrefix string
 }
 
 // Empty returns true if no completion should be offered at the cursor.
@@ -279,7 +359,11 @@ func (c CompletionContext) Empty() bool {
 // line/column using the cached token stream. Unlike ExtractCompletionContext,
 // this ignores strings/comments/heredocs and treats `::` distinctly from `:atom`.
 func (tf *TokenizedFile) CompletionContextAtCursor(line, col int) CompletionContext {
-	return CompletionContextAtCursor(tf.tokens, tf.source, tf.lineStarts, line, col)
+	ctx := CompletionContextAtCursor(tf.tokens, tf.source, tf.lineStarts, line, col)
+	if ctx.Empty() && len(tf.interp) > 0 {
+		return CompletionContextAtCursor(tf.interp, tf.source, tf.lineStarts, line, col)
+	}
+	return ctx
 }
 
 // CompletionContextAtCursor extracts the token-aware completion context at the
@@ -312,52 +396,38 @@ func CompletionContextAtCursor(tokens []parser.Token, source []byte, lineStarts 
 		return CompletionContext{}
 	}
 
-	tok := tokens[idx]
-	if tok.Kind == parser.TokDot {
-		exprIdx := idx - 1
-		if exprIdx < 0 || !isCompletionSegmentToken(tokens[exprIdx].Kind) {
+	afterDot := tokens[idx].Kind == parser.TokDot
+	if afterDot {
+		offset = tokens[idx].Start
+		idx = prevSigTokenIndex(tokens, idx-1)
+		if idx < 0 || !parser.OnlyTriviaBetween(source, tokens[idx].End, offset) {
 			return CompletionContext{}
-		}
-		startIdx := completionChainStart(tokens, exprIdx)
-		prefix := buildCompletionPrefix(source, tokens, startIdx, exprIdx, tok.Start)
-		if prefix == "" {
-			return CompletionContext{}
-		}
-		return CompletionContext{
-			Prefix:   prefix,
-			AfterDot: true,
-			StartCol: tokens[startIdx].Start - lineStart,
 		}
 	}
-
-	if !isCompletionSegmentToken(tok.Kind) {
+	if !isCompletionSegmentToken(tokens[idx].Kind) {
 		return CompletionContext{}
 	}
-
-	startIdx := completionChainStart(tokens, idx)
-	prefix := buildCompletionPrefix(source, tokens, startIdx, idx, offset)
+	start := staticChainStart(source, tokens, idx, true)
+	if start < 0 {
+		return CompletionContext{}
+	}
+	prefix := buildCompletionPrefix(source, tokens, start, idx, offset)
 	if prefix == "" {
 		return CompletionContext{}
 	}
-	return CompletionContext{
-		Prefix:   prefix,
-		AfterDot: false,
-		StartCol: tokens[startIdx].Start - lineStart,
+	if afterDot {
+		// A trailing dot asks for the target, not the receiver itself.
+		tokens = tokens[:idx+1]
 	}
-}
-
-func completionChainStart(tokens []parser.Token, idx int) int {
-	startIdx := idx
-	for startIdx >= 2 {
-		dotIdx := startIdx - 1
-		prevIdx := startIdx - 2
-		if tokens[dotIdx].Kind == parser.TokDot && isCompletionModuleToken(tokens[prevIdx].Kind) {
-			startIdx = prevIdx
-			continue
-		}
-		break
+	ctx := CompletionContext{
+		Prefix: prefix, AfterDot: afterDot, StartCol: tokens[start].Start - lineStart,
+		InPipe: parser.IsPipeTarget(tokens, start, idx),
 	}
-	return startIdx
+	if ctx.StartCol < 0 {
+		ctx.StartCol = max(0, tokens[idx].Start-lineStart)
+		ctx.keepPrefix = prefix[:strings.LastIndexByte(prefix, '.')+1]
+	}
+	return ctx
 }
 
 func buildCompletionPrefix(source []byte, tokens []parser.Token, startIdx, endIdx, endOffset int) string {
@@ -365,6 +435,8 @@ func buildCompletionPrefix(source []byte, tokens []parser.Token, startIdx, endId
 	for i := startIdx; i <= endIdx; i++ {
 		tok := tokens[i]
 		switch tok.Kind {
+		case parser.TokComment, parser.TokEOL:
+			continue
 		case parser.TokDot:
 			b.WriteByte('.')
 		default:
@@ -407,11 +479,6 @@ func isCompletionSegmentToken(k parser.TokenKind) bool {
 	return isCompletionModuleToken(k) || isCompletionFunctionToken(k)
 }
 
-func isExprChar(b byte) bool {
-	c := rune(b)
-	return unicode.IsLetter(c) || unicode.IsDigit(c) || c == '_' || c == '.' || c == '?' || c == '!'
-}
-
 // CursorContext holds the result of token-based expression extraction at a
 // cursor position. It replaces the combination of ExtractExpression +
 // ExtractModuleAndFunction with a single token-aware lookup.
@@ -426,7 +493,8 @@ type CursorContext struct {
 	// For a receiver on a previous line they cover just the function name.
 	ExprStart int
 	// ExprEnd is the 0-based column one past the end of the expression.
-	ExprEnd int
+	ExprEnd    int
+	dynamicKey *dynamicImportKey
 }
 
 // Expr returns the combined dotted expression string (e.g. "Foo.Bar.baz").
@@ -497,8 +565,11 @@ func (tf *TokenizedFile) arityRangeAt(line, col int, name string) (lo, hi int, o
 	}
 	at := func(toks []parser.Token) int {
 		idx := parser.TokenAtOffset(toks, offset)
-		if (idx < 0 || toks[idx].Kind != parser.TokIdent) && offset > 0 {
+		if (idx < 0 || toks[idx].Kind != parser.TokIdent && toks[idx].Kind != parser.TokAtom) && offset > 0 {
 			idx = parser.TokenAtOffset(toks, offset-1)
+		}
+		if idx >= 0 && toks[idx].Kind == parser.TokAtom && parser.TokenText(tf.source, toks[idx]) == ":"+name {
+			return idx
 		}
 		if idx < 0 || toks[idx].Kind != parser.TokIdent || parser.TokenText(tf.source, toks[idx]) != name {
 			return -1
@@ -516,25 +587,39 @@ func (tf *TokenizedFile) arityRangeAt(line, col int, name string) (lo, hi int, o
 	return 0, 0, false
 }
 
+// Dots can have trivia on either side. Check the actual bytes because
+// interpolation tokens can omit punctuation. A dynamic receiver (-1) must
+// not turn its suffix into a shorter module name or a bare call.
+func staticChainStart(source []byte, tokens []parser.Token, name int, allowAtom bool) int {
+	start := name
+	for start > 0 {
+		dot := prevSigTokenIndex(tokens, start-1)
+		if dot < 0 || tokens[dot].Kind != parser.TokDot || !parser.OnlyTriviaBetween(source, tokens[dot].End, tokens[start].Start) {
+			break
+		}
+		prev := prevSigTokenIndex(tokens, dot-1)
+		if prev < 0 || !parser.OnlyTriviaBetween(source, tokens[prev].End, tokens[dot].Start) {
+			return -1
+		}
+		if tokens[prev].Kind != parser.TokModule && (!allowAtom || tokens[prev].Kind != parser.TokAtom) {
+			return -1
+		}
+		start = prev
+	}
+	return start
+}
+
 // splitCallQualifier reads the static receiver of a call split on either
 // side of the dot. A dot without a module still marks a qualified call.
 func splitCallQualifier(source []byte, tokens []parser.Token, name int) (string, bool) {
-	dot := prevSigTokenIndex(tokens, name-1)
-	if dot < 0 || tokens[dot].Kind != parser.TokDot {
+	start := staticChainStart(source, tokens, name, false)
+	if start == name {
 		return "", false
 	}
-	start := prevSigTokenIndex(tokens, dot-1)
-	for {
-		if start < 0 || tokens[start].Kind != parser.TokModule {
-			return "", true
-		}
-		prev := prevSigTokenIndex(tokens, start-1)
-		if prev < 0 || tokens[prev].Kind != parser.TokDot {
-			break
-		}
-		start = prevSigTokenIndex(tokens, prev-1)
+	if start < 0 {
+		return "", true
 	}
-	mod, _ := parser.CollectModuleName(source, tokens, dot, start)
+	mod, _ := parser.CollectModuleName(source, tokens, prevSigTokenIndex(tokens, name-1), start)
 	return mod, true
 }
 
@@ -563,7 +648,7 @@ func expressionAtCursorImpl(tokens []parser.Token, source []byte, lineStarts []i
 	// include next segment).
 	if tok.Kind == parser.TokDot {
 		next := idx + 1
-		if next < n && isExprToken(tokens[next].Kind) {
+		if next < n && isExprToken(tokens[next].Kind) && parser.OnlyTriviaBetween(source, tok.End, tokens[next].Start) {
 			idx = next
 			tok = tokens[idx]
 		} else {
@@ -583,15 +668,36 @@ func expressionAtCursorImpl(tokens []parser.Token, source []byte, lineStarts []i
 		return CursorContext{}
 	}
 
+	// An import key names its own receiver even when the key excludes
+	// the function, or two imports share the same line.
+	if tok.Kind == parser.TokAtom && parser.TupleKeyArity(source, tokens, idx) >= 0 ||
+		tok.Kind == parser.TokIdent && idx+1 < n && tokens[idx+1].Kind == parser.TokColon {
+		start := tok.Start
+		if tok.Kind == parser.TokAtom {
+			start++
+		}
+		for _, imp := range scopedImports(source, tokens, line+1, nil) {
+			for _, key := range imp.opts.Keys {
+				if key.Offset == start {
+					return CursorContext{ModuleRef: imp.written, FunctionName: key.Name, ExprStart: key.Offset - lineStarts[line], ExprEnd: tok.End - lineStarts[line], dynamicKey: imp.dynamicKey}
+				}
+			}
+		}
+	}
+
 	// cursorIdx is the token the cursor is physically on — used for truncation
 	cursorIdx := idx
 
-	// Walk backward through Dot+Module/Ident chains to find the start
+	// Walk backward through Dot+Module/Ident chains to find the start.
+	// In the reduced #{} interpolation stream, parens and brackets are omitted,
+	// so verify OnlyTriviaBetween across each dot (`#{build(User).email}`).
 	startIdx := idx
 	for startIdx >= 2 {
 		dotIdx := startIdx - 1
 		prevIdx := startIdx - 2
-		if tokens[dotIdx].Kind == parser.TokDot && isExprToken(tokens[prevIdx].Kind) {
+		if tokens[dotIdx].Kind == parser.TokDot && isExprToken(tokens[prevIdx].Kind) &&
+			parser.OnlyTriviaBetween(source, tokens[prevIdx].End, tokens[dotIdx].Start) &&
+			parser.OnlyTriviaBetween(source, tokens[dotIdx].End, tokens[startIdx].Start) {
 			startIdx = prevIdx
 		} else {
 			break
@@ -603,7 +709,9 @@ func expressionAtCursorImpl(tokens []parser.Token, source []byte, lineStarts []i
 	for endIdx+2 < n {
 		dotIdx := endIdx + 1
 		nextIdx := endIdx + 2
-		if tokens[dotIdx].Kind == parser.TokDot && isExprToken(tokens[nextIdx].Kind) {
+		if tokens[dotIdx].Kind == parser.TokDot && isExprToken(tokens[nextIdx].Kind) &&
+			parser.OnlyTriviaBetween(source, tokens[endIdx].End, tokens[dotIdx].Start) &&
+			parser.OnlyTriviaBetween(source, tokens[dotIdx].End, tokens[nextIdx].Start) {
 			endIdx = nextIdx
 		} else {
 			break
@@ -688,7 +796,7 @@ func ExtractModuleAndFunction(expr string) (moduleRef string, functionName strin
 		if len(part) == 0 {
 			continue
 		}
-		if unicode.IsUpper(rune(part[0])) {
+		if unicode.IsUpper(rune(part[0])) || (len(moduleParts) == 0 && part == "__MODULE__") {
 			moduleParts = append(moduleParts, part)
 		} else {
 			functionName = part
@@ -699,77 +807,6 @@ func ExtractModuleAndFunction(expr string) (moduleRef string, functionName strin
 		moduleRef = strings.Join(moduleParts, ".")
 	}
 	return
-}
-
-// ExtractCompletionContext extracts the typing context for autocompletion.
-// Unlike ExtractExpression (which requires the cursor on an expression char),
-// this scans backward from col to handle incomplete expressions like "Foo.|".
-// Returns the prefix text, whether the cursor is immediately after a dot,
-// and the start column of the prefix (for building textEdit ranges).
-func ExtractCompletionContext(line string, col int) (prefix string, afterDot bool, startCol int) {
-	if col <= 0 || len(line) == 0 {
-		return "", false, 0
-	}
-	if col > len(line) {
-		col = len(line)
-	}
-
-	end := col - 1
-	if end < 0 || !isExprChar(line[end]) {
-		return "", false, 0
-	}
-
-	start := end
-	for start > 0 && isExprChar(line[start-1]) {
-		start--
-	}
-
-	// Include a leading colon for Erlang module references (:lists, :ets, etc.)
-	if start > 0 && line[start-1] == ':' {
-		start--
-	}
-
-	raw := line[start : end+1]
-
-	// Trim trailing dots — "Foo." means afterDot=true, prefix="Foo"
-	if strings.HasSuffix(raw, ".") {
-		return strings.TrimSuffix(raw, "."), true, start
-	}
-
-	return raw, false, start
-}
-
-// ExtractAliasBlockParent detects whether the given 0-based line is inside
-// a multi-line alias brace block (alias Parent.{ ... }). If so, it returns
-// the resolved parent module name. This is used by the completion and hover
-// handlers to resolve module names inside multi-line alias blocks.
-func ExtractAliasBlockParent(lines []string, targetLine int) (string, bool) {
-	if targetLine < 0 || targetLine >= len(lines) {
-		return "", false
-	}
-
-	// Quick pre-check: scan backward for an "alias ...{" line without a
-	// matching "}" on the same line. Pure string ops, no allocations in
-	// the fast path, so this is nearly free for the 99% of hover/definition
-	// requests that are not inside an alias block.
-	found := false
-	for i := targetLine; i >= 0; i-- {
-		trimmed := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(trimmed, "alias ") && strings.Contains(trimmed, "{") && !strings.Contains(trimmed, "}") {
-			found = true
-			break
-		}
-		// Any def/defp/defmodule means we've left the possible alias context.
-		if strings.HasPrefix(trimmed, "def ") || strings.HasPrefix(trimmed, "defp ") || strings.HasPrefix(trimmed, "defmodule ") {
-			break
-		}
-	}
-	if !found {
-		return "", false
-	}
-
-	source := []byte(strings.Join(lines, "\n"))
-	return extractAliasBlockParentFromTokens(source, parser.Tokenize(source), targetLine)
 }
 
 func extractAliasBlockParentFromTokens(source []byte, tokens []parser.Token, targetLine int) (string, bool) {
@@ -1076,20 +1113,6 @@ func FindModuleAttributeDefinitionTokenized(text string, attrName string) (int, 
 	return 0, false
 }
 
-// IsPipeContext returns true if the text before prefixStartCol on this line
-// contains a pipe operator (|>), meaning the first argument is supplied by the
-// pipe and should be omitted from the completion snippet.
-//
-// Theoretically, this could cause false positives for pipes within strings. If
-// this becomes an annoying problem (I don't think it will) then we can fix.
-func IsPipeContext(line string, prefixStartCol int) bool {
-	before := line
-	if prefixStartCol < len(line) {
-		before = line[:prefixStartCol]
-	}
-	return strings.Contains(strings.TrimSpace(before), "|>")
-}
-
 type BufferFunction struct {
 	Name   string
 	Arity  int
@@ -1097,21 +1120,17 @@ type BufferFunction struct {
 	Params string
 }
 
-// FindBufferFunctions scans document text for all function and type definitions.
-// Returns a deduplicated list (multi-clause functions with the same arity appear once).
-// Functions with default parameters emit one entry per callable arity.
-// Private types (@typep) are included since they are accessible within the same file.
-func FindBufferFunctions(text string) []BufferFunction {
-	source := []byte(text)
-	return findBufferFunctionsFromTokens(source, parser.Tokenize(source))
-}
-
-func findBufferFunctionsFromTokens(source []byte, tokens []parser.Token) []BufferFunction {
+func findBufferFunctionsFromTokens(source []byte, tokens []parser.Token, module string) []BufferFunction {
+	owners := newModuleWalker(source, tokens)
 	n := len(tokens)
 	seen := make(map[string]bool)
 	var results []BufferFunction
 
 	for i := 0; i < n; i++ {
+		if next := skipQuoteTokens(source, tokens, i); next > i {
+			i = next
+			continue
+		}
 		tok := tokens[i]
 
 		switch tok.Kind {
@@ -1119,7 +1138,7 @@ func findBufferFunctionsFromTokens(source []byte, tokens []parser.Token) []Buffe
 			parser.TokDefguard, parser.TokDefguardp, parser.TokDefdelegate:
 			kind := parser.TokenText(source, tok)
 			name, j, ok := parser.StaticDeclarationName(source, tokens, n, i)
-			if !ok {
+			if !ok || module != "" && owners.atLine(tok.Line) != module {
 				continue
 			}
 			j++
@@ -1150,7 +1169,7 @@ func findBufferFunctionsFromTokens(source []byte, tokens []parser.Token) []Buffe
 				kind = "typep"
 			}
 			name, j, ok := parser.StaticDeclarationName(source, tokens, n, i)
-			if !ok {
+			if !ok || module != "" && owners.atLine(tok.Line) != module {
 				continue
 			}
 			arity := 0
@@ -1158,7 +1177,9 @@ func findBufferFunctionsFromTokens(source []byte, tokens []parser.Token) []Buffe
 			if pj < n && tokens[pj].Kind == parser.TokOpenParen {
 				arity, _, _, _ = parser.CollectParams(source, tokens, n, pj)
 			}
-			key := name + "/" + strconv.Itoa(arity)
+			// A type and a callable can share both name and arity.
+			// Completion chooses between them at the cursor, not here.
+			key := "@" + name + "/" + strconv.Itoa(arity)
 			if seen[key] {
 				continue
 			}
@@ -1169,28 +1190,6 @@ func findBufferFunctionsFromTokens(source []byte, tokens []parser.Token) []Buffe
 	return results
 }
 
-// ExtractAliases parses all alias declarations from document text.
-// Returns a map of short name -> full module name (not scope-aware).
-func ExtractAliases(text string) map[string]string {
-	return extractAliasesFromText(text, -1)
-}
-
-// ExtractAliasesInScope parses alias declarations visible at the given 0-based
-// line. In Elixir, aliases are lexically scoped to the enclosing defmodule —
-// a nested module does NOT inherit its parent's aliases.
-func ExtractAliasesInScope(text string, targetLine int) map[string]string {
-	return extractAliasesFromText(text, targetLine)
-}
-
-// extractAliasesFromText is the shared implementation using the tokenizer.
-// When targetLine >= 0, only aliases from the module scope enclosing that
-// 0-based line are returned. Uses a single pass over the token stream.
-func extractAliasesFromText(text string, targetLine int) map[string]string {
-	source := []byte(text)
-	tokens := parser.Tokenize(source)
-	return extractAliasesFromTokens(source, tokens, targetLine)
-}
-
 // extractAliasesFromTokens is the implementation that works with pre-tokenized data.
 func extractAliasesFromTokens(source []byte, tokens []parser.Token, targetLine int) map[string]string {
 	return readAliases(source, tokens, targetLine, false)
@@ -1199,14 +1198,49 @@ func extractAliasesFromTokens(source []byte, tokens []parser.Token, targetLine i
 // A provider resolves its helpers against module-level aliases. Aliases
 // introduced by each quote are read separately while parsing that body.
 func readAliases(source []byte, tokens []parser.Token, targetLine int, providerOnly bool) map[string]string {
+	return readBindings(source, tokens, targetLine, -1, bindingOptions{providerOnly: providerOnly})
+}
+
+// Resolve receivers in the live alias map rather than replaying the file
+// prefix (or cloning that map) at every call. Interpolations are collected
+// separately and can interleave with ordinary calls.
+type qualifiedSite struct {
+	callTarget
+	offset, line int
+}
+
+func (s *Server) resolveQualifiedSites(tf *TokenizedFile, sites []qualifiedSite) {
+	if len(sites) == 0 {
+		return
+	}
+	if len(tf.interp) != 0 {
+		slices.SortStableFunc(sites, func(a, b qualifiedSite) int { return a.offset - b.offset })
+	}
+	readBindings(tf.source, tf.tokens, sites[len(sites)-1].line-1, -1, bindingOptions{server: s, sites: sites})
+}
+
+type bindingOptions struct {
+	server       *Server         // expand use aliases when a workspace is available
+	providerOnly bool            // ignore function and quote bodies
+	imports      *[]scopedImport // collect import and use directives
+	sites        []qualifiedSite // resolve these receivers in offset order
+}
+
+// Scan aliases and imports together. A receiver binds at the import token,
+// before any later rebindings. Only a block that actually introduces a
+// directive needs its own frame. Parentheses alone never open a scope.
+func readBindings(source []byte, tokens []parser.Token, targetLine, offset int, opts bindingOptions) map[string]string {
 	n := len(tokens)
+	server, imports, sites := opts.server, opts.imports, opts.sites
 
 	type moduleFrame struct {
-		name  string
-		depth int
-		end   int
-		// id identifies this scope; parentScopes[id] is the enclosing one.
-		id int
+		name         string
+		depth        int
+		bracketDepth int
+		end          int
+		local        bool
+		firstImport  int
+		targets      parser.PipeTargets
 		// aliases in scope here, seeded from the parent (Elixir aliases are
 		// lexically scoped, so a nested module sees the enclosing ones) and
 		// extended as this scope declares more. Drives chain resolution.
@@ -1214,31 +1248,21 @@ func readAliases(source []byte, tokens []parser.Token, targetLine int, providerO
 		aliases map[string]string
 	}
 
-	var stack []moduleFrame
-	depth := 0
+	// Most queries need just the enclosing module and one local scope.
+	stack := make([]moduleFrame, 0, 2)
+	inlineDepth := 0 // grouped bodies without a do/end pair
+	w := parser.NewTokenWalker(source, tokens)
 	var topAliases map[string]string
 
-	// parentScopes[id] is the id of the scope enclosing scope id. Scope 0 is
-	// the file itself; frames pop off the stack, so this keeps the chain
-	// available for the ancestor walk at the end.
-	parentScopes := []int{0}
-
-	type aliasEntry struct {
-		scope, line int
-		short, full string
+	// Whole-file readers also need the aliases of completed modules.
+	// A cursor lookup can return its frame directly at the target line.
+	collectAll := targetLine < 0 && offset < 0
+	unscoped := targetLine < 0 && imports == nil
+	var allAliases map[string]string
+	if collectAll {
+		allAliases = make(map[string]string)
 	}
-	var allAliases []aliasEntry
-	targetScope := -1 // -1: the target line's scope is not known yet
-	unscoped := targetLine < 0
-	// targetLine is 0-based; token.Line is 1-based
 	targetLine1 := targetLine + 1
-
-	currentScope := func() int {
-		if len(stack) > 0 {
-			return stack[len(stack)-1].id
-		}
-		return 0
-	}
 
 	currentModule := func() string {
 		if len(stack) > 0 {
@@ -1247,28 +1271,25 @@ func readAliases(source []byte, tokens []parser.Token, targetLine int, providerO
 		return ""
 	}
 
-	resolve := func(s string) string {
-		cm := currentModule()
-		if cm != "" {
-			return strings.ReplaceAll(s, "__MODULE__", cm)
-		}
-		return s
-	}
-
+	var at int
 	curAliases := func() map[string]string {
-		if len(stack) > 0 {
-			return stack[len(stack)-1].aliases
+		// Start a receiver in the parent scope. A directive inside
+		// its own fn block can still introduce a more local alias.
+		for i := len(stack) - 1; i >= 0; i-- {
+			if !stack[i].targets.Contains(at) {
+				return stack[i].aliases
+			}
 		}
 		return topAliases
 	}
 
-	// record stores an alias both in the flat list (for the final scope filter)
-	// and in the current scope's map (for chain resolution of later lines).
-	record := func(line int, short, full string) {
-		if providerOnly && len(stack) > 1 {
+	record := func(short, full string) {
+		if opts.providerOnly && len(stack) > 1 {
 			return
 		}
-		allAliases = append(allAliases, aliasEntry{currentScope(), line, short, full})
+		if collectAll {
+			allAliases[short] = full
+		}
 		if len(stack) > 0 {
 			if stack[len(stack)-1].aliases == nil {
 				stack[len(stack)-1].aliases = make(map[string]string, 8)
@@ -1282,174 +1303,218 @@ func readAliases(source []byte, tokens []parser.Token, targetLine int, providerO
 		topAliases[short] = full
 	}
 
-	// resolveRef turns a module reference on an alias/require line into a
-	// canonical name: it rewrites the leading segment through the aliases
-	// already declared in this scope (`alias A.B` then `require B, as: X`),
-	// then substitutes __MODULE__.
-	resolveRef := func(modRef string) string {
-		return resolve(parser.ExpandAliasPrefix(modRef, curAliases()))
+	push := func(name string, end int, local bool) {
+		if end > 0 && !local {
+			inlineDepth++
+		}
+		frame := moduleFrame{name: name, depth: w.BlockDepth() + inlineDepth, bracketDepth: w.Depth(), end: end, local: local, aliases: maps.Clone(curAliases())}
+		if imports != nil {
+			frame.firstImport = len(*imports)
+		}
+		stack = append(stack, frame)
+	}
+	pop := func(lastLine, limit int) {
+		top := stack[len(stack)-1]
+		if top.end > 0 && !top.local {
+			inlineDepth--
+		}
+		if imports != nil {
+			for i := top.firstImport; i < len(*imports); i++ {
+				if (*imports)[i].limit == 0 {
+					(*imports)[i].end = lastLine
+					(*imports)[i].limit = limit
+				}
+			}
+		}
+		stack = stack[:len(stack)-1]
 	}
 
-	processModuleDef := func(i int) int {
+	processModuleDef := func(i int) {
 		name, short, full, nextPos, inlineEnd, hasDo := tokParseModuleDefAlias(source, tokens, i, currentModule())
 		if name == "" {
-			return i
+			return
 		}
 		if i > 0 && tokens[i-1].Kind == parser.TokDefimpl {
 			// The protocol name is a module reference.
-			if resolved := resolveRef(name); !strings.Contains(resolved, "__MODULE__") {
+			if resolved := parser.ResolveModuleRef(name, curAliases(), currentModule()); resolved != "" {
 				name = resolved
 			}
 		} else if short != "" {
 			// A nested module is an alias in the module around it, from
 			// its defmodule line on; the frame below inherits it.
-			record(tokens[i-1].Line, short, full)
+			record(short, full)
 		}
+		w.AdvanceWithDepthTracking(nextPos)
 		if hasDo || nextPos < inlineEnd {
-			frameDepth := -1
-			if hasDo {
-				depth++
-				frameDepth = depth
-			}
-			parentScopes = append(parentScopes, currentScope())
-			frame := moduleFrame{name: name, depth: frameDepth, end: inlineEnd, id: len(parentScopes) - 1}
-			// Copy in what the enclosing scope has declared so far, so a chain
-			// crosses the defmodule: `alias My.App.Repo` in the parent then
-			// `alias Repo.Helper` here expands to My.App.Repo.Helper.
-			if inherited := curAliases(); len(inherited) > 0 {
-				frame.aliases = make(map[string]string, len(inherited)+8)
-				for short, full := range inherited {
-					frame.aliases[short] = full
-				}
-			}
-			stack = append(stack, frame)
+			push(name, inlineEnd, false)
 		}
-		return nextPos
 	}
 
-	for i := 0; i < n; i++ {
-		tok := tokens[i]
+	for w.More() {
+		i, tok, blockDepth, bracketDepth := w.Pos(), w.Current(), w.BlockDepth(), w.Depth()
+		w.Advance()
 
+		for len(sites) > 0 && sites[0].offset <= tok.Start {
+			at = sites[0].offset
+			sites[0].module = parser.ResolveModuleRef(sites[0].module, curAliases(), currentModule())
+			sites = sites[1:]
+			if len(sites) == 0 {
+				return nil
+			}
+		}
+		if targetLine >= 0 && (tok.Line > targetLine1 || tok.Line == targetLine1 && (tok.Kind == parser.TokEOL || offset >= 0 && tok.Start > offset)) {
+			break
+		}
+		at = tok.Start
 		for len(stack) > 0 && stack[len(stack)-1].end > 0 && i >= stack[len(stack)-1].end {
-			stack = stack[:len(stack)-1]
+			pop(tokens[i-1].Line, tokens[i-1].End)
 		}
-		// Track target line's module scope (check before any depth changes)
-		if !unscoped && targetScope < 0 && tok.Line >= targetLine1 {
-			targetScope = currentScope()
+		scopeDepth := blockDepth + inlineDepth
+		if !unscoped {
+			if len(stack) > 0 {
+				top := stack[len(stack)-1]
+				if top.local && top.depth == scopeDepth && top.bracketDepth == bracketDepth && parser.StartsSiblingBranch(source, tokens, i) {
+					pop(tok.Line, tok.Start)
+				}
+			}
+			binds := tok.Kind == parser.TokAlias || tok.Kind == parser.TokRequire ||
+				tok.Kind == parser.TokImport && imports != nil || tok.Kind == parser.TokUse && (imports != nil || server != nil)
+			if binds && scopeDepth > 0 {
+				if len(stack) == 0 || stack[len(stack)-1].depth < scopeDepth {
+					push(currentModule(), 0, true)
+				} else if parent := stack[len(stack)-1]; !parent.local && parent.end > 0 && parent.depth == scopeDepth {
+					// A sibling clause discards its own directives, not the
+					// grouped body's boundary or its outer pipe receivers.
+					push(parent.name, parent.end, true)
+					stack[len(stack)-1].targets = parent.targets
+				}
+			}
 		}
-
-		if providerOnly {
+		if opts.providerOnly {
 			if end := bodyEndAt(source, tokens, i); end > i {
-				i = end - 1
+				w.AdvanceWithDepthTracking(end)
 				continue
 			}
 		}
 		switch tok.Kind {
-		case parser.TokDo, parser.TokFn:
-			parser.TrackBlockDepth(tok.Kind, &depth)
+		case parser.TokOpenParen:
+			if !unscoped {
+				if end, targets := parser.ScanInlineBindings(source, tokens, i); end > 0 && (len(stack) == 0 || stack[len(stack)-1].end != end) {
+					push(currentModule(), end, false)
+					stack[len(stack)-1].targets = targets
+				}
+			}
 		case parser.TokEnd:
-			prevDepth := depth
-			parser.TrackBlockDepth(tok.Kind, &depth)
-			if len(stack) > 0 && stack[len(stack)-1].depth == prevDepth {
-				stack = stack[:len(stack)-1]
+			if len(stack) > 0 && stack[len(stack)-1].depth == scopeDepth && stack[len(stack)-1].end == 0 {
+				pop(tok.Line, tok.Start)
 			}
 
 		case parser.TokDefmodule, parser.TokDefprotocol, parser.TokDefimpl:
-			i = processModuleDef(i+1) - 1 // -1: loop post-increment will advance to the returned position
-			continue
-
-		case parser.TokAlias:
-			line := tok.Line
-			j := tokNextSig(tokens, n, i+1)
-			modName, k := tokCollectModuleName(source, tokens, n, j)
-			if modName == "" {
+			processModuleDef(i + 1)
+		case parser.TokImport, parser.TokUse, parser.TokAlias, parser.TokRequire:
+			directive := tok.Kind == parser.TokImport || tok.Kind == parser.TokUse
+			if directive && imports == nil && (tok.Kind == parser.TokImport || server == nil) {
 				continue
 			}
-
-			// Multi-alias: alias Parent.{A, B, C}
-			if children, nextPos, ok := parser.ScanMultiAliasChildren(source, tokens, n, k, true); ok {
-				base := resolveRef(modName)
-				if strings.Contains(base, "__MODULE__") {
+			unparenClause := !unscoped && isUnparenBlockClause(source, tokens, i)
+			w.AdvanceWithDepthTracking(parser.DirectiveArgStart(tokens, n, i))
+			mod := w.CollectModuleName()
+			if mod == "" && tok.Kind == parser.TokImport && w.Pos()+1 < n && w.CurrentText() == "unquote" {
+				if self, end, ok := unquotedSelfModule(source, tokens, w.Pos(), currentModule()); ok {
+					mod = self
+					w.AdvanceWithDepthTracking(end)
+				} else if end := matchingBracket(tokens, n, w.Pos()+1); end > 0 {
+					if opts := parser.ScanImportOptions(source, tokens, n, end+1); len(opts.Keys) > 0 {
+						var key *dynamicImportKey
+						mod, key = defaultKeyModule(source, currentModule(), opts.Keys[0])
+						if key != nil {
+							*imports = append(*imports, scopedImport{dynamicKey: key, opts: opts, start: tok.Start, line: tok.Line})
+						}
+						w.AdvanceWithDepthTracking(end + 1)
+					}
+				}
+			}
+			if mod == "" {
+				continue
+			}
+			resolved := parser.ResolveModuleRef(mod, curAliases(), currentModule())
+			if resolved == "" {
+				continue
+			}
+			if directive {
+				imp := scopedImport{module: resolved, written: mod, line: tok.Line, start: tok.Start}
+				if len(stack) > 0 {
+					imp.targets = stack[len(stack)-1].targets
+				}
+				if tok.Kind == parser.TokImport {
+					imp.opts = parser.ScanImportOptions(source, tokens, n, w.Pos())
+				} else {
+					call := &UseCall{Module: resolved, line: tok.Line, token: i, owner: currentModule()}
+					if k := tokNextSig(tokens, n, w.Pos()); k < n && tokens[k].Kind == parser.TokComma {
+						call.Opts = useCallOpts(source, tokens, n, k+1, optScope{aliases: curAliases()})
+						call.Which, call.WhichKey = tokCollectDispatchAtom(source, tokens, n, k+1)
+					}
+					if !unparenClause {
+						server.expandUseAliases(*call, record)
+					}
+					if imports == nil {
+						continue
+					}
+					imp.use = call
+				}
+				if unparenClause {
+					endPos := skipToEndOfStatement(tokens, n, w.Pos())
+					endTok := tokens[max(i, endPos-1)]
+					imp.end, imp.limit = endTok.Line, endTok.End
+				}
+				*imports = append(*imports, imp)
+				continue
+			}
+			if unparenClause {
+				continue
+			}
+			if tok.Kind == parser.TokAlias {
+				if children, next, ok := parser.ScanMultiAliasChildren(source, tokens, n, w.Pos(), true); ok {
+					for _, child := range children {
+						record(parser.AliasShortName(child), resolved+"."+child)
+					}
+					w.AdvanceWithDepthTracking(next)
 					continue
 				}
-				for _, child := range children {
-					record(line, parser.AliasShortName(child), base+"."+child)
-				}
-				i = nextPos - 1
-				continue
 			}
-
-			// Check for alias Module, as: Name
-			if asName, nextPos, ok := parser.ScanKeywordOptionValue(source, tokens, n, k, "as"); ok {
-				resolved := resolveRef(modName)
-				if !strings.Contains(resolved, "__MODULE__") {
-					record(line, asName, resolved)
-				}
-				i = nextPos - 1
-				continue
-			}
-
-			// Simple alias
-			resolved := resolveRef(modName)
-			if !strings.Contains(resolved, "__MODULE__") {
-				record(line, parser.AliasShortName(resolved), resolved)
-			}
-			i = k - 1
-
-		case parser.TokRequire:
-			line := tok.Line
-			j := tokNextSig(tokens, n, i+1)
-			modName, k := tokCollectModuleName(source, tokens, n, j)
-			if modName == "" {
-				continue
-			}
-
-			// Check for require Module, as: Name
-			if asName, nextPos, ok := parser.ScanKeywordOptionValue(source, tokens, n, k, "as"); ok {
-				resolved := resolveRef(modName)
-				if !strings.Contains(resolved, "__MODULE__") {
-					record(line, asName, resolved)
-				}
-				i = nextPos - 1
-				continue
-			}
-			i = k - 1
-		}
-	}
-
-	// If targetLine was past all tokens, resolve now
-	if !unscoped && targetScope < 0 {
-		targetScope = currentScope()
-	}
-
-	// An alias is in scope at the target line if it was declared in the
-	// target's own scope, or in an enclosing one before the target line.
-	// Enclosing scopes need the line test: a parent alias written after the
-	// nested module closed was never in scope inside it.
-	inScope := func(a aliasEntry) bool {
-		if unscoped || a.scope == targetScope {
-			return true
-		}
-		if a.line >= targetLine1 {
-			return false
-		}
-		for s := parentScopes[targetScope]; ; s = parentScopes[s] {
-			if a.scope == s {
-				return true
-			}
-			if s == 0 {
-				return false
+			if asName, ok := w.ScanKeywordOption("as"); ok {
+				record(asName, resolved)
+			} else if tok.Kind == parser.TokAlias {
+				record(parser.AliasShortName(resolved), resolved)
 			}
 		}
 	}
 
-	aliases := make(map[string]string)
-	for _, a := range allAliases {
-		if inScope(a) {
-			aliases[a.short] = a.full
-		}
+	if collectAll {
+		return allAliases
 	}
-	return aliases
+	if aliases := curAliases(); aliases != nil {
+		return aliases
+	}
+	return make(map[string]string)
+}
+
+// isUnparenBlockClause reports whether tokens[i] is the sole directive value
+// of an unparenthesized do:/else:/after:/rescue:/catch: keyword clause, where
+// its binding cannot reach any subsequent statement.
+func isUnparenBlockClause(source []byte, tokens []parser.Token, i int) bool {
+	prev := i - 1
+	for prev >= 0 && (tokens[prev].Kind == parser.TokEOL || tokens[prev].Kind == parser.TokComment) {
+		prev--
+	}
+	if prev < 1 || tokens[prev].Kind != parser.TokColon || tokens[prev-1].Kind != parser.TokIdent {
+		return false
+	}
+	switch parser.TokenText(source, tokens[prev-1]) {
+	case "do", "else", "after", "rescue", "catch":
+		return true
+	}
+	return false
 }
 
 // Token-walking aliases for the shared parser helpers.
@@ -1458,63 +1523,13 @@ var (
 	tokCollectModuleName = parser.CollectModuleName
 )
 
-// ExtractImports parses all import declarations from document text.
-// Returns a slice of full module names.
-func ExtractImports(text string) []string {
-	source := []byte(text)
-	return extractImportsFromTokens(source, parser.Tokenize(source))
-}
-
-func extractImportsFromTokens(source []byte, tokens []parser.Token) []string {
-	n := len(tokens)
-	var imports []string
-	for i := 0; i < n; i++ {
-		if tokens[i].Kind != parser.TokImport {
-			continue
-		}
-		j := tokNextSig(tokens, n, i+1)
-		mod, _ := tokCollectModuleName(source, tokens, n, j)
-		if mod != "" {
-			imports = append(imports, mod)
-		}
-	}
-	return imports
-}
-
 // skipToEndOfStatement advances from the given token index past the current statement
 // (to the next TokEOL at bracket/block depth 0, or to end of tokens).
 func skipToEndOfStatement(tokens []parser.Token, n, from int) int {
-	depth := 0
-	blockDepth := 0
-	for i := from; i < n; i++ {
-		switch tokens[i].Kind {
-		case parser.TokOpenParen, parser.TokOpenBracket, parser.TokOpenBrace, parser.TokOpenAngle:
-			depth++
-		case parser.TokCloseParen, parser.TokCloseBracket, parser.TokCloseBrace, parser.TokCloseAngle:
-			if depth > 0 {
-				depth--
-			}
-		case parser.TokDo, parser.TokFn:
-			blockDepth++
-		case parser.TokEnd:
-			if blockDepth > 0 {
-				blockDepth--
-			}
-		case parser.TokEOL, parser.TokEOF:
-			if depth <= 0 && blockDepth <= 0 {
-				return i
-			}
-		}
-	}
-	return n
-}
-
-// parseHelperQuoteBlock finds `def/defp helperName` in the source text, locates
-// its `quote do` block, and extracts imports/uses/inline-defs/aliases from it.
-// Uses the tokenizer for correct heredoc and multi-line handling.
-func parseHelperQuoteBlock(lines []string, helperName string, fileAliases map[string]string) (imported []string, inlineDefs map[string][]inlineDef, transUses []string, optBindings []optBinding, aliases map[string]string) {
-	imported, inlineDefs, transUses, _, optBindings, aliases, _, _ = parseHelperQuoteBlockDetailed(newHelperSource(strings.Join(lines, "\n")), helperName, fileAliases, make(map[string]bool))
-	return
+	w := parser.TokenWalker{Tokens: tokens, N: n}
+	w.SetPos(from)
+	w.SkipToEndOfStatement()
+	return w.Pos()
 }
 
 // helperSource shares one tokenization and one list of in-scope declarations
@@ -1547,357 +1562,49 @@ func generatedModuleEnd(source []byte, tokens []parser.Token, i int) int {
 	return end
 }
 
-func parseHelperQuoteBlockDetailed(hs *helperSource, helperName string, fileAliases map[string]string, visited map[string]bool) (imported []string, inlineDefs map[string][]inlineDef, transUses []string, transUseCalls []UseCall, optBindings []optBinding, aliases map[string]string, derives []string, optUses []string) {
+func parseHelperQuoteBody(hs *helperSource, helperName string, fileAliases map[string]string, visited map[string]bool) (out usingBody) {
+	body, _ := hs.parseHelperQuote(helperName, fileAliases, visited)
+	return body
+}
+
+func (hs *helperSource) parseHelperQuote(helperName string, fileAliases map[string]string, visited map[string]bool) (out usingBody, ok bool) {
 	if visited[helperName] {
-		return
+		return usingBody{}, false
 	}
 	visited[helperName] = true
 	defer delete(visited, helperName)
 
 	source, tokens := hs.source, hs.tokens
 	n := len(tokens)
-
-	resolveAlias := func(modName string) string {
-		if modName == unknownOpt {
-			return modName
-		}
-		if resolved := parser.ResolveModuleRef(modName, aliases, ""); resolved != modName {
-			return resolved
-		}
-		return parser.ResolveModuleRef(modName, fileAliases, "")
-	}
-
-	// Find def/defp helperName
-	var helperStart, helperEnd int
 	for _, i := range hs.declarations {
 		if tokens[i].Kind != parser.TokDef && tokens[i].Kind != parser.TokDefp {
 			continue
 		}
-		name, j, ok := parser.StaticDeclarationName(source, tokens, n, i)
-		if ok && name == helperName {
-			headEnd := parser.ScanFunctionHeadEnd(source, tokens, j+1)
-			helperStart, helperEnd = parser.ScanDeclarationBody(source, tokens, headEnd)
-			break
-		}
-	}
-	if helperStart >= helperEnd {
-		return
-	}
-
-	// Find `quote do` inside the function body
-	quoteBodyStart := -1
-	hasLocalAlias := false
-	for i := helperStart; i < helperEnd; i++ {
-		if tokens[i].Kind == parser.TokAlias || tokens[i].Kind == parser.TokRequire {
-			hasLocalAlias = true
-		}
-		if tokens[i].Kind != parser.TokIdent || parser.TokenText(source, tokens[i]) != "quote" {
+		name, j, valid := parser.StaticDeclarationName(source, tokens, n, i)
+		if !valid || name != helperName {
 			continue
 		}
-		if do := parser.ScanQuoteHead(source, tokens[:helperEnd], i+1); do >= 0 && tokens[do].Kind == parser.TokDo {
-			quoteBodyStart = do + 1
-			break
-		}
-	}
-	if quoteBodyStart < 0 {
-		return
-	}
-	// The helper's statements before its quote bind its options variables
-	// (`opts = Keyword.put_new(opts, :key, Mod)`) and its reads of one option
-	// (`mod = opts[:key] || Mod`), as in a __using__ body.
-	// unquote(__MODULE__) in the quote, and __MODULE__ in the code before
-	// it, is the module that defines the helper.
-	definingModule := extractEnclosingModuleFromTokens(source, tokens, tokens[helperStart].Line-1)
-	// Local aliases reach this helper's quote, but not a sibling helper
-	// reached through unquote(other_helper()).
-	providerAliases := fileAliases
-	if hasLocalAlias {
-		local := extractAliasesFromTokens(source, tokens[helperStart:quoteBodyStart-1], -1)
-		for short, full := range local {
-			local[short] = parser.ResolveModuleRef(full, providerAliases, definingModule)
-		}
-		for short, full := range providerAliases {
-			if _, ok := local[short]; !ok {
-				local[short] = full
-			}
-		}
-		fileAliases = local
-	}
-	ob := newOptBinder(source, tokens, definingModule, resolveAlias)
-	vars := ob.vars
-	depth := 1
-	for i := helperStart; i < quoteBodyStart && depth > 0; i++ {
-		parser.TrackBlockDepth(tokens[i].Kind, &depth)
-		ob.block(tokens[i].Kind)
-		ob.boundary(i)
-		if i > 0 && tokens[i-1].Kind != parser.TokEOL && tokens[i-1].Kind != parser.TokComment {
+		headEnd := parser.ScanFunctionHeadEnd(source, tokens, j+1)
+		helperStart, helperEnd := parser.ScanDeclarationBody(source, tokens, headEnd)
+		if helperStart >= helperEnd {
 			continue
 		}
-		switch tokens[i].Kind {
-		case parser.TokIdent:
-			if end, mods, handled := ob.assignment(i, fileAliases); handled {
-				for _, m := range mods {
-					optUses = append(optUses, resolveAlias(m))
-				}
-				i = end - 1
-			}
-		case parser.TokOpenBrace:
-			if end, handled := ob.tupleAssignment(i); handled {
-				i = end - 1
-			}
+		// Only helpers that actually produce or delegate to a quote inject
+		// directives; ordinary functions in the provider module do not.
+		if body, sawQuote := hs.parseUsingRange(helperStart, helperEnd, fileAliases, visited); sawQuote {
+			return body, true
 		}
 	}
-
-	// Walk the quote do block (depth 1 = inside quote do, 0 = we hit its end)
-	inlineDefs = make(map[string][]inlineDef)
-	depth = 1
-	for i := quoteBodyStart; i < helperEnd && depth > 0; i++ {
-		tok := tokens[i]
-		parser.TrackBlockDepth(tok.Kind, &depth)
-		switch tok.Kind {
-
-		case parser.TokDefmodule, parser.TokDefprotocol, parser.TokDefimpl:
-			i = generatedModuleEnd(source, tokens[:helperEnd], i) - 1
-
-		case parser.TokImport:
-			j := tokNextSig(tokens, n, i+1)
-			if self, k, ok := unquotedSelfModule(source, tokens, j, definingModule); ok {
-				imported = append(imported, self)
-				i = k - 1
-				continue
-			}
-			// import unquote(var), with var bound before the quote
-			if j+2 < n && tokens[j].Kind == parser.TokIdent && parser.TokenText(source, tokens[j]) == "unquote" && tokens[j+1].Kind == parser.TokOpenParen && tokens[j+2].Kind == parser.TokIdent {
-				if b, ok := ob.varToOpt[parser.TokenText(source, tokens[j+2])]; ok {
-					optBindings = append(optBindings, optBinding{optKey: b.optKey, defaultMod: b.defaultMod, kind: "import", readEdits: b.readEdits})
-				}
-				i = skipToEndOfStatement(tokens, n, j) - 1
-				continue
-			}
-			mod, _ := tokCollectModuleName(source, tokens, n, j)
-			if mod != "" {
-				imported = append(imported, resolveAlias(mod))
-			}
-
-		case parser.TokUse:
-			j := useArgStart(tokens, n, i)
-			self, k, isSelf := unquotedSelfModule(source, tokens, j, definingModule)
-			// use unquote(var), or use unquote(<a read of an option>)
-			if !isSelf && j+1 < n && tokens[j].Kind == parser.TokIdent && parser.TokenText(source, tokens[j]) == "unquote" && tokens[j+1].Kind == parser.TokOpenParen {
-				if b, ok := ob.unquotedBinding(j + 1); ok {
-					binding := optBinding{optKey: b.optKey, defaultMod: b.defaultMod, kind: "use", readEdits: b.readEdits}
-					if end := matchingBracket(tokens, n, j+1); end > 0 {
-						if c := tokNextSig(tokens, n, end+1); c < n && tokens[c].Kind == parser.TokComma {
-							binding.forwardEdits, binding.forwardOpts, _ = forwardedOpts(source, tokens, n, c+1, vars, ob.quoteScope(fileAliases))
-						}
-					}
-					optBindings = append(optBindings, binding)
-				}
-				i = skipToEndOfStatement(tokens, n, j) - 1
-				continue
-			}
-			mod := self
-			if !isSelf {
-				mod, k = tokCollectModuleName(source, tokens, n, j)
-			}
-			if mod != "" {
-				resolved := mod
-				if !isSelf {
-					resolved = resolveAlias(mod)
-				}
-				transUses = append(transUses, resolved)
-				call := UseCall{Module: resolved}
-				nk := tokNextSig(tokens, n, k)
-				if nk < n && tokens[nk].Kind == parser.TokComma {
-					call.Opts = useCallOpts(source, tokens, n, nk+1, ob.quoteScope(fileAliases))
-					call.Which, call.WhichKey = tokCollectDispatchAtom(source, tokens, n, nk+1)
-					call.forwardEdits, call.forwardOpts, call.callerWins = forwardedOpts(source, tokens, n, nk+1, vars, ob.quoteScope(fileAliases))
-				}
-				transUseCalls = append(transUseCalls, call)
-			}
-
-		case parser.TokAlias:
-			j := tokNextSig(tokens, n, i+1)
-			if self, k, ok := unquotedSelfModule(source, tokens, j, definingModule); ok {
-				if aliases == nil {
-					aliases = make(map[string]string)
-				}
-				if asName, nextPos, ok := parser.ScanKeywordOptionValue(source, tokens, n, k, "as"); ok {
-					aliases[asName] = self
-					k = nextPos
-				} else {
-					aliases[parser.AliasShortName(self)] = self
-				}
-				i = k - 1
-				continue
-			}
-			modName, k := tokCollectModuleName(source, tokens, n, j)
-			if modName == "" {
-				continue
-			}
-			// Multi-alias: alias Parent.{A, B}
-			if children, nextPos, ok := parser.ScanMultiAliasChildren(source, tokens, n, k, false); ok {
-				base := resolveAlias(modName)
-				for _, child := range children {
-					if aliases == nil {
-						aliases = make(map[string]string)
-					}
-					aliases[parser.AliasShortName(child)] = base + "." + child
-				}
-				i = nextPos - 1
-				continue
-			}
-			// alias Module, as: Name
-			if asName, nextPos, ok := parser.ScanKeywordOptionValue(source, tokens, n, k, "as"); ok {
-				if aliases == nil {
-					aliases = make(map[string]string)
-				}
-				aliases[asName] = resolveAlias(modName)
-				i = nextPos - 1
-				continue
-			}
-			// Simple alias
-			resolved := resolveAlias(modName)
-			if aliases == nil {
-				aliases = make(map[string]string)
-			}
-			aliases[parser.AliasShortName(resolved)] = resolved
-			i = k - 1
-
-		case parser.TokRequire:
-			// require Module, as: Name — injects an alias just like `alias`.
-			j := tokNextSig(tokens, n, i+1)
-			modName, k := tokCollectModuleName(source, tokens, n, j)
-			if modName == "" {
-				continue
-			}
-			if asName, nextPos, ok := parser.ScanKeywordOptionValue(source, tokens, n, k, "as"); ok {
-				if aliases == nil {
-					aliases = make(map[string]string)
-				}
-				aliases[asName] = resolveAlias(modName)
-				i = nextPos - 1
-				continue
-			}
-			i = k - 1
-
-		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
-			parser.TokDefguard, parser.TokDefguardp, parser.TokDefdelegate:
-			kind := string(source[tok.Start:tok.End])
-			defLine := tok.Line
-			funcName, j, ok := parser.StaticDeclarationName(source, tokens, n, i)
-			if !ok {
-				headEnd := parser.ScanFunctionHeadEnd(source, tokens, j)
-				_, end := parser.ScanDeclarationBody(source, tokens, headEnd)
-				i = end - 1
-				continue
-			}
-			j++
-			maxArity, defaultCount, paramNames, nextPos := parser.CollectDeclarationParams(source, tokens, n, j)
-			paramNames = parser.FixParamNames(paramNames)
-			minArity := maxArity - defaultCount
-			headEnd := parser.ScanFunctionHeadEnd(source, tokens, nextPos)
-			_, end := parser.ScanDeclarationBody(source, tokens, headEnd)
-			var delegateTo, delegateAs string
-			if kind == "defdelegate" {
-				delegateTo, delegateAs = delegateOptions(source, tokens, nextPos, end, resolveAlias)
-			}
-			for arity := minArity; arity <= maxArity; arity++ {
-				inlineDefs[funcName] = append(inlineDefs[funcName], inlineDef{
-					line:       defLine,
-					arity:      arity,
-					kind:       kind,
-					params:     parser.JoinParams(paramNames, arity),
-					delegateTo: delegateTo,
-					delegateAs: delegateAs,
-				})
-			}
-			i = end - 1
-
-		case parser.TokDefstruct, parser.TokDefexception:
-			addStructInlineDefs(inlineDefs, tok, source)
-
-		case parser.TokAttr:
-			if parser.TokenText(source, tok) == "@derive" {
-				for _, p := range parser.DeriveProtocols(source, tokens, n, i+1) {
-					derive := resolveAlias(p)
-					// Inside a block of the quote (an if, a case, a fn), or
-					// in an inline `if ..., do:`: the caller's options decide.
-					if depth > 1 || inBranchStatement(source, tokens, i) {
-						derive = conditionalDerivePrefix + derive
-					}
-					derives = append(derives, derive)
-				}
-			}
-
-		case parser.TokIdent:
-			if parser.TokenText(source, tok) != "unquote" {
-				continue
-			}
-			j := tokNextSig(tokens, n, i+1)
-			if j >= n || tokens[j].Kind != parser.TokOpenParen {
-				continue
-			}
-			j = tokNextSig(tokens, n, j+1)
-			if j >= n || tokens[j].Kind != parser.TokIdent {
-				continue
-			}
-			nestedName := parser.TokenText(source, tokens[j])
-			k := tokNextSig(tokens, n, j+1)
-			if k >= n || tokens[k].Kind != parser.TokOpenParen {
-				continue
-			}
-			nestedImports, nestedDefs, nestedUses, nestedCalls, nestedBindings, nestedAliases, nestedDerives, nestedOptUses := parseHelperQuoteBlockDetailed(hs, nestedName, providerAliases, visited)
-			optUses = append(optUses, nestedOptUses...)
-			imported = append(imported, nestedImports...)
-			derives = append(derives, nestedDerives...)
-			for name, defs := range nestedDefs {
-				inlineDefs[name] = append(inlineDefs[name], defs...)
-			}
-			transUses = append(transUses, nestedUses...)
-			transUseCalls = append(transUseCalls, nestedCalls...)
-			optBindings = append(optBindings, nestedBindings...)
-			for short, full := range nestedAliases {
-				if aliases == nil {
-					aliases = make(map[string]string)
-				}
-				aliases[short] = full
-			}
-		}
-	}
-	return
-}
-
-// ExtractUses returns module names from all `use Module` declarations.
-func ExtractUses(text string) []string {
-	source := []byte(text)
-	return extractUsesFromTokens(source, parser.Tokenize(source))
-}
-
-func extractUsesFromTokens(source []byte, tokens []parser.Token) []string {
-	n := len(tokens)
-	var uses []string
-	for i := 0; i < n; i++ {
-		if tokens[i].Kind != parser.TokUse {
-			continue
-		}
-		j := tokNextSig(tokens, n, i+1)
-		mod, _ := tokCollectModuleName(source, tokens, n, j)
-		if mod != "" {
-			uses = append(uses, mod)
-		}
-	}
-	return uses
+	return usingBody{}, false
 }
 
 // UseCall holds a `use Module` declaration with its keyword opts.
 type UseCall struct {
-	Module     string            // the module being used (alias-resolved)
-	Opts       map[string]string // keyword args: opt_key → module name (alias-resolved)
-	line       int               // 1-based source line; zero for synthesized transitive calls
-	local      bool              // nested in an inline do: expression; cannot affect later lines
-	token      int               // TokUse position; zero for synthesized transitive calls
-	moduleExpr string            // source spelling, retained for scope-aware matching
+	Module string            // the module being used (alias-resolved)
+	Opts   map[string]string // keyword args: opt_key → module name (alias-resolved)
+	line   int               // 1-based source line; zero for synthesized transitive calls
+	token  int               // TokUse position; zero for synthesized transitive calls
+	owner  string            // module receiving the injected declarations
 
 	// Which is the literal atom passed as the second argument, e.g. "controller"
 	// for `use MyAppWeb, :controller`. WhichKey is the first keyword key, e.g.
@@ -1936,59 +1643,38 @@ func (u UseCall) dispatchAtom() string {
 // atom clause of a __using__ (usingCacheEntry.atomBody).
 const keywordDispatch = "\x01"
 
-// ExtractUsesWithOpts parses all `use Module` and `use Module, key: Val`
-// declarations, returning each as a UseCall. Aliases are resolved using the
-// provided map. Handles opts spanning multiple lines via the tokenizer.
-func ExtractUsesWithOpts(text string, aliases map[string]string) []UseCall {
-	source := []byte(text)
-	return extractUsesWithOptsFromTokens(source, parser.Tokenize(source), aliases)
-}
-
-// ExtractModuleUsesWithOpts is ExtractUsesWithOpts without the uses in a
-// function body. A `use` in a __using__ quote (or in any other def) is code
-// for the caller, not a use by the module whose file holds it, so a question
-// about what a module itself uses must not see it.
-func ExtractModuleUsesWithOpts(text string, aliases map[string]string) []UseCall {
-	return NewTokenizedFile(text).usesVisibleAt(aliases, 0)
-}
-
-func (tf *TokenizedFile) moduleUses() []UseCall {
-	return tf.usesVisibleAt(tf.ExtractAliases(), 0)
-}
-
-// usesVisibleAt keeps the use calls whose functions code at the 1-based line
-// can call: a use at module level, and a use in the function body that holds
-// the line. A use in a body (the quote of __using__ or of a helper) is code
-// for the module that calls the macro, and reaches only that quote.
-// A zero line selects only module-level uses.
-func (tf *TokenizedFile) usesVisibleAt(aliases map[string]string, line int) []UseCall {
-	calls := tf.ExtractUsesWithOpts(aliases)
-	tokens := tf.tokens
-	if len(calls) == 0 {
-		return calls
+// moduleLevelUses returns the module-level use directives of tf in lexical
+// order, resolving each target and option against active written and
+// use-injected aliases and recording its enclosing module in call.owner.
+func (s *Server) moduleLevelUses(tf *TokenizedFile) []UseCall {
+	if tf == nil || !bytes.Contains(tf.source, []byte("use")) {
+		return nil
 	}
-	// Stop at the last use. Most files only have uses before their first
-	// declaration, so no body needs to be scanned.
-	bodies := bodySpansBefore(tf.source, tokens, calls[len(calls)-1].token)
-	if len(bodies) == 0 {
-		return calls
+	return moduleLevelUsesFrom(tf, scopedImports(tf.source, tf.tokens, 0, s))
+}
+
+func moduleLevelUsesFrom(tf *TokenizedFile, directives []scopedImport) []UseCall {
+	if !slices.ContainsFunc(directives, func(d scopedImport) bool { return d.use != nil }) {
+		return nil
 	}
-	// Both lists are in source order and the outermost spans are disjoint.
-	// The calls are freshly extracted, so we can filter them in place.
-	kept := calls[:0]
-	for _, c := range calls {
-		for len(bodies) > 0 && bodies[0][1] <= c.token {
+	owners := newModuleWalker(tf.source, tf.tokens)
+	bodies := bodySpansBefore(tf.source, tf.tokens, len(tf.tokens))
+	var out []UseCall
+	for _, d := range directives {
+		if d.use == nil {
+			continue
+		}
+		call := *d.use
+		for len(bodies) > 0 && bodies[0][1] <= call.token {
 			bodies = bodies[1:]
 		}
-		if len(bodies) > 0 && c.token > bodies[0][0] {
-			body := bodies[0]
-			if line == 0 || line < tokens[body[0]].Line || line > tokens[body[1]-1].Line {
-				continue
-			}
+		if len(bodies) > 0 && call.token > bodies[0][0] {
+			continue
 		}
-		kept = append(kept, c)
+		call.owner = owners.atLine(call.line)
+		out = append(out, call)
 	}
-	return kept
+	return out
 }
 
 // bodyEndAt skips a function or quote without consuming its next sibling.
@@ -2022,61 +1708,6 @@ func bodySpansBefore(source []byte, tokens []parser.Token, limit int) [][2]int {
 	return spans
 }
 
-func extractUsesWithOptsFromTokens(source []byte, tokens []parser.Token, aliases map[string]string) []UseCall {
-	n := len(tokens)
-	var calls []UseCall
-	isBlockKey := func(colon int) bool {
-		if colon <= 0 || tokens[colon].Kind != parser.TokColon {
-			return false
-		}
-		switch parser.TokenText(source, tokens[colon-1]) {
-		case "do", "else", "rescue", "catch", "after":
-			return true
-		}
-		return false
-	}
-
-	for i := 0; i < n; i++ {
-		if tokens[i].Kind != parser.TokUse {
-			continue
-		}
-		j := useArgStart(tokens, n, i)
-		modName, k := tokCollectModuleName(source, tokens, n, j)
-		if modName == "" {
-			continue
-		}
-		module := parser.ResolveModuleRef(modName, aliases, "")
-		local := false
-		prev := i - 1
-		for prev >= 0 && (tokens[prev].Kind == parser.TokComment || tokens[prev].Kind == parser.TokEOL) {
-			prev--
-		}
-		if isBlockKey(prev) {
-			local = true
-		}
-		for p := i - 1; p >= 0 && tokens[p].Line == tokens[i].Line; p-- {
-			if parser.TokenText(source, tokens[p]) == ";" {
-				break
-			}
-			if isBlockKey(p) {
-				local = true
-				break
-			}
-		}
-
-		nk := tokNextSig(tokens, n, k)
-		if nk < n && tokens[nk].Kind == parser.TokComma {
-			opts := useCallOpts(source, tokens, n, nk+1, optScope{aliases: aliases})
-			which, whichKey := tokCollectDispatchAtom(source, tokens, n, nk+1)
-			calls = append(calls, UseCall{Module: module, Opts: opts, Which: which, WhichKey: whichKey, line: tokens[i].Line, local: local, token: i, moduleExpr: modName})
-		} else {
-			calls = append(calls, UseCall{Module: module, line: tokens[i].Line, local: local, token: i, moduleExpr: modName})
-		}
-		i = k
-	}
-	return calls
-}
-
 // useCallOpts are the options of a use whose second argument starts at
 // tokens[pos]: a keyword list, or the options of a dispatch tuple
 // (`use MyAppWeb, {:worker, key: Mod}`).
@@ -2087,16 +1718,6 @@ func useCallOpts(source []byte, tokens []parser.Token, n, pos int, sc optScope) 
 		}
 	}
 	return collectKeywordOpts(source, tokens, n, pos, sc)
-}
-
-// useArgStart is the first argument of the use at tokens[use]: after
-// `use ` or the parenthesis of `use(`.
-func useArgStart(tokens []parser.Token, n, use int) int {
-	j := tokNextSig(tokens, n, use+1)
-	if j < n && tokens[j].Kind == parser.TokOpenParen && tokens[j].Start == tokens[use].End {
-		return tokNextSig(tokens, n, j+1)
-	}
-	return j
 }
 
 // tokCollectDispatchAtom reads the second argument of a `use` call for the two
@@ -2187,65 +1808,86 @@ func atomModuleName(source []byte, tokens []parser.Token, i int) string {
 // values are read in sc.
 func collectKeywordOpts(source []byte, tokens []parser.Token, n, pos int, sc optScope) map[string]string {
 	result := make(map[string]string)
+	depth := 0
 	i := tokNextSig(tokens, n, pos)
+	if i < n && tokens[i].Kind == parser.TokOpenBracket {
+		if close := matchingBracket(tokens, n, i); close > i {
+			n = close
+		}
+		i = tokNextSig(tokens, n, i+1)
+	}
 	for i < n {
 		tok := tokens[i]
-		// A tuple: `{:key, Mod}`, the tuple form of a pair, is an option.
-		// Nothing inside a tuple is one (`{:key, [base: X]}` holds a value).
-		if tok.Kind == parser.TokOpenBrace {
-			if i+4 < n && tokens[i+1].Kind == parser.TokAtom && tokens[i+2].Kind == parser.TokComma {
-				if key := atomKeyName(source, tokens, i+1); key != "" {
-					if _, dup := result[key]; !dup {
-						result[key] = keywordValue(source, tokens, n, tokNextSig(tokens, n, i+3), sc)
+		if depth == 0 {
+			switch tok.Kind {
+			case parser.TokEOF, parser.TokDo, parser.TokEnd,
+				parser.TokCloseParen, parser.TokCloseBracket, parser.TokCloseBrace:
+				return result
+			case parser.TokOther:
+				if parser.TokenText(source, tok) == ";" {
+					return result
+				}
+			case parser.TokOpenBrace:
+				// A tuple: `{:key, Mod}`, the tuple form of a pair, is an option.
+				// Nothing inside a tuple is one (`{:key, [base: X]}` holds a value).
+				if i+4 < n && tokens[i+1].Kind == parser.TokAtom && tokens[i+2].Kind == parser.TokComma {
+					if key := atomKeyName(source, tokens, i+1); key != "" {
+						if _, dup := result[key]; !dup {
+							result[key] = keywordValue(source, tokens, n, tokNextSig(tokens, n, i+3), sc)
+						}
 					}
 				}
+				if c := matchingBracket(tokens, n, i); c > i {
+					i = c + 1
+					continue
+				}
+			case parser.TokEOL:
+				// Stop at EOL not followed by a continuation (keyword opt)
+				j := tokNextSig(tokens, n, i+1)
+				if j >= n || tokens[j].Kind == parser.TokEOL || tokens[j].Kind == parser.TokEOF {
+					return result
+				}
+				if _, _, ok := keywordKeyAt(source, tokens, n, j); ok {
+					i = j
+					continue
+				}
+				return result
 			}
-			if c := matchingBracket(tokens, n, i); c > i {
-				i = c + 1
+			// `[{:key, Mod} | rest]` is, as the argument of a macro, a list of
+			// one `|` expression: it holds no options.
+			if isConsBar(source, tokens, n, i) {
+				return map[string]string{}
+			}
+			// Match: key colon Module
+			if key, after, ok := keywordKeyAt(source, tokens, n, i); ok {
+				k := tokNextSig(tokens, n, after)
+				if _, dup := result[key]; !dup {
+					result[key] = keywordValue(source, tokens, n, k, sc)
+				}
+				// A bracketed value (`extra: [base: :x]`) is skipped whole:
+				// its keys are not the options'.
+				if k < n {
+					switch tokens[k].Kind {
+					case parser.TokOpenBracket, parser.TokOpenBrace, parser.TokOpenParen:
+						if close := matchingBracket(tokens, n, k); close > 0 {
+							i = close + 1
+							continue
+						}
+					}
+				}
+				i = after
 				continue
 			}
 		}
-		// Stop at EOL not followed by a continuation (keyword opt)
-		if tok.Kind == parser.TokEOL {
-			j := tokNextSig(tokens, n, i+1)
-			if j >= n || tokens[j].Kind == parser.TokEOL || tokens[j].Kind == parser.TokEOF {
-				break
+		switch tok.Kind {
+		case parser.TokOpenParen, parser.TokOpenBracket, parser.TokOpenBrace:
+			depth++
+		case parser.TokCloseParen, parser.TokCloseBracket, parser.TokCloseBrace:
+			if depth > 0 {
+				depth--
 			}
-			// Check if next sig token is a keyword key (keyword opt)
-			if _, _, ok := keywordKeyAt(source, tokens, n, j); ok {
-				i = j
-				continue
-			}
-			break
-		}
-		if tok.Kind == parser.TokEOF {
-			break
-		}
-		// `[{:key, Mod} | rest]` is, as the argument of a macro, a list of
-		// one `|` expression: it holds no options.
-		if isConsBar(source, tokens, n, i) {
-			return map[string]string{}
-		}
-		// Match: key colon Module
-		if key, after, ok := keywordKeyAt(source, tokens, n, i); ok {
-			k := tokNextSig(tokens, n, after)
-			// A module, or a value that Dexter cannot read as one (a call,
-			// a variable, `Mod.pick()`), which no default replaces. The
-			// first value of a key wins, as in Keyword.get.
-			if _, dup := result[key]; !dup {
-				result[key] = keywordValue(source, tokens, n, k, sc)
-			}
-			// A bracketed value (`extra: [base: :x]`) is skipped whole:
-			// its keys are not the options'.
-			if k < n {
-				switch tokens[k].Kind {
-				case parser.TokOpenBracket, parser.TokOpenBrace, parser.TokOpenParen:
-					if close := matchingBracket(tokens, n, k); close > 0 {
-						i = close + 1
-						continue
-					}
-				}
-			}
+		case parser.TokEOF:
+			return result
 		}
 		i++
 	}
@@ -2321,6 +1963,10 @@ func keywordValue(source []byte, tokens []parser.Token, n, k int, sc optScope) s
 	case parser.TokDo:
 		// `use Mod, base: X do`: not a value that goes on.
 		return mod
+	case parser.TokOther:
+		if parser.TokenText(source, tokens[end]) == ";" {
+			return mod
+		}
 	}
 	return unknownOpt
 }
@@ -2876,7 +2522,7 @@ func sortedOpts(opts map[string]string) func(yield func(string, string) bool) {
 // module. A plain `__using__` has exactly one; an atom-dispatch entrypoint has
 // one per dispatch target.
 type usingBody struct {
-	imports    []string               // modules imported, source order
+	imports    []usingImport          // modules imported, source order
 	inlineDefs map[string][]inlineDef // function name → defs in the quote do block
 	transUses  []string               // modules used inside the body (double-use chains)
 	// optUses are the modules that option edits put (`Keyword.put_new(opts,
@@ -2887,8 +2533,23 @@ type usingBody struct {
 	transCalls  []UseCall         // transitive uses with dispatch atom and opts preserved
 	optBindings []optBinding      // dynamic imports/uses resolved from opts
 	aliases     map[string]string // alias short name → full module
+	aliasSteps  []usingAlias      // aliases in source order relative to transCalls and optBindings
 	derives     []string          // protocols an @derive in the body derives for the caller
 	branchUses  []string          // transUses inside a branch of the body
+}
+
+type usingAlias struct {
+	short, full                 string
+	callsBefore, bindingsBefore int
+}
+
+func appendHelperAliases(out, helper []usingAlias, calls, bindings int) []usingAlias {
+	for _, a := range helper {
+		a.callsBefore += calls
+		a.bindingsBefore += bindings
+		out = append(out, a)
+	}
+	return out
 }
 
 func (b *usingBody) isEmpty() bool {
@@ -3117,19 +2778,9 @@ func (hs *helperSource) parseDispatchBodies() map[string]*usingBody {
 		}
 		seen[name] = true
 
-		imported, inlineDefs, transUses, transCalls, optBindings, aliases, derives, optUses := parseHelperQuoteBlockDetailed(hs, name, fileAliases, make(map[string]bool))
-		body := &usingBody{
-			imports:     imported,
-			inlineDefs:  inlineDefs,
-			transUses:   transUses,
-			optUses:     optUses,
-			transCalls:  transCalls,
-			optBindings: optBindings,
-			aliases:     aliases,
-			derives:     derives,
-		}
+		body := parseHelperQuoteBody(hs, name, fileAliases, make(map[string]bool))
 		if !body.isEmpty() {
-			bodies[name] = body
+			bodies[name] = &body
 		}
 	}
 	if len(bodies) == 0 {
@@ -3165,42 +2816,14 @@ func addStructInlineDefs(inlineDefs map[string][]inlineDef, tok parser.Token, so
 	}
 }
 
-// parseUsingBody finds the defmacro __using__ block in text and scans its body
-// for import statements, inline function definitions, transitive use calls,
-// dynamic opt-driven imports (e.g. `import unquote(mod)` where `mod` comes from
-// a Keyword.get on opts), and alias declarations that get injected into the
-// consumer module.
-//
-// Uses the tokenizer so that heredocs, multi-line expressions, and comments are
-// handled correctly without line-joining heuristics.
-func parseUsingBody(text string) (imported []string, inlineDefs map[string][]inlineDef, transUses []string, optBindings []optBinding, aliases map[string]string) {
-	imported, inlineDefs, transUses, _, optBindings, aliases, _, _, _ = parseUsingBodyDetailed(text)
-	return
-}
-
-// parseUsingBodyDetailed also returns the protocols that an `@derive` in the
-// body derives for each module that uses it, and the transitive uses that are
-// inside a branch (if, case, ...) of the body.
-func parseUsingBodyDetailed(text string) (imported []string, inlineDefs map[string][]inlineDef, transUses []string, transCalls []UseCall, optBindings []optBinding, aliases map[string]string, derives []string, branchUses []string, optUses []string) {
-	return newHelperSource(text).parseUsingBodyClause(false, nil)
-}
-
-// parseUsingBodyClause is parseUsingBodyDetailed for one clause of
+// parseUsingBodyClause parses one clause of
 // __using__: with atomClause, the first clause that does not take a keyword
 // list (`defmacro __using__(which) when is_atom(which)`), which a `use Mod,
 // :name` selects. bothKinds, when not nil, is set when the module has a
 // clause of each kind, so that the caller parses the other one only then.
-func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (imported []string, inlineDefs map[string][]inlineDef, transUses []string, transCalls []UseCall, optBindings []optBinding, aliases map[string]string, derives []string, branchUses []string, optUses []string) {
+func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (out usingBody) {
 	source, tokens := hs.source, hs.tokens
 	n := len(tokens)
-
-	nextSig := func(from int) int {
-		return tokNextSig(tokens, n, from)
-	}
-
-	collectModuleName := func(i int) (string, int) {
-		return tokCollectModuleName(source, tokens, n, i)
-	}
 
 	// Select both kinds of __using__ clause in the same scope. The first
 	// list clause handles ordinary use, falling back to the first atom
@@ -3210,7 +2833,7 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 	for _, i := range hs.declarations {
 		switch tokens[i].Kind {
 		case parser.TokUse:
-			mod, _ := collectModuleName(nextSig(i + 1))
+			mod, _ := tokCollectModuleName(source, tokens, n, parser.DirectiveArgStart(tokens, n, i))
 			usesCaseTemplate = usesCaseTemplate || mod == "ExUnit.CaseTemplate"
 		case parser.TokIdent: // ExUnit.CaseTemplate: using do / using opts do
 			if usesCaseTemplate && listHead < 0 && (i == 0 || tokens[i-1].Kind == parser.TokEOL) {
@@ -3249,19 +2872,69 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 	if usingHead < 0 {
 		return
 	}
-	usingBodyStart, usingBodyEnd := usingHead+1, n
-	if tokens[usingHead].Kind != parser.TokDo {
-		usingBodyStart, usingBodyEnd = parser.ScanDeclarationBody(source, tokens, usingHead)
-	}
+	usingBodyStart, usingBodyEnd := parser.ScanDeclarationBody(source, tokens, usingHead)
 	if usingBodyStart >= usingBodyEnd {
 		return
 	}
-	// unquote(__MODULE__) in the quote is the module that defines __using__:
-	// unquote evaluates it where the macro is defined.
+	out, _ = hs.parseUsingRange(usingBodyStart, usingBodyEnd, hs.providerAliases(), make(map[string]bool))
+	return out
+}
+
+// parseUsingRange walks one __using__, ExUnit.CaseTemplate using, or helper
+// function body, tracking nested quote and unquote frames in source order so
+// spliced quotes inside unquote(...), inline quote(do: ...), and helper
+// delegations share identical hygiene and option-binding semantics.
+func (hs *helperSource) parseUsingRange(usingBodyStart, usingBodyEnd int, fileAliases map[string]string, visited map[string]bool) (out usingBody, sawQuote bool) {
+	var (
+		imported    []usingImport
+		inlineDefs  map[string][]inlineDef
+		transUses   []string
+		transCalls  []UseCall
+		optBindings []optBinding
+		aliases     map[string]string
+		aliasSteps  []usingAlias
+		derives     []string
+		branchUses  []string
+		optUses     []string
+	)
+	source, tokens := hs.source, hs.tokens
+	n := len(tokens)
+
+	nextSig := func(from int) int {
+		return tokNextSig(tokens, n, from)
+	}
+
+	collectModuleName := func(i int) (string, int) {
+		return tokCollectModuleName(source, tokens, n, i)
+	}
+
+	// unquote(__MODULE__) in the quote is the module that defines __using__
+	// or the helper: unquote evaluates it where the code is defined.
 	definingModule := extractEnclosingModuleFromTokens(source, tokens, tokens[usingBodyStart].Line-1)
 
-	// Extract file-level aliases for resolution (reuse already-tokenized data)
-	fileAliases := hs.providerAliases()
+	// Aliases declared before `quote` (or inside unquote) stay in macroAliases:
+	// they expand module names inside the quote (Elixir quote hygiene) without
+	// being emitted as aliases into the consumer's scope.
+	macroAliases := fileAliases
+	hasMacroAliases := false
+	inEmittedQuote := false
+
+	recordAlias := func(short, full string) {
+		if !inEmittedQuote {
+			if !hasMacroAliases {
+				macroAliases = make(map[string]string, len(fileAliases)+1)
+				maps.Copy(macroAliases, fileAliases)
+				hasMacroAliases = true
+			}
+			macroAliases[short] = full
+			return
+		}
+		if aliases == nil {
+			aliases = make(map[string]string)
+		}
+		aliases[short] = full
+		aliasSteps = append(aliasSteps, usingAlias{short: short, full: full, callsBefore: len(transCalls), bindingsBefore: len(optBindings)})
+	}
 
 	inlineDefs = make(map[string][]inlineDef)
 
@@ -3269,87 +2942,120 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 		if modName == unknownOpt {
 			return modName
 		}
-		if resolved := parser.ResolveModuleRef(modName, aliases, ""); resolved != modName {
-			return resolved
+		if inEmittedQuote {
+			if resolved := parser.ResolveModuleRef(modName, aliases, ""); resolved != modName {
+				return resolved
+			}
 		}
-		return parser.ResolveModuleRef(modName, fileAliases, "")
+		return parser.ResolveModuleRef(modName, macroAliases, "")
 	}
 
 	ob := newOptBinder(source, tokens, definingModule, resolveAlias)
 	// vars are the edits of each options variable so far (see optVars).
-	vars, varToOpt := ob.vars, ob.varToOpt
+	vars := ob.vars
+	var branches []int
+
 	// mergeHelperQuote merges what the helper's quote injects. open is the
 	// helper call's open parenthesis: a variable passed as its first
 	// argument (`build(opts)`) brings its edits to the helper's uses that
 	// pass the options on.
-	mergeHelperQuote := func(helperName string, open int) {
-		helperImported, helperDefs, helperTransUses, helperCalls, helperBindings, helperAliases, helperDerives, helperOptUses := parseHelperQuoteBlockDetailed(hs, helperName, fileAliases, make(map[string]bool))
-		optUses = append(optUses, helperOptUses...)
+	mergeHelperQuote := func(helperName string, open int) bool {
+		// Local aliases declared in this body do not leak into a sibling helper.
+		helper, ok := hs.parseHelperQuote(helperName, fileAliases, visited)
+		if !ok {
+			return false
+		}
+		sawQuote = true
+		optUses = append(optUses, helper.optUses...)
 		// The argument: the body's options variable (`build(opts)`), or an
 		// edit of it (`build(Keyword.put_new(opts, :key, Mod))`).
 		if arg := nextSig(open + 1); open < n && arg < n {
 			var edits []optEdit
 			if next := nextSig(arg + 1); tokens[arg].Kind == parser.TokIdent && next < n && (tokens[next].Kind == parser.TokComma || tokens[next].Kind == parser.TokCloseParen) {
 				edits = slices.Clone(vars[parser.TokenText(source, tokens[arg])]) // `build(opts, env)`
-			} else if src, argEdits, mods, _, ok := readKeywordEdits(source, tokens, n, arg, ob.macroScope(fileAliases)); ok && src != "" {
+			} else if src, argEdits, mods, _, ok := readKeywordEdits(source, tokens, n, arg, ob.macroScope(macroAliases)); ok && src != "" {
 				edits = append(slices.Clone(vars[src]), argEdits...)
 				for _, m := range mods {
 					optUses = append(optUses, resolveAlias(m))
 				}
 			}
 			if len(edits) > 0 {
-				for c := range helperCalls {
-					if helperCalls[c].forwardOpts {
-						helperCalls[c].forwardEdits = append(slices.Clone(edits), helperCalls[c].forwardEdits...)
+				for c := range helper.transCalls {
+					if helper.transCalls[c].forwardOpts {
+						helper.transCalls[c].forwardEdits = append(slices.Clone(edits), helper.transCalls[c].forwardEdits...)
 					}
 				}
 				// The helper reads its options as the body passes them.
-				for b := range helperBindings {
-					if helperBindings[b].optKey != "" {
-						helperBindings[b].readEdits = append(slices.Clone(edits), helperBindings[b].readEdits...)
+				for _, imp := range helper.imports {
+					if b := imp.binding; b != nil && b.optKey != "" {
+						b.readEdits = append(slices.Clone(edits), b.readEdits...)
 					}
-					if helperBindings[b].forwardOpts {
-						helperBindings[b].forwardEdits = append(slices.Clone(edits), helperBindings[b].forwardEdits...)
+				}
+				for b := range helper.optBindings {
+					if helper.optBindings[b].optKey != "" {
+						helper.optBindings[b].readEdits = append(slices.Clone(edits), helper.optBindings[b].readEdits...)
+					}
+					if helper.optBindings[b].forwardOpts {
+						helper.optBindings[b].forwardEdits = append(slices.Clone(edits), helper.optBindings[b].forwardEdits...)
 					}
 				}
 			}
 		}
-		imported = append(imported, helperImported...)
-		derives = append(derives, helperDerives...)
-		for name, defs := range helperDefs {
+		for i := range helper.optBindings {
+			helper.optBindings[i].callsBefore += len(transCalls)
+		}
+		imported = appendHelperImports(imported, helper.imports, len(transCalls), len(optBindings))
+		aliasSteps = appendHelperAliases(aliasSteps, helper.aliasSteps, len(transCalls), len(optBindings))
+		derives = append(derives, helper.derives...)
+		for name, defs := range helper.inlineDefs {
 			inlineDefs[name] = append(inlineDefs[name], defs...)
 		}
-		transUses = append(transUses, helperTransUses...)
-		transCalls = append(transCalls, helperCalls...)
-		optBindings = append(optBindings, helperBindings...)
-		for short, full := range helperAliases {
+		transUses = append(transUses, helper.transUses...)
+		if len(branches) > 0 {
+			branchUses = append(branchUses, helper.transUses...)
+		} else {
+			branchUses = append(branchUses, helper.branchUses...)
+		}
+		transCalls = append(transCalls, helper.transCalls...)
+		optBindings = append(optBindings, helper.optBindings...)
+		for short, full := range helper.aliases {
 			if aliases == nil {
 				aliases = make(map[string]string)
 			}
 			aliases[short] = full
 		}
+		return true
 	}
 
-	// Walk tokens inside the __using__ body
+	type quoteFrame struct {
+		start        int
+		end          int
+		emitted      bool
+		allowUnquote bool
+	}
+	var quoteStack []quoteFrame
+
 	depth := 1
 	i := usingBodyStart
-	// branches holds the depth inside each open if/unless/case/cond/with
-	// block: what is inside one is injected only when the branch is taken,
-	// which depends on the caller's options.
-	var branches []int
-	// quotes holds the depth inside each open `quote do` block: a match there
-	// is code of the caller, not of the macro, so it does not bind the
-	// macro's variables (`opts = unquote(opts)` in a quote).
-	var quotes []int
-	// clauses counts the clause boundaries (else, ->, rescue, ...) of each
-	// open branch statement, parallel to branches; branchIDs names it.
 	var clauses, branchIDs []int
 	nextBranchID := 0
-	// callClause is the branch statement and clause of each use call made
-	// in a branch, by its index in transCalls.
 	callClause := make(map[int][2]int)
 	for i < usingBodyEnd && depth > 0 {
+		for len(quoteStack) > 0 && i >= quoteStack[len(quoteStack)-1].end {
+			quoteStack = quoteStack[:len(quoteStack)-1]
+		}
 		tok := tokens[i]
+		inEmittedQuote = false
+		quoteAllowUnquote := false
+		quoteLimit := usingBodyEnd
+		if len(quoteStack) > 0 {
+			top := quoteStack[len(quoteStack)-1]
+			quoteLimit = top.end
+			if top.emitted && i >= top.start {
+				inEmittedQuote = true
+				quoteAllowUnquote = top.allowUnquote
+			}
+		}
 		ob.boundary(i)
 		if len(branches) > 0 && depth == branches[len(branches)-1] && isClauseBoundary(source, tokens, i) {
 			clauses[len(clauses)-1]++
@@ -3364,9 +3070,6 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 				clauses = clauses[:len(clauses)-1]
 				branchIDs = branchIDs[:len(branchIDs)-1]
 			}
-			for len(quotes) > 0 && quotes[len(quotes)-1] > depth {
-				quotes = quotes[:len(quotes)-1]
-			}
 			i++
 		case parser.TokEOL, parser.TokComment, parser.TokString, parser.TokHeredoc,
 			parser.TokSigil, parser.TokAtom, parser.TokNumber, parser.TokCharLiteral,
@@ -3377,35 +3080,19 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			i = generatedModuleEnd(source, tokens[:usingBodyEnd], i)
 
 		case parser.TokImport:
-			i++
-			j := nextSig(i)
-			// import unquote(__MODULE__), or unquote(__MODULE__).Sub
-			if self, k, ok := unquotedSelfModule(source, tokens, j, definingModule); ok {
-				imported = append(imported, self)
-				i = k
+			if !inEmittedQuote {
+				_, i = ob.readImport(nil, i, 0, 0)
 				continue
 			}
-			// import unquote(var)
-			if j < n && tokens[j].Kind == parser.TokIdent && string(source[tokens[j].Start:tokens[j].End]) == "unquote" {
-				if j+2 < n && tokens[j+1].Kind == parser.TokOpenParen && tokens[j+2].Kind == parser.TokIdent {
-					varName := source[tokens[j+2].Start:tokens[j+2].End]
-					if b, ok := varToOpt[string(varName)]; ok {
-						optBindings = append(optBindings, optBinding{optKey: b.optKey, defaultMod: b.defaultMod, kind: "import", readEdits: b.readEdits})
-					}
-				}
-				i = skipToEndOfStatement(tokens, n, j)
-				continue
-			}
-			// import Module
-			modName, k := collectModuleName(j)
-			if modName != "" {
-				imported = append(imported, resolveAlias(modName))
-			}
-			i = k
+			imported, i = ob.readImport(imported, i, len(transCalls), len(optBindings))
 
 		case parser.TokUse:
+			if !inEmittedQuote {
+				i = skipToEndOfStatement(tokens, n, i+1)
+				continue
+			}
 			i++
-			j := useArgStart(tokens, n, i-1)
+			j := parser.DirectiveArgStart(tokens, n, i-1)
 			self, selfEnd, isSelf := unquotedSelfModule(source, tokens, j, definingModule)
 			// use unquote(var), or use unquote(<a read of an option>)
 			if !isSelf && j+1 < n && tokens[j].Kind == parser.TokIdent && string(source[tokens[j].Start:tokens[j].End]) == "unquote" && tokens[j+1].Kind == parser.TokOpenParen {
@@ -3413,9 +3100,10 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 					binding := optBinding{optKey: b.optKey, defaultMod: b.defaultMod, kind: "use", readEdits: b.readEdits}
 					if end := matchingBracket(tokens, n, j+1); end > 0 {
 						if c := nextSig(end + 1); c < n && tokens[c].Kind == parser.TokComma {
-							binding.forwardEdits, binding.forwardOpts, _ = forwardedOpts(source, tokens, n, c+1, vars, ob.quoteScope(fileAliases))
+							binding.forwardEdits, binding.forwardOpts, _ = forwardedOpts(source, tokens, n, c+1, vars, ob.quoteScope(macroAliases))
 						}
 					}
+					binding.callsBefore = len(transCalls)
 					optBindings = append(optBindings, binding)
 				}
 				i = skipToEndOfStatement(tokens, n, j)
@@ -3438,9 +3126,9 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 				call := UseCall{Module: resolved}
 				nk := nextSig(k)
 				if nk < n && tokens[nk].Kind == parser.TokComma {
-					call.Opts = useCallOpts(source, tokens, n, nk+1, ob.quoteScope(fileAliases))
+					call.Opts = useCallOpts(source, tokens, n, nk+1, ob.quoteScope(macroAliases))
 					call.Which, call.WhichKey = tokCollectDispatchAtom(source, tokens, n, nk+1)
-					call.forwardEdits, call.forwardOpts, call.callerWins = forwardedOpts(source, tokens, n, nk+1, vars, ob.quoteScope(fileAliases))
+					call.forwardEdits, call.forwardOpts, call.callerWins = forwardedOpts(source, tokens, n, nk+1, vars, ob.quoteScope(macroAliases))
 				}
 				if len(branches) > 0 {
 					callClause[len(transCalls)] = [2]int{branchIDs[len(branchIDs)-1], clauses[len(clauses)-1]}
@@ -3450,17 +3138,13 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			i = k
 
 		case parser.TokAlias:
-			i++
-			j := nextSig(i)
+			j := parser.DirectiveArgStart(tokens, n, i)
 			if self, k, ok := unquotedSelfModule(source, tokens, j, definingModule); ok {
-				if aliases == nil {
-					aliases = make(map[string]string)
-				}
 				if asName, nextPos, ok := parser.ScanKeywordOptionValue(source, tokens, n, k, "as"); ok {
-					aliases[asName] = self
+					recordAlias(asName, self)
 					k = nextPos
 				} else {
-					aliases[parser.AliasShortName(self)] = self
+					recordAlias(parser.AliasShortName(self), self)
 				}
 				i = k
 				continue
@@ -3474,46 +3158,33 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			if children, nextPos, ok := parser.ScanMultiAliasChildren(source, tokens, n, k, false); ok {
 				parent := resolveAlias(modName)
 				for _, childName := range children {
-					if aliases == nil {
-						aliases = make(map[string]string)
-					}
-					aliases[parser.AliasShortName(childName)] = parent + "." + childName
+					recordAlias(parser.AliasShortName(childName), parent+"."+childName)
 				}
 				i = nextPos
 				continue
 			}
 			// alias Module, as: Name
 			if asName, nextPos, ok := parser.ScanKeywordOptionValue(source, tokens, n, k, "as"); ok {
-				if aliases == nil {
-					aliases = make(map[string]string)
-				}
-				aliases[asName] = resolveAlias(modName)
-				i = nextPos - 1
+				recordAlias(asName, resolveAlias(modName))
+				i = nextPos
 				continue
 			}
 			// Simple alias
 			resolved := resolveAlias(modName)
-			if aliases == nil {
-				aliases = make(map[string]string)
-			}
-			aliases[parser.AliasShortName(resolved)] = resolved
+			recordAlias(parser.AliasShortName(resolved), resolved)
 			i = k
 
 		case parser.TokRequire:
 			// require Module, as: Name — injects an alias just like `alias`.
-			i++
-			j := nextSig(i)
+			j := parser.DirectiveArgStart(tokens, n, i)
 			modName, k := collectModuleName(j)
 			if modName == "" {
 				i = k
 				continue
 			}
 			if asName, nextPos, ok := parser.ScanKeywordOptionValue(source, tokens, n, k, "as"); ok {
-				if aliases == nil {
-					aliases = make(map[string]string)
-				}
-				aliases[asName] = resolveAlias(modName)
-				i = nextPos - 1
+				recordAlias(asName, resolveAlias(modName))
+				i = nextPos
 				continue
 			}
 			i = k
@@ -3523,7 +3194,11 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			kind := string(source[tok.Start:tok.End])
 			defLine := tok.Line
 			funcName, j, ok := parser.StaticDeclarationName(source, tokens, n, i)
-			if !ok {
+			if !ok || !inEmittedQuote {
+				if ok {
+					j++
+					_, _, _, j = parser.CollectDeclarationParams(source, tokens, n, j)
+				}
 				headEnd := parser.ScanFunctionHeadEnd(source, tokens, j)
 				_, i = parser.ScanDeclarationBody(source, tokens, headEnd)
 				continue
@@ -3552,11 +3227,13 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			continue
 
 		case parser.TokDefstruct, parser.TokDefexception:
-			addStructInlineDefs(inlineDefs, tok, source)
+			if inEmittedQuote {
+				addStructInlineDefs(inlineDefs, tok, source)
+			}
 			i++
 
 		case parser.TokAttr:
-			if tok.End-tok.Start == 7 && string(source[tok.Start:tok.End]) == "@derive" {
+			if inEmittedQuote && tok.End-tok.Start == 7 && string(source[tok.Start:tok.End]) == "@derive" {
 				for _, p := range parser.DeriveProtocols(source, tokens, n, i+1) {
 					derive := resolveAlias(p)
 					if len(branches) > 0 || inBranchStatement(source, tokens, i) {
@@ -3606,32 +3283,45 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 					branchIDs = append(branchIDs, nextBranchID)
 				}
 			case "quote":
-				if do := parser.ScanQuoteHead(source, tokens[:usingBodyEnd], i+1); do >= 0 && tokens[do].Kind == parser.TokDo {
-					quotes = append(quotes, depth+1)
+				if !parser.FollowsDot(tokens, i) {
+					if qs, qe, qAllow := parser.ScanQuoteBodyWithOptions(source, tokens[:quoteLimit], i+1); qs < qe {
+						if inEmittedQuote || (len(quoteStack) > 0 && quoteStack[len(quoteStack)-1].emitted) {
+							// A nested quote inside an emitted quote produces AST, not consumer directives.
+							i = qe
+							continue
+						}
+						sawQuote = true
+						quoteStack = append(quoteStack, quoteFrame{start: qs, end: qe, emitted: true, allowUnquote: qAllow})
+					}
+				}
+			case "unquote", "unquote_splicing":
+				if inEmittedQuote && quoteAllowUnquote && !parser.FollowsDot(tokens, i) && i+1 < quoteLimit && tokens[i+1].Kind == parser.TokOpenParen {
+					uqEnd := quoteLimit
+					if close := matchingBracket(tokens, quoteLimit, i+1); close >= 0 {
+						uqEnd = close + 1
+					}
+					if identName == "unquote" {
+						helper := nextSig(i + 2)
+						if helper < uqEnd && tokens[helper].Kind == parser.TokIdent && !parser.FollowsDot(tokens, helper) {
+							afterHelper := nextSig(helper + 1)
+							if afterHelper < uqEnd && tokens[afterHelper].Kind == parser.TokOpenParen {
+								if mergeHelperQuote(string(source[tokens[helper].Start:tokens[helper].End]), afterHelper) {
+									i = uqEnd
+									continue
+								}
+							}
+						}
+					}
+					quoteStack = append(quoteStack, quoteFrame{start: i + 1, end: uqEnd, emitted: false})
 				}
 			}
 			isStmtStart := i == usingBodyStart || tokens[i-1].Kind == parser.TokEOL || tokens[i-1].Kind == parser.TokComment
 			j := nextSig(i + 1)
 
-			// Phoenix-style __using__ bodies commonly inject a helper's quote with
-			// `unquote(prelude(opts))`. Follow that helper just as helper quote
-			// parsing follows nested unquotes.
-			if identName == "unquote" && j < n && tokens[j].Kind == parser.TokOpenParen {
-				helper := nextSig(j + 1)
-				if helper < n && tokens[helper].Kind == parser.TokIdent {
-					afterHelper := nextSig(helper + 1)
-					if afterHelper < n && tokens[afterHelper].Kind == parser.TokOpenParen {
-						mergeHelperQuote(string(source[tokens[helper].Start:tokens[helper].End]), afterHelper)
-						i = skipToEndOfStatement(tokens, n, i)
-						continue
-					}
-				}
-			}
-
 			// var = <an edit of the options, a read of one option, a module,
 			// or a value that Dexter cannot read>.
-			if isStmtStart && len(quotes) == 0 {
-				if end, mods, handled := ob.assignment(i, fileAliases); handled {
+			if isStmtStart && !inEmittedQuote {
+				if end, mods, handled := ob.assignment(i, macroAliases); handled {
 					for _, m := range mods {
 						optUses = append(optUses, resolveAlias(m))
 					}
@@ -3641,18 +3331,19 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 			}
 			// Check for bare function call that delegates to a helper:
 			// helper_name(opts) where helper_name is a def/defp in the same file.
-			// Only at statement start to avoid matching function calls inside expressions.
-			if isStmtStart && j < n && tokens[j].Kind == parser.TokOpenParen && !parser.IsElixirKeyword(identName) {
-				mergeHelperQuote(identName, j)
-				i = skipToEndOfStatement(tokens, n, i)
-				continue
+			// Only at statement start outside quote to avoid matching caller calls.
+			if isStmtStart && !inEmittedQuote && j < n && tokens[j].Kind == parser.TokOpenParen && !parser.IsElixirKeyword(identName) {
+				if mergeHelperQuote(identName, j) {
+					i = skipToEndOfStatement(tokens, n, i)
+					continue
+				}
 			}
 			i++
 
 		case parser.TokOpenBrace:
 			// {mod, opts} = Keyword.pop(opts, :key, Default), and
 			// {:ok, mod} = Keyword.fetch(opts, :key)
-			if len(quotes) == 0 {
+			if !inEmittedQuote {
 				if end, handled := ob.tupleAssignment(i); handled {
 					i = end
 					continue
@@ -3665,7 +3356,18 @@ func (hs *helperSource) parseUsingBodyClause(atomClause bool, bothKinds *bool) (
 		}
 	}
 	unknownWhenClausesDiffer(transCalls, callClause)
-	return
+	return usingBody{
+		imports:     imported,
+		inlineDefs:  inlineDefs,
+		transUses:   transUses,
+		optUses:     optUses,
+		transCalls:  transCalls,
+		optBindings: optBindings,
+		aliases:     aliases,
+		aliasSteps:  aliasSteps,
+		derives:     derives,
+		branchUses:  branchUses,
+	}, sawQuote
 }
 
 // isClauseBoundary reports whether token i starts another clause of a
@@ -3793,97 +3495,59 @@ func FindModuleAttributeDefinition(text string, attrName string) (int, bool) {
 	return FindModuleAttributeDefinitionTokenized(text, attrName)
 }
 
+// walkBareCalls visits local calls and captures in the given token range.
+// References filter by name before testing call syntax. Outgoing calls pass
+// an empty name and a single declaration, including defaults and guards.
+// Interpolations have their own file-wide stream, ordered by byte offset.
+func walkBareCalls(source []byte, tokens, interp []parser.Token, spans []parser.Span, name string, needArity bool, visit func(parser.Token, int)) {
+	if len(tokens) == 0 {
+		return
+	}
+	arities := parser.InterpArities{Source: source, Spans: spans}
+	j := 0
+	if len(interp) > 0 && tokens[0].Start > 0 {
+		j = sort.Search(len(interp), func(i int) bool { return interp[i].Start >= tokens[0].Start })
+	}
+	visitInterpBefore := func(end int) {
+		for j < len(interp) && interp[j].Start < end {
+			t := interp[j]
+			if t.Kind == parser.TokIdent && (name == "" || parser.TokenText(source, t) == name) &&
+				!parser.FollowsDotAt(source, interp, j) {
+				if arity := arities.Arity(t); arity >= 0 {
+					visit(t, arity)
+				}
+			}
+			j++
+		}
+	}
+	// Matching a name needs no depth tracking. Merge the interpolation
+	// stream only at calls, keeping both streams in source order.
+	w := parser.NewTokenWalker(source, tokens)
+	for w.NextIdentifier(name) {
+		if arity, call := parser.BareCall(source, tokens, w.Pos(), needArity); call {
+			if j < len(interp) {
+				visitInterpBefore(w.Current().Start)
+			}
+			visit(w.Current(), arity)
+		}
+		w.Advance()
+	}
+	if j < len(interp) {
+		visitInterpBefore(tokens[len(tokens)-1].End)
+	}
+}
+
 // findBareCallLines returns the 1-based lines of the unqualified calls to
 // functionName in the tokens of source: functionName(...), functionName arg,
 // |> functionName, and &functionName/1. Definition lines are excluded.
-func findBareCallLines(source []byte, tokens, interp []parser.Token, functionName string) []int {
-	n := len(tokens)
-
-	seenLines := make(map[int]bool)
-
-	for i := 0; i < n; i++ {
-		tok := tokens[i]
-
-		if tok.Kind != parser.TokIdent {
-			continue
-		}
-		if parser.TokenText(source, tok) != functionName {
-			continue
-		}
-		// The name of a def, @spec, or @callback head is not a call. A call
-		// on the same line is: `def f(x), do: f(x, [])` calls f/2.
-		if i > 0 && isHeadKeyword(tokens[i-1].Kind) {
-			continue
-		}
-
-		// Check this is a bare call (not preceded by dot)
-		if parser.FollowsDot(tokens, i) {
-			continue
-		}
-
-		// Check it's followed by ( or preceded by |>
-		isCall := false
-		j := tokNextSig(tokens, n, i+1)
-		if j < n && tokens[j].Kind == parser.TokOpenParen {
-			isCall = true
-		}
-		// A capture without a module: &functionName/arity
-		if !isCall && i > 0 && tokens[i-1].Kind == parser.TokOther && parser.TokenText(source, tokens[i-1]) == "&" {
-			isCall = true
-		}
-		// A call without parentheses: functionName arg, ...
-		if !isCall && parser.NoParenArgCount(source, tokens, i) >= 0 {
-			isCall = true
-		}
-		// A call whose only argument is a do block: `functionName do ... end`
-		// (not `if name do`, where the do is if's).
-		if !isCall && j < n && tokens[j].Kind == parser.TokDo && parser.CallArity(source, tokens, i) >= 1 {
-			isCall = true
-		}
-		// Check for pipe call: |> functionName
-		if !isCall && i > 0 {
-			// Look back for |> (may have EOL/comments between)
-			for k := i - 1; k >= 0; k-- {
-				if tokens[k].Kind == parser.TokPipe {
-					isCall = true
-					break
-				}
-				if tokens[k].Kind != parser.TokEOL && tokens[k].Kind != parser.TokComment {
-					break
-				}
-			}
-		}
-
-		if isCall && !seenLines[tok.Line] {
-			seenLines[tok.Line] = true
-		}
-	}
-
-	// Calls inside #{} interpolations. The interpolation stream holds no
-	// parentheses, so a call is an identifier followed by '(' in the source;
-	// without one it can be a variable of the same name, and it stays.
-	for i, tok := range interp {
-		if tok.Kind != parser.TokIdent || parser.TokenText(source, tok) != functionName {
-			continue
-		}
-		if i > 0 && interp[i-1].Kind == parser.TokDot && interp[i-1].End == tok.Start {
-			continue
-		}
-		j := tok.End
-		for j < len(source) && (source[j] == ' ' || source[j] == '\t') {
-			j++
-		}
-		if j < len(source) && source[j] == '(' {
-			seenLines[tok.Line] = true
-		}
-	}
-
+func findBareCallLines(source []byte, tokens, interp []parser.Token, spans []parser.Span, functionName string) []int {
+	// Both streams are visited in source order.
 	var lineNums []int
-	for line := range seenLines {
-		lineNums = append(lineNums, line)
-	}
-	// Sort for deterministic output
-	slices.Sort(lineNums)
+	walkBareCalls(source, tokens, interp, spans, functionName, false, func(tok parser.Token, _ int) {
+		if len(lineNums) == 0 || lineNums[len(lineNums)-1] != tok.Line {
+			lineNums = append(lineNums, tok.Line)
+		}
+	})
 	return lineNums
 }
 
@@ -3893,19 +3557,59 @@ func findBareCallLines(source []byte, tokens, interp []parser.Token, functionNam
 // Handles both parenthesized calls like `Enum.map(list, fun)` and paren-less
 // calls like `IO.puts "hello"` or `import MyApp.Repo`.
 func CallContextAtCursor(tokens []parser.Token, source []byte, lineStarts []int, lineNum, col int) (funcExpr string, argIndex int, ok bool) {
+	funcExpr, argIndex, _, ok = callContextAtCursor(tokens, source, lineStarts, lineNum, col)
+	return
+}
+
+// callContext resolves the enclosing call at (lineNum, col), including inside
+// a #{} string or heredoc interpolation, returning the callee token in file
+// coordinates and its call arity.
+func (tf *TokenizedFile) callContext(lineNum, col int) (funcExpr string, argIndex int, callee parser.Token, arity int, ok bool) {
+	offset := parser.LineColToOffset(tf.lineStarts, lineNum, col)
+	if offset < 0 {
+		return "", 0, parser.Token{}, -1, false
+	}
+	for i := sort.Search(len(tf.interpSpans), func(i int) bool { return tf.interpSpans[i].End >= offset }); i < len(tf.interpSpans); i++ {
+		sp := tf.interpSpans[i]
+		if sp.Start <= offset && offset <= sp.End {
+			frag := tf.source[sp.Start:sp.End]
+			fragToks := parser.Tokenize(frag)
+			if expr, argIdx, idx, found := callContextAtOffset(fragToks, frag, offset-sp.Start); found {
+				tok := fragToks[idx]
+				tok.Start += sp.Start
+				tok.End += sp.Start
+				tok.Line = sort.SearchInts(tf.lineStarts, tok.Start+1)
+				return expr, argIdx, tok, parser.CallArity(frag, fragToks, idx), true
+			}
+			break
+		}
+	}
+	expr, argIdx, idx, found := callContextAtOffset(tf.tokens, tf.source, offset)
+	if !found {
+		return "", 0, parser.Token{}, -1, false
+	}
+	return expr, argIdx, tf.tokens[idx], parser.CallArity(tf.source, tf.tokens, idx), true
+}
+
+// Keep the callee token. A cursor in an argument can be in a different
+// lexical scope, especially for the right hand side of a pipe.
+func callContextAtCursor(tokens []parser.Token, source []byte, lineStarts []int, lineNum, col int) (funcExpr string, argIndex, callee int, ok bool) {
 	offset := parser.LineColToOffset(lineStarts, lineNum, col)
 	if offset < 0 {
-		return "", 0, false
+		return "", 0, -1, false
 	}
+	return callContextAtOffset(tokens, source, offset)
+}
 
+func callContextAtOffset(tokens []parser.Token, source []byte, offset int) (funcExpr string, argIndex, callee int, ok bool) {
 	startIdx := tokenAtOrBeforeOffset(tokens, offset)
 	if startIdx < 0 {
-		return "", 0, false
+		return "", 0, -1, false
 	}
 
 	// If cursor is inside a comment, bail out (strings may be arguments)
 	if tokens[startIdx].Kind == parser.TokComment {
-		return "", 0, false
+		return "", 0, -1, false
 	}
 
 	// If cursor is exactly on a closing delimiter, step back one token so the
@@ -3919,8 +3623,8 @@ func CallContextAtCursor(tokens []parser.Token, source []byte, lineStarts []int,
 	}
 
 	// Try parenthesized call first
-	if expr, argIdx, found := callContextParen(tokens, source, scanIdx); found {
-		return expr, argIdx, true
+	if expr, argIdx, idx, found := callContextParen(tokens, source, scanIdx); found {
+		return expr, argIdx, idx, true
 	}
 
 	// Try paren-less call: scan backward on the same line for
@@ -3947,26 +3651,17 @@ func tokenAtOrBeforeOffset(tokens []parser.Token, offset int) int {
 // collectDotChain walks backward from tokens[j] collecting a dotted identifier
 // chain (e.g. Module.SubModule.func). Returns the expression string or "".
 func collectDotChain(tokens []parser.Token, source []byte, j int) string {
-	var parts []string
-	for j >= 0 {
-		t := tokens[j]
-		if isCallableToken(t.Kind) {
-			parts = append(parts, parser.TokenText(source, t))
-			if j-1 >= 0 && tokens[j-1].Kind == parser.TokDot {
-				j -= 2
-				continue
-			}
-			break
-		}
-		break
-	}
-	if len(parts) == 0 {
+	if j < 0 || !isCallableToken(tokens[j].Kind) {
 		return ""
 	}
-	for l, r := 0, len(parts)-1; l < r; l, r = l+1, r-1 {
-		parts[l], parts[r] = parts[r], parts[l]
+	name := parser.TokenText(source, tokens[j])
+	if q, qualified := splitCallQualifier(source, tokens, j); qualified {
+		if q == "" {
+			return ""
+		}
+		return q + "." + name
 	}
-	return strings.Join(parts, ".")
+	return name
 }
 
 // callContextParen scans backward from startIdx looking for an unmatched open
@@ -3975,7 +3670,7 @@ func collectDotChain(tokens []parser.Token, source []byte, j int) string {
 // All bracket types (paren, bracket, brace) are tracked in a unified depth
 // counter so that commas inside nested containers are not counted toward the
 // outer call's argument index.
-func callContextParen(tokens []parser.Token, source []byte, startIdx int) (string, int, bool) {
+func callContextParen(tokens []parser.Token, source []byte, startIdx int) (string, int, int, bool) {
 	depth := 0
 	commas := 0
 
@@ -4005,9 +3700,9 @@ func callContextParen(tokens []parser.Token, source []byte, startIdx int) (strin
 				}
 				expr := collectDotChain(tokens, source, j)
 				if expr == "" || parser.IsElixirKeyword(expr) {
-					return "", 0, false
+					return "", 0, -1, false
 				}
-				return expr, commas, true
+				return expr, commas, j, true
 			}
 		case parser.TokComma:
 			if depth == 0 {
@@ -4015,7 +3710,7 @@ func callContextParen(tokens []parser.Token, source []byte, startIdx int) (strin
 			}
 		}
 	}
-	return "", 0, false
+	return "", 0, -1, false
 }
 
 // isCallableToken returns true if the token kind can be the name of a
@@ -4052,7 +3747,7 @@ func isArgStartToken(kind parser.TokenKind) bool {
 //
 // Follows Elixir's own approach (Code.Fragment): if the preceding token is an
 // identifier separated by whitespace from the next token, it's a no-paren call.
-func callContextNoParen(tokens []parser.Token, source []byte, startIdx int) (string, int, bool) {
+func callContextNoParen(tokens []parser.Token, source []byte, startIdx int) (string, int, int, bool) {
 	depth := 0
 	commas := 0
 
@@ -4066,7 +3761,7 @@ func callContextNoParen(tokens []parser.Token, source []byte, startIdx int) (str
 			if depth > 0 {
 				depth--
 			} else {
-				return "", 0, false
+				return "", 0, -1, false
 			}
 		case parser.TokOpenBracket, parser.TokOpenBrace, parser.TokOpenAngle:
 			if depth > 0 {
@@ -4091,15 +3786,15 @@ func callContextNoParen(tokens []parser.Token, source []byte, startIdx int) (str
 					if next.Start > tok.End && isArgStartToken(next.Kind) {
 						expr := collectDotChain(tokens, source, i)
 						if expr == "" || parser.IsElixirKeyword(expr) {
-							return "", 0, false
+							return "", 0, -1, false
 						}
-						return expr, commas, true
+						return expr, commas, i, true
 					}
 				}
 			}
 		}
 	}
-	return "", 0, false
+	return "", 0, -1, false
 }
 
 // CallContextAtCursor is the TokenizedFile method version.

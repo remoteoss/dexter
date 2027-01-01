@@ -658,8 +658,16 @@ func scanInterpolation(source []byte, i, line int, lineStarts *[]int, interp *in
 		isDot := c == '.'
 		switch {
 		case c == '.':
-			// A dot joins the segments of Mod.Sub.fun. Two dots in a row are a
-			// range operator; harmless, nothing reads a lone dot.
+			if i+1 < len(source) && source[i+1] == '.' {
+				// `..` (range) and `...` (ellipsis) are operators, not
+				// qualification dots (`1..limit()` calls a bare `limit/0`).
+				i += 2
+				if i < len(source) && source[i] == '.' {
+					i++
+				}
+				isDot = false
+				break
+			}
 			interp.toks = append(interp.toks, Token{Kind: TokDot, Start: i, End: i + 1, Line: line})
 			i++
 		case c == '@':

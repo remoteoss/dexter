@@ -1731,3 +1731,26 @@ end`)
 		t.Error("expected the use after the with (line 6)")
 	}
 }
+
+func TestFindVariableOccurrences_PipeTarget(t *testing.T) {
+	const code = `defmodule MyApp.Worker do
+  def run(decorate, x) do
+    x |> decorate |> ((decorate)) |> combine(decorate)
+  end
+end`
+	src := []byte(code)
+	root, cleanup := parseElixir(src)
+	defer cleanup()
+	line := strings.Split(code, "\n")[2]
+	for _, at := range []int{strings.Index(line, "decorate"), strings.Index(line, "((decorate") + 2} {
+		for i := at; i < at+len("decorate"); i++ {
+			if got := FindVariableOccurrencesWithTree(root, src, 2, uint(i)); len(got) > 0 {
+				t.Errorf("pipe target at column %d: %v", i, got)
+				break
+			}
+		}
+	}
+	if got := FindVariableOccurrencesWithTree(root, src, 2, uint(strings.LastIndex(line, "decorate"))); len(got) != 2 {
+		t.Errorf("want only the parameter and argument, got %v", got)
+	}
+}

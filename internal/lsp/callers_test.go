@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -365,6 +366,107 @@ end
 	}
 }
 
+func checkIncomingCallSites(t *testing.T, s *Server, item protocol.CallHierarchyItem, want ...string) {
+	t.Helper()
+	in, err := s.IncomingCalls(context.Background(), &protocol.CallHierarchyIncomingCallsParams{Item: item})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, c := range in {
+		for _, r := range c.FromRanges {
+			got = append(got, c.From.Name+"@"+filepath.Base(c.From.URI.Filename())+":"+strconv.Itoa(int(r.Start.Line)+1))
+		}
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("incoming to %v = %v, want %v", item.Data, got, want)
+	}
+}
+
+func TestCallHierarchySharedQuotedAndDirect(t *testing.T) {
+	base := bbFile{"lib/base.ex", `defmodule SharedLib.Base do
+  def tag(x), do: {:export, x}
+  defmacro __using__(_) do
+    quote do
+      def tag(x, mode \\ :ok), do: {mode, x}
+    end
+  end
+end
+`}
+	worker := bbFile{"lib/worker.ex", `defmodule MyApp.Worker do
+  use SharedLib.Base
+  def tag(x, y, z), do: {x, y, z}
+  def local(), do: tag(1); def exported(), do: SharedLib.Base.tag(2)
+end
+`}
+	caller := bbFile{"lib/caller.ex", `defmodule MyApp.Caller do
+  alias MyApp.Worker
+  def one(), do: Worker.tag(1); def two(), do: Worker.tag(2, :custom); def direct(), do: Worker.tag(1, 2, 3); def exported(), do: SharedLib.Base.tag(4)
+end
+`}
+	s, cleanup := bbServer(t, base, worker, caller)
+	defer cleanup()
+	for _, tc := range []struct {
+		fn, file, quoted string
+		line, arity      int
+	}{
+		{"one", "base.ex", "SharedLib.Base", 5, 1},
+		{"two", "base.ex", "SharedLib.Base", 5, 2},
+		{"direct", "worker.ex", "", 3, 3},
+	} {
+		out, err := s.CalleesOf("MyApp.Caller", tc.fn)
+		if err != nil || len(out) != 1 || out[0].Module != "MyApp.Worker" || out[0].Function != "tag" ||
+			out[0].Arity != tc.arity || filepath.Base(out[0].FilePath) != tc.file || out[0].Line != tc.line ||
+			out[0].quotedBy != tc.quoted || !slices.Equal(out[0].Calls, []int{3}) {
+			t.Errorf("%s outgoing = %+v, %v, want Worker.tag/%d at %s:%d", tc.fn, out, err, tc.arity, tc.file, tc.line)
+		}
+	}
+	checkIncomingCallSites(t, s, protocol.CallHierarchyItem{
+		URI: protocol.DocumentURI(bbOpen(t, s, base)), Range: lineRange(4),
+		Data: map[string]string{"module": "SharedLib.Base", "function": "tag", "arity": "1", "quoted": "true"},
+	}, "MyApp.Caller.one/0@caller.ex:3", "MyApp.Caller.two/0@caller.ex:3", "MyApp.Worker.local/0@worker.ex:4")
+	checkIncomingCallSites(t, s, protocol.CallHierarchyItem{
+		Data: map[string]string{"module": "SharedLib.Base", "function": "tag", "arity": "1"},
+	}, "MyApp.Caller.exported/0@caller.ex:3", "MyApp.Worker.exported/0@worker.ex:4")
+}
+
+func TestCallHierarchySharedRenamedDelegate(t *testing.T) {
+	f := bbFile{"lib/all.ex", `defmodule SharedLib.Impl do
+  def target(x), do: x
+  def target(x, opts), do: {x, opts}
+end
+defmodule SharedLib.Facade do
+  defdelegate run(x, opts \\ []), to: SharedLib.Impl, as: :target
+  def run(x, y, z), do: {x, y, z}
+  defdelegate fetch(x), to: SharedLib.Impl, as: :target; defdelegate take(x), to: SharedLib.Impl, as: :target; def local(), do: fetch(3)
+end
+defmodule MyApp.Caller do
+  import SharedLib.Facade, only: [run: 1]
+  alias SharedLib.Facade, as: API
+  def first(), do: run(1); def second(), do: API.run(2, []); def third(), do: API.run(1, 2, 3)
+  def other(), do: SharedLib.Impl.target(4); def again(), do: API.take(4)
+end
+`}
+	s, cleanup := bbServer(t, f)
+	defer cleanup()
+	checkIncomingCallSites(t, s, protocol.CallHierarchyItem{
+		Data: map[string]string{"module": "SharedLib.Impl", "function": "target", "arity": "2"},
+	}, "SharedLib.Facade.run/2@all.ex:6", "MyApp.Caller.first/0@all.ex:13", "MyApp.Caller.second/0@all.ex:13")
+	checkIncomingCallSites(t, s, protocol.CallHierarchyItem{
+		Data: map[string]string{"module": "SharedLib.Impl", "function": "target", "arity": "1"},
+	}, "SharedLib.Facade.fetch/1@all.ex:8", "SharedLib.Facade.take/1@all.ex:8", "SharedLib.Facade.local/0@all.ex:8",
+		"MyApp.Caller.other/0@all.ex:14", "MyApp.Caller.again/0@all.ex:14")
+	for fn, arity := range map[string]int{"first": 1, "second": 2} {
+		out, err := s.CalleesOf("MyApp.Caller", fn)
+		if err != nil || len(out) != 1 || out[0].Module != "SharedLib.Facade" || out[0].Function != "run" ||
+			out[0].Arity != arity || out[0].Line != 6 || !slices.Equal(out[0].Calls, []int{13}) {
+			t.Errorf("%s outgoing = %+v, %v, want Facade.run/%d at line 6", fn, out, err, arity)
+		}
+	}
+}
+
 func TestInlineCallerSpanBeforeCapture(t *testing.T) {
 	spans := scanCallerSpans([]byte("defmodule MyApp.Worker do\n  def run(), do: :ok\n  &MyApp.Other.work/1\nend"))
 	if len(spans.defs) != 1 || spans.defs[0].end != 2 {
@@ -430,4 +532,206 @@ end`)
 	}) {
 		t.Errorf("incoming = %v, %v", got, err)
 	}
+}
+
+func TestCallHierarchyLocalGuards(t *testing.T) {
+	s, cleanup := setupTestServer(t)
+	defer cleanup()
+	const src = `defmodule MyApp.Worker do
+  defguardp valid(x) when is_integer(x)
+  defguard positive(x) when valid(x) and x > 0
+
+  def process(x)
+      when valid(x) and x < 0 do
+    normalize(x)
+  end
+  def process(x) when valid(x) and positive(x), do: x
+
+  defp normalize(x), do: -x
+end
+
+defmodule SharedLib.Worker do
+  defguardp valid(x) when is_atom(x)
+  def process(x) when valid(x), do: x
+end
+`
+	checkNavigation(t, src, "valid", []int{2, 3, 6, 9})
+	checkNavigation(t, src, "normalize", []int{11, 7})
+	indexFile(t, s.store, s.projectRoot, "lib/worker.ex", src)
+	doc := pathToURI(filepath.Join(s.projectRoot, "lib/worker.ex"))
+	s.docs.Set(string(doc), src)
+	l, c := position(t, src, "when valid(x) and x < 0", "valid")
+	items, err := s.PrepareCallHierarchy(t.Context(), &protocol.CallHierarchyPrepareParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: doc},
+			Position:     protocol.Position{Line: l, Character: c},
+		},
+	})
+	if err != nil || len(items) != 1 || items[0].Name != "MyApp.Worker.valid/1" {
+		t.Fatalf("private guard hierarchy = %v, %v", items, err)
+	}
+	in, err := s.IncomingCalls(context.Background(), &protocol.CallHierarchyIncomingCallsParams{Item: items[0]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	callers := map[string][]int{}
+	for _, c := range in {
+		for _, r := range c.FromRanges {
+			callers[c.From.Name] = append(callers[c.From.Name], int(r.Start.Line)+1)
+		}
+	}
+	expected := map[string][]int{"MyApp.Worker.positive/1": {3}, "MyApp.Worker.process/1": {6, 9}}
+	if !maps.EqualFunc(callers, expected, slices.Equal[[]int]) {
+		t.Errorf("valid incoming = %v, want %v", callers, expected)
+	}
+	for name, want := range map[string]map[string][]int{
+		"process":  {"valid": {6, 9}, "normalize": {7}, "positive": {9}},
+		"positive": {"valid": {3}},
+	} {
+		out, err := s.OutgoingCalls(context.Background(), &protocol.CallHierarchyOutgoingCallsParams{
+			Item: protocol.CallHierarchyItem{Data: map[string]string{"module": "MyApp.Worker", "function": name}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string][]int{}
+		for _, call := range out {
+			fn := strings.TrimPrefix(call.To.Name, "MyApp.Worker.")
+			for _, r := range call.FromRanges {
+				got[fn] = append(got[fn], int(r.Start.Line)+1)
+			}
+		}
+		if !maps.EqualFunc(got, want, slices.Equal[[]int]) {
+			t.Errorf("%s outgoing = %v, want %v", name, got, want)
+		}
+	}
+}
+
+func TestCallHierarchyLocalSites(t *testing.T) {
+	const src = `defmodule SharedLib.Worker do
+  def format(x), do: x
+end
+
+defmodule MyApp.Worker do
+  defp format(x), do: x
+  def defaulted(x \\ format(1)), do: x
+  def interpolated(x), do: "#{format(x)}"
+  def inline(x), do: format x
+  def assigned(x) do
+    y = format x
+    y
+  end
+  def captured(), do: &format/1
+  def piped(x), do: x |> format
+  def block(x) do
+    format x
+  end
+  def mixed(x) do
+    text = "#{format(x)}"
+    {text, format(x)}
+  end
+  def unrelated(format), do: {format, SharedLib.Worker.format(format)}
+  def in_pipe(x), do: "#{x |> format}"
+  def in_call(x), do: "#{format x}"
+  def in_capture(), do: "#{inspect(&format/1)}"
+  def wrapped_capture(), do: &(format/1)
+  def wrapped_pipe(x), do: x |> (format)
+  def wrapped_call(x), do: x |> (format())
+  def mapped(xs), do: Enum.map(xs, &format(&1))
+  def matched(x) do
+    with {:ok, value} <- format(x), do: value
+  end
+  def binary(x), do: <<format(x)::8>>
+  def nested(x), do: fn -> format(x) end
+  def template(x), do: ~s[value=#{format(x)}]
+  def isolated(x), do: """
+  #{format(x)}
+  """
+  def conditional(x) do
+    case x do
+      {:ok, v} -> format(v)
+      _ -> :error
+    end
+  end
+  def negative(), do: format -1
+  def positive(), do: format +1
+  def deep_pipe(x), do: x |> ((format))
+  def deep_capture(), do: &((format/1))
+  def multiline_capture(), do: &(
+    format/1
+  )
+end`
+	const mod = "MyApp.Worker"
+	want := map[string][]int{
+		"defaulted/1": {7}, "interpolated/1": {8}, "inline/1": {9},
+		"assigned/1": {11}, "captured/0": {14}, "piped/1": {15},
+		"block/1": {17}, "mixed/1": {20, 21},
+		"in_pipe/1": {24}, "in_call/1": {25}, "in_capture/0": {26},
+		"wrapped_capture/0": {27}, "wrapped_pipe/1": {28}, "wrapped_call/1": {29},
+		"mapped/1": {30}, "matched/1": {32}, "binary/1": {34}, "nested/1": {35},
+		"template/1": {36}, "isolated/1": {38}, "conditional/1": {42},
+		"negative/0": {46}, "positive/0": {47}, "deep_pipe/1": {48}, "deep_capture/0": {49}, "multiline_capture/0": {51},
+	}
+	s, cleanup := setupTestServer(t)
+	defer cleanup()
+	indexFile(t, s.store, s.projectRoot, "lib/worker.ex", src)
+	item := func(fn string) protocol.CallHierarchyItem {
+		return protocol.CallHierarchyItem{Data: map[string]string{"module": mod, "function": fn}}
+	}
+	ctx := context.Background()
+	in, err := s.IncomingCalls(ctx, &protocol.CallHierarchyIncomingCallsParams{Item: item("format")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][]int{}
+	for _, c := range in {
+		name := strings.TrimPrefix(c.From.Name, mod+".")
+		for _, r := range c.FromRanges {
+			got[name] = append(got[name], int(r.Start.Line)+1)
+		}
+	}
+	if !maps.EqualFunc(got, want, slices.Equal[[]int]) {
+		t.Errorf("incoming = %v, want %v", got, want)
+	}
+	for caller, lines := range want {
+		fn, _, _ := strings.Cut(caller, "/")
+		out, err := s.OutgoingCalls(ctx, &protocol.CallHierarchyOutgoingCallsParams{Item: item(fn)})
+		if err != nil || len(out) != 1 || out[0].To.Name != mod+".format" {
+			t.Errorf("%s outgoing = %+v, %v", fn, out, err)
+			continue
+		}
+		var actual []int
+		for _, r := range out[0].FromRanges {
+			actual = append(actual, int(r.Start.Line)+1)
+		}
+		if !slices.Equal(actual, lines) {
+			t.Errorf("%s outgoing lines = %v, want %v", fn, actual, lines)
+		}
+	}
+	out, err := s.CalleesOf(mod, "unrelated")
+	if err != nil || len(out) != 1 || out[0].Module != "SharedLib.Worker" || out[0].Function != "format" {
+		t.Errorf("unrelated outgoing = %+v, %v", out, err)
+	}
+	lines := []int{6}
+	for _, sites := range want {
+		lines = append(lines, sites...)
+	}
+	slices.Sort(lines)
+	renamed := checkNavigation(t, src, "format", lines)
+	t.Run("Elixir", func(t *testing.T) {
+		const assertions = `
+1 = MyApp.Worker.wrapped_capture().(1)
+2 = MyApp.Worker.wrapped_pipe(2)
+3 = MyApp.Worker.deep_capture().(3)
+3 = MyApp.Worker.multiline_capture().(3)
+4 = MyApp.Worker.deep_pipe(4)
+-1 = MyApp.Worker.negative()
+1 = MyApp.Worker.positive()
+"5" = MyApp.Worker.in_pipe(5)
+"6" = MyApp.Worker.in_call(6)
+{7, 7} = MyApp.Worker.unrelated(7)
+`
+		checkElixir(t, src+assertions)
+		checkElixir(t, renamed+assertions)
+	})
 }

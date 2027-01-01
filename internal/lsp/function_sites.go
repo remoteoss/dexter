@@ -2,9 +2,11 @@ package lsp
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/remoteoss/dexter/internal/parser"
+	"github.com/remoteoss/dexter/internal/store"
 )
 
 // The kinds of a function site. A rename edits every site; references list
@@ -70,6 +72,7 @@ func (c *siteCollector) add(site renameSite) {
 	if i, ok := c.seen[k]; ok {
 		have := &c.sites[i]
 		have.includeKeyword = have.includeKeyword || site.includeKeyword
+		have.importCols = append(have.importCols, site.importCols...)
 		have.fromIndex = have.fromIndex || site.fromIndex
 		have.bareOK = have.bareOK || site.bareOK
 		have.dynamicOK = have.dynamicOK || site.dynamicOK
@@ -93,6 +96,15 @@ func (c *siteCollector) add(site renameSite) {
 	c.sites = append(c.sites, site)
 }
 
+func newParsedSource(text string) *parsedSource {
+	src := []byte(text)
+	res := parser.TokenizeFull(src)
+	return &parsedSource{
+		text: text, src: src, tokens: res.Tokens, lineStarts: res.LineStarts,
+		interp: res.Interp, interpSpans: res.InterpSpans,
+	}
+}
+
 // source returns the text and tokens of path, or nil when it cannot be read.
 func (c *siteCollector) source(path string) *parsedSource {
 	if p, ok := c.parsed[path]; ok {
@@ -100,9 +112,7 @@ func (c *siteCollector) source(path string) *parsedSource {
 	}
 	var p *parsedSource
 	if text, _, ok := c.s.readFileText(path); ok {
-		src := []byte(text)
-		res := parser.TokenizeFull(src)
-		p = &parsedSource{text: text, src: src, tokens: res.Tokens, interp: res.Interp, lineStarts: res.LineStarts}
+		p = newParsedSource(text)
 	}
 	c.parsed[path] = p
 	return p
@@ -160,9 +170,7 @@ func (c *siteCollector) prefetch(paths []string, name string) {
 			readable[i] = true
 			return nil
 		}
-		src := []byte(text)
-		res := parser.TokenizeFull(src)
-		results[i] = &parsedSource{text: text, src: src, tokens: res.Tokens, interp: res.Interp, lineStarts: res.LineStarts}
+		results[i] = newParsedSource(text)
 		readable[i] = true
 		return nil
 	})
@@ -185,11 +193,8 @@ func (c *siteCollector) prefetch(paths []string, name string) {
 	}
 }
 
-// mayHoldImportSite reports whether text can hold a site of name in a file
-// that imports the module: a call or a capture (`name(`, `name arg`,
-// `&name/1`, `|> name`, with comment lines between `|>` and the name), or a keyword
-// key (`name:`, in an only: or except: list). It is a text check that
-// can say yes for a match in a string or a comment; the tokens decide then.
+// mayHoldImportSite only rejects impossible names. Deciding whether the
+// occurrence is a call, capture or import key belongs to the token walker.
 func mayHoldImportSite(text, name string) bool {
 	for from := 0; from < len(text); {
 		j := strings.Index(text[from:], name)
@@ -199,61 +204,15 @@ func mayHoldImportSite(text, name string) bool {
 		start := from + j
 		end := start + len(name)
 		from = start + 1
-		if start > 0 && (isIdentByte(text[start-1]) || text[start-1] == '.') {
+		if start > 0 && (isIdentByte(text[start-1]) || text[start-1] == '.' && (start < 2 || text[start-2] != '.')) {
 			continue
 		}
 		if end < len(text) && (isIdentByte(text[end]) || text[end] == '?' || text[end] == '!') {
 			continue
 		}
-		e := end
-		for e < len(text) && (text[e] == ' ' || text[e] == '\t') {
-			e++
-		}
-		if e < len(text) && (text[e] == '(' || text[e] == ':') {
-			return true
-		}
-		// A call without parentheses: `name arg`, with an argument on the
-		// same line after a space (see parser.NoParenArgCount).
-		if e > end && e < len(text) && mayStartNoParenArg(text[e]) {
-			return true
-		}
-		if b := prevCodeByte(text, start); b >= 0 && (text[b] == '&' || (text[b] == '>' && b > 0 && text[b-1] == '|')) {
-			return true
-		}
-	}
-	return false
-}
-
-// prevCodeByte returns the index of the last byte before pos that is not
-// white space and not on a comment line, or -1.
-func prevCodeByte(text string, pos int) int {
-	b := pos - 1
-	for {
-		for b >= 0 && (text[b] == ' ' || text[b] == '\t' || text[b] == '\n' || text[b] == '\r') {
-			b--
-		}
-		if b < 0 {
-			return -1
-		}
-		lineStart := strings.LastIndexByte(text[:b+1], '\n') + 1
-		if strings.HasPrefix(strings.TrimLeft(text[lineStart:b+1], " \t"), "#") {
-			b = lineStart - 1
-			continue
-		}
-		return b
-	}
-}
-
-// mayStartNoParenArg reports whether c can start the first argument of a
-// call without parentheses: a name, a module, a number, a string, a
-// charlist, a sigil, a character, an atom, a list, a tuple, a map or
-// struct, an attribute, a bitstring, or a capture.
-func mayStartNoParenArg(c byte) bool {
-	switch c {
-	case '"', '\'', '~', '?', ':', '[', '{', '%', '@', '<', '&':
 		return true
 	}
-	return isIdentByte(c)
+	return false
 }
 
 func isIdentByte(c byte) bool {
@@ -323,48 +282,79 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 	// imported function. A failed query leaves the set empty, which only
 	// keeps unqualified calls on lines with another call of the same name.
 	importRefs, _ := s.store.LookupReferences(module, "")
-	importFiles := make(map[string]bool)
+	// An import can name the alias that a use injected into the consumer.
+	// Keep the original import line so it goes through the same scope scan.
+	for _, r := range s.withInjectedAliasReferences(module, "", importRefs, nil) {
+		if r.Kind == "import" {
+			importRefs = append(importRefs, r)
+		}
+	}
+	importFiles := make(map[string]int) // any indexed import line, for unreadable files
 	for _, r := range importRefs {
 		if r.Kind == "import" {
-			importFiles[r.FilePath] = true
+			importFiles[r.FilePath] = r.Line
 		}
 	}
 
-	// Direct reference sites (calls, imports — skip alias/use which are module-level)
+	// An unrestricted import can produce an index row for every possible
+	// provider. Only the scoped scan below can authorize a bare imported
+	// call for editing. A qualified call can still use the indexed line.
 	refResults, err := s.store.LookupReferences(module, functionName)
 	if err != nil {
 		return fmt.Errorf("cannot rename %s.%s: the index query failed (%v). Rename again", module, functionName, err)
 	}
-	for _, r := range refResults {
-		if r.Kind == "alias" || r.Kind == "use" {
+	refResults = s.filterOverriddenDirectCallRefs(module, functionName, refResults)
+	for _, r := range s.withInjectedAliasReferences(module, functionName, importRefs, refResults) {
+		if _, imported := parser.ImportFilterForRef(r.Kind); imported || r.Kind == parser.RefCallUsing || r.Kind == "alias" || r.Kind == "use" {
 			continue
 		}
 		c.add(renameSite{module: module, filePath: r.FilePath, line: r.Line, fromIndex: true,
-			bareOK: importFiles[r.FilePath] || inModule(r.FilePath, r.Line), kind: r.Kind})
+			bareOK: inModule(r.FilePath, r.Line), kind: r.Kind})
 	}
 
-	// Transitive refs via __using__ chains: the __using__ block imports the
-	// module, so unqualified calls there are its function.
-	// The files that `use` such a module have the import too; the index
-	// does not list their unqualified calls, so they are scanned below.
+	// A use row identifies candidate consumers. Validate individual
+	// calls before editing, including when two providers share one line.
 	if injectors == nil {
 		injectors = s.findModulesWhoseUsingImports(module)
 	}
-	usingImporters := make(map[string]bool)
+
+	var requiredUsers map[string][]store.ReferenceResult
 	for _, mod := range injectors {
-		transitive, err := s.store.LookupReferences(mod, functionName)
-		if err == nil {
-			for _, r := range transitive {
-				if r.Kind == "alias" || r.Kind == "use" {
-					continue
-				}
-				c.add(renameSite{module: module, filePath: r.FilePath, line: r.Line, fromIndex: true, bareOK: true, kind: r.Kind})
+		users, err := s.store.LookupReferences(mod, "")
+		if err != nil {
+			return fmt.Errorf("cannot check imports through %s: %w", mod, err)
+		}
+		users = s.withInjectedAliasReferences(mod, "", users, users)
+		for _, r := range users {
+			if r.Kind == "use" {
+				importFiles[r.FilePath] = r.Line
 			}
 		}
-		if users, err := s.store.LookupReferences(mod, ""); err == nil {
-			for _, r := range users {
-				if r.Kind == "use" {
-					usingImporters[r.FilePath] = true
+		entry := s.cachedUsing(mod)
+		if entry == nil {
+			continue
+		}
+		for _, body := range entry.bodies() {
+			for _, imp := range body.imports {
+				if !imp.unquoted || !slices.ContainsFunc(imp.filter.Keys, func(k parser.ImportKey) bool { return k.Name == functionName }) {
+					continue
+				}
+				provider := imp.keyModule()
+				if imp.binding != nil {
+					if provider == "" {
+						if requiredUsers == nil {
+							requiredUsers = make(map[string][]store.ReferenceResult)
+						}
+						requiredUsers[mod] = users
+						importFiles[entry.filePath] = imp.filter.Keys[0].Line
+						continue
+					}
+					if _, shared := c.importKeyProvider(mod, module, imp.binding, users); shared {
+						return c.sharedKeyRefusal(module, functionName, mod)
+					}
+				}
+				if provider == module {
+					importFiles[entry.filePath] = imp.filter.Keys[0].Line
 				}
 			}
 		}
@@ -409,7 +399,7 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		// Bare calls and captures: functionName(...), |> functionName,
 		// &functionName/1. Only the ones of the module: a nested module in
 		// the same file can have its own function of the same name.
-		for _, lineNum := range findBareCallLines(p.src, p.tokens, p.interp, functionName) {
+		for _, lineNum := range findBareCallLines(p.src, p.tokens, p.interp, p.interpSpans, functionName) {
 			if inModule(filePath, lineNum) {
 				c.add(renameSite{module: module, filePath: filePath, line: lineNum, bareOK: true, kind: kindAt(p, lineNum), ownArities: ownArities})
 			}
@@ -423,76 +413,110 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 	// file whose text does not spell the name holds neither, and is not
 	// tokenized. Files in the stdlib and in deps are not scanned: a rename
 	// cannot edit them, and references list only their indexed sites.
-	isMacro := false
-	for _, r := range defResults {
-		if r.Kind == "defmacro" || r.Kind == "defmacrop" {
-			isMacro = true
-		}
-	}
 	for path := range importFiles {
 		if c.isLibraryFile(path) {
 			delete(importFiles, path)
 		}
 	}
-	for path := range usingImporters {
-		if c.isLibraryFile(path) {
-			delete(usingImporters, path)
-		}
-	}
-	scanPaths := make([]string, 0, len(importFiles)+len(usingImporters))
-	for filePath := range importFiles {
-		scanPaths = append(scanPaths, filePath)
-	}
-	for filePath := range usingImporters {
-		scanPaths = append(scanPaths, filePath)
+	scanPaths := make([]string, 0, len(importFiles))
+	for path := range importFiles {
+		scanPaths = append(scanPaths, path)
 	}
 	c.prefetch(scanPaths, functionName)
 	importScan := make(map[string]*importScanFile)
-	for _, r := range importRefs {
-		if r.Kind != "import" || !importFiles[r.FilePath] {
-			continue
-		}
-		f, readable := c.importFile(r.FilePath, functionName)
+	type allowedImport struct {
+		scope   scopedImport
+		arities map[int]bool
+		enabled bool
+	}
+	allowed := make(map[string][]allowedImport)
+	// Index results identify the files to read. Walk their actual directives
+	// once in source order: an injected alias and the full name can refer to
+	// the same provider, and several imports can occupy the same line.
+	for path, line := range importFiles {
+		f, readable := c.importFile(path, functionName)
 		if !readable {
-			// The index lists the file and it cannot be read: planTextEdits
-			// reports the index as behind instead of skipping the file.
-			c.add(renameSite{module: module, filePath: r.FilePath, line: r.Line, includeKeyword: true, fromIndex: true, kind: "import"})
-			continue
+			c.add(renameSite{module: module, filePath: path, line: line, includeKeyword: true, fromIndex: true, kind: "import"})
 		}
 		if f == nil {
 			continue
 		}
-		opts := f.importAt(r.Line)
-		// The function's key in an only: or except: list is renamed with
-		// it, on whatever line of the list it stands.
-		kind := siteImportOnly
-		if opts.kind == "except" {
-			kind = siteImportExcept
+		for _, imp := range f.directives {
+			if key := imp.dynamicKey; key != nil {
+				users, ok := requiredUsers[key.owner]
+				if !ok || !slices.ContainsFunc(imp.opts.Keys, func(k parser.ImportKey) bool { return k.Name == functionName }) {
+					continue
+				}
+				provider, shared := c.importKeyProvider(key.owner, module, key.binding, users)
+				if shared {
+					return c.sharedKeyRefusal(module, functionName, key.owner)
+				}
+				if provider != module {
+					continue
+				}
+			} else if imp.module != module {
+				continue
+			}
+			kind := siteImportOnly
+			if imp.opts.Kind == "except" {
+				kind = siteImportExcept
+			}
+			for _, key := range imp.opts.Keys {
+				if key.Name == functionName {
+					col := key.Offset - f.p.lineStarts[key.Line-1]
+					c.add(renameSite{module: module, filePath: path, line: key.Line, importCols: []int{col}, kind: kind})
+				}
+			}
 		}
-		for _, line := range opts.names[functionName] {
-			c.add(renameSite{module: module, filePath: r.FilePath, line: line, includeKeyword: true, kind: kind})
-		}
-		if opts.imports(functionName, isMacro) {
-			importScan[r.FilePath] = f
-		}
-	}
-	for filePath := range usingImporters {
-		if _, ok := importScan[filePath]; ok {
-			continue
-		}
-		if f, _ := c.importFile(filePath, functionName); f != nil {
-			importScan[filePath] = f
+		for _, imp := range f.imports {
+			if imp.module != module {
+				continue
+			}
+			opts := imp.filter
+			var arities map[int]bool
+			for _, def := range defResults {
+				a := def.Arity
+				if ownArities[a] && parser.IsFunctionKind(def.Kind) && opts.AllowsKind(def.Kind) && opts.Allows(functionName, a) {
+					if len(ownArities) == 1 {
+						arities = ownArities
+						break
+					}
+					if arities == nil {
+						arities = make(map[int]bool)
+					}
+					arities[a] = true
+				}
+			}
+			enabled := arities != nil || len(ownArities) == 0 && opts.Allows(functionName, -1)
+			if enabled {
+				importScan[path] = f
+			}
+			// Keep exclusions too. A later import can clear an earlier one.
+			allowed[path] = append(allowed[path], allowedImport{imp, arities, enabled})
 		}
 	}
 	type bareHit struct {
 		path string
+		col  int
 		bareCallHit
 	}
 	var hits []bareHit
 	enclosingSet := map[string]bool{}
 	for filePath, f := range importScan {
 		for _, h := range f.callsOf(functionName) {
-			hits = append(hits, bareHit{filePath, h})
+			visible := false
+			var arities map[int]bool
+			// The innermost, most recent binding wins.
+			for _, imp := range slices.Backward(allowed[filePath]) {
+				if imp.scope.inScope(h.offset) {
+					visible, arities = imp.enabled, imp.arities
+					break
+				}
+			}
+			if !visible || arities != nil && h.arity >= 0 && !arities[h.arity] {
+				continue
+			}
+			hits = append(hits, bareHit{filePath, h.offset - f.p.lineStarts[h.line-1], h})
 			if h.module != "" && h.module != module {
 				enclosingSet[h.module] = true
 			}
@@ -515,8 +539,9 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 		if h.typespec {
 			kind = siteTypespec
 		}
-		site := renameSite{module: module, filePath: h.path, line: h.line, bareOK: true, kind: kind}
-		if h.module != "" && h.module != module {
+		// Never authorize the entire line just because one call is imported.
+		site := renameSite{module: module, filePath: h.path, line: h.line, importCols: []int{h.col}, kind: kind}
+		if h.module != module {
 			site.localArities = local[h.module]
 		}
 		c.add(site)
@@ -524,35 +549,46 @@ func (c *siteCollector) collect(module, functionName string, injectors []string)
 	return nil
 }
 
-// ownBareCallLines is findBareCallLines for the file of a module that
-// defines name with the arities own: a line whose calls of name all have a
-// known arity that is not one of them calls a function that the module
-// imports, and is left out. A call whose arity cannot be read stays.
-func ownBareCallLines(p *parsedSource, name string, own map[int]bool) []int {
-	lines := findBareCallLines(p.src, p.tokens, p.interp, name)
-	if len(own) == 0 || len(lines) == 0 {
-		return lines
-	}
-	foreign := make(map[int]bool)
-	mine := make(map[int]bool)
-	for i, t := range p.tokens {
-		if t.Kind != parser.TokIdent || parser.TokenText(p.src, t) != name {
+func (c *siteCollector) sharedKeyRefusal(module, name, injector string) error {
+	return c.s.renameRefusal(fmt.Sprintf("Dexter: cannot rename %s.%s because a shared import in %s names the same function on multiple modules.", module, name, injector))
+}
+
+// A literal key is shared by the default and all consumers. Return its
+// unique provider, or flag an unsafe rename if the target is among them.
+func (c *siteCollector) importKeyProvider(injector, target string, binding *optBinding, users []store.ReferenceResult) (string, bool) {
+	provider, _ := bindingModule(*binding, nil)
+	matched := provider == target
+	ambiguous := false
+	var last string
+	for _, user := range users {
+		if user.Kind != "use" || last == user.FilePath {
 			continue
 		}
-		if parser.FollowsDot(p.tokens, i) {
+		last = user.FilePath
+		p := c.source(last)
+		if p == nil {
+			ambiguous = true
 			continue
 		}
-		if lo, hi, known := tokenArity(p.src, p.tokens, i); known && !anyArityIn(own, lo, hi) {
-			foreign[t.Line] = true
-		} else {
-			mine[t.Line] = true
+		for _, d := range scopedImports(p.src, p.tokens, 0, c.s) {
+			if d.use == nil || d.use.Module != injector {
+				continue
+			}
+			mod, ok := bindingModule(*binding, d.use.Opts)
+			if !ok || provider != "" && mod != provider {
+				ambiguous = true
+			}
+			if provider == "" {
+				provider = mod
+			}
+			matched = matched || mod == target
+			if ambiguous && matched {
+				return "", true
+			}
 		}
 	}
-	out := lines[:0:0]
-	for _, l := range lines {
-		if mine[l] || !foreign[l] {
-			out = append(out, l)
-		}
+	if ambiguous {
+		return "", matched
 	}
-	return out
+	return provider, false
 }

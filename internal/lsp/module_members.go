@@ -8,6 +8,7 @@ import (
 
 	"go.lsp.dev/protocol"
 
+	"github.com/remoteoss/dexter/internal/parser"
 	"github.com/remoteoss/dexter/internal/store"
 )
 
@@ -58,7 +59,9 @@ func (s *Server) ModuleMembers(module string) []ModuleMember {
 	// The complete list: ListModuleFunctions stops at 100 rows.
 	if own, err := s.store.ModuleFunctionKeys(module); err == nil {
 		for _, f := range own {
-			defined[funcKey(f.Name, f.Arity)] = true
+			if !f.IsType {
+				defined[funcKey(f.Name, f.Arity)] = true
+			}
 		}
 	}
 	var out []ModuleMember
@@ -116,6 +119,9 @@ func (s *Server) injectedMembers(module string) []ModuleMember {
 	}
 	byKey := make(map[string]ModuleMember)
 	for _, call := range useCalls {
+		if call.owner != "" && call.owner != module {
+			continue
+		}
 		visited := make(map[string]bool)
 		s.collectUsingDefs(call.Module, call.dispatchAtom(), call.Opts, visited, func(filePath string, name string, d inlineDef) {
 			byKey[funcKey(name, d.arity)] = ModuleMember{
@@ -164,20 +170,12 @@ func (s *Server) collectUsingDefs(moduleName, which string, consumerOpts map[str
 	}
 	for name, defs := range body.inlineDefs {
 		for _, d := range defs {
-			if isPrivateKind(d.kind) {
+			if parser.IsPrivateFunctionKind(d.kind) {
 				continue
 			}
 			add(entry.filePath, name, d)
 		}
 	}
-}
-
-func isPrivateKind(kind string) bool {
-	switch kind {
-	case "defp", "defmacrop", "defguardp":
-		return true
-	}
-	return false
 }
 
 // addInjectedFunctionCompletions adds the public functions that the `use`
@@ -237,9 +235,9 @@ func (s *Server) fileUseCalls(path string, mtime int64) []UseCall {
 		// The session keeps the buffer's tokens; uses in a function body
 		// (a quote) are not the module's.
 		if tf := s.docs.GetTokenizedFile(docURI); tf != nil {
-			return tf.moduleUses()
+			return s.moduleLevelUses(tf)
 		}
-		return NewTokenizedFile(text).moduleUses()
+		return s.moduleLevelUses(NewTokenizedFile(text))
 	}
 	if mtime == store.BufferMtime {
 		// Indexed from a buffer: every version has this mtime, so it does
@@ -248,22 +246,23 @@ func (s *Server) fileUseCalls(path string, mtime int64) []UseCall {
 		if err != nil {
 			return nil
 		}
-		return newTokenizedFileBytes(data).moduleUses()
+		return s.moduleLevelUses(newTokenizedFileBytes(data))
 	}
-	if calls, ok := s.index.useCalls.get(path, mtime); ok {
+	gen := s.store.WriteGeneration()
+	if calls, ok := s.index.useCalls.get(path, mtime, gen); ok {
 		return calls
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil
 	}
-	calls := newTokenizedFileBytes(data).moduleUses()
-	s.index.useCalls.put(path, mtime, calls)
+	calls := s.moduleLevelUses(newTokenizedFileBytes(data))
+	s.index.useCalls.put(path, mtime, gen, calls)
 	return calls
 }
 
 // useCallsCache keeps the module-level use calls of a file by its indexed
-// mtime; see fileUseCalls. It is bounded: when it is full, it starts again.
+// mtime and write generation; see fileUseCalls.
 type useCallsCache struct {
 	mu      sync.Mutex
 	entries map[string]useCallsEntry
@@ -271,26 +270,27 @@ type useCallsCache struct {
 
 type useCallsEntry struct {
 	mtime int64
+	gen   uint64
 	calls []UseCall
 }
 
 const useCallsCacheSize = 1024
 
-func (c *useCallsCache) get(path string, mtime int64) ([]UseCall, bool) {
+func (c *useCallsCache) get(path string, mtime int64, gen uint64) ([]UseCall, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[path]
-	if !ok || e.mtime != mtime {
+	if !ok || e.mtime != mtime || e.gen != gen {
 		return nil, false
 	}
 	return e.calls, true
 }
 
-func (c *useCallsCache) put(path string, mtime int64, calls []UseCall) {
+func (c *useCallsCache) put(path string, mtime int64, gen uint64, calls []UseCall) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil || len(c.entries) >= useCallsCacheSize {
 		c.entries = make(map[string]useCallsEntry)
 	}
-	c.entries[path] = useCallsEntry{mtime: mtime, calls: calls}
+	c.entries[path] = useCallsEntry{mtime: mtime, gen: gen, calls: calls}
 }

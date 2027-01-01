@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/remoteoss/dexter/internal/beam"
+	"github.com/remoteoss/dexter/internal/parser"
 	"github.com/remoteoss/dexter/internal/store"
 )
 
@@ -50,8 +51,9 @@ type NameLookupOptions struct {
 	// CallArity, when HasArity is set, is the arity of the call at the
 	// cursor: only the definitions of that arity are kept, unless none has
 	// it (an arity Dexter reads wrong must not lose the answer).
-	CallArity int
-	HasArity  bool
+	CallArity  int
+	HasArity   bool
+	publicOnly bool
 }
 
 type NameReferenceOptions struct {
@@ -71,7 +73,9 @@ type NameReferenceOptions struct {
 	Arity    int
 	HasArity bool
 	// arities is the arity set of the function, once ReferenceNames read it.
-	arities map[int]bool
+	arities       map[int]bool
+	quoted        []store.LookupResult // The selected quote, distinct from the injector's own exports.
+	quotedCallers map[int][]Caller     // optional, by line in the quote's file
 }
 
 // LookupName resolves a canonical module/function name through the same
@@ -97,45 +101,33 @@ func (s *Server) LookupName(module, function string, opts NameLookupOptions) ([]
 	if err != nil {
 		return nil, err
 	}
-	results = filterLookupKind(results, opts.Kind)
-	if opts.External {
-		results = filterOutPrivate(results)
+	arity := -1
+	if opts.HasArity {
+		arity = opts.CallArity
 	}
-	results = filterArity(results, opts)
+	call, unknownUse := s.selectMember(callTarget{module, function, arity}, results, opts)
+	results = call.rows
+	needCallableArity := opts.Kind == NameKindCallable && !call.exact()
 	var also []store.LookupResult
-	var unknownUse store.LookupResult
-	var hasUnknown bool
-	if len(results) == 0 {
-		var injected []store.LookupResult
-		injected, unknownUse, hasUnknown = s.lookupThroughUseOfDetailed(module, function, opts.FollowDelegates)
-		results = filterArity(filterLookupKind(injected, opts.Kind), opts)
-		if len(results) > 0 && opts.Kind != NameKindType {
-			if declared := s.declaredLineOfInjected(module, function); len(declared) > 0 {
-				results, also = declared, results
-			}
+	if call.injector != "" {
+		if declared := s.declaredLineOfInjected(module, function); len(declared) > 0 {
+			results, also = declared, results
 		}
 	}
-	if len(results) == 0 && opts.Kind != NameKindType {
+	if (len(results) == 0 || needCallableArity) && opts.Kind != NameKindType {
 		if generated, found := s.generatedSymbol(module, "", function); found && len(generated) > 0 {
-			// A line the compiled module records for the function is its own
-			// definition, so even an exact lookup takes it.
-			var precise bool
-			results, precise = s.generatedDefinitionResultsFor(module, "", generated)
-			if !precise && opts.ExactModule {
-				if results, err = s.store.LookupModule(module); err != nil {
+			if len(results) == 0 || slices.ContainsFunc(generated, func(f beam.Function) bool { return f.Arity == opts.CallArity }) {
+				results, err = s.generatedNameResults(module, generated, opts)
+				if err != nil {
 					return nil, err
 				}
-			}
-			if !precise && len(results) > 0 {
-				results[0].Arity = generated[0].Arity
-				results[0].Kind = generated[0].Kind
 			}
 		}
 	}
 	if len(results) == 0 && opts.Kind != NameKindType {
 		// A use chain that reads an option Dexter cannot know: its `use`
 		// line, not a default that can be wrong.
-		if hasUnknown {
+		if unknownUse.Line > 0 && s.unknownChainCanInject(function) {
 			results = []store.LookupResult{unknownUse}
 		}
 	}
@@ -150,6 +142,38 @@ func (s *Server) LookupName(module, function string, opts NameLookupOptions) ([]
 		locations[0].Also = s.lookupLocations(also, opts.ExcludeStdlib)
 	}
 	return locations, nil
+}
+
+// generatedAtArity selects one export without changing the cached slice.
+func generatedAtArity(functions []beam.Function, arity int) []beam.Function {
+	for i := range functions {
+		if functions[i].Arity == arity {
+			return functions[i : i+1]
+		}
+	}
+	return nil
+}
+
+// generatedNameResults resolves a confirmed BEAM export without repeating
+// the source and use-chain search. The cache owns the functions slice.
+func (s *Server) generatedNameResults(module string, functions []beam.Function, opts NameLookupOptions) ([]store.LookupResult, error) {
+	if opts.HasArity {
+		if exact := generatedAtArity(functions, opts.CallArity); len(exact) > 0 {
+			functions = exact
+		}
+	}
+	results, precise := s.generatedDefinitionResultsFor(module, "", functions)
+	if !precise && opts.ExactModule {
+		var err error
+		if results, err = s.store.LookupModule(module); err != nil {
+			return nil, err
+		}
+	}
+	if !precise && len(results) > 0 {
+		results[0].Arity = functions[0].Arity
+		results[0].Kind = functions[0].Kind
+	}
+	return results, nil
 }
 
 // declaredLineOfInjected is where the compiled module says it declared a
@@ -233,32 +257,81 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if len(opts.quoted) > 0 {
+		return s.quotedReferences(ctx, module, function, opts)
+	}
 	injectors := append([]string(nil), opts.InjectorModules...)
 	var injectorCh chan []string
-	if function != "" && function != "__using__" && len(injectors) == 0 {
-		injectorCh = make(chan []string, 1)
-		go func() {
-			defer func() {
-				if value := recover(); value != nil {
-					s.index.reporter.Panicked("request", "the search for __using__ injectors", value, debug.Stack())
-					injectorCh <- nil
-				}
-			}()
-			injectorCh <- s.findModulesWhoseUsingImports(module)
-		}()
-	}
-
-	if opts.HasArity && function != "" {
-		// When every definition of the name is the requested function,
-		// there is nothing to filter, and the request is the name's.
-		var whole bool
-		if opts.arities, whole = s.aritySet(module, function, opts.Arity); whole {
-			opts.HasArity, opts.arities = false, nil
+	var moduleRefs []store.ReferenceResult
+	var defs []store.LookupResult
+	var extraQuotedRows []store.LookupResult
+	var err error
+	if function != "" && function != "__using__" {
+		// Share one provider lookup between arity selection, import
+		// filtering and the search for calls in the defining files.
+		defs, err = s.store.LookupFunction(module, function)
+		if err != nil {
+			return nil, err
 		}
+		if opts.Kind != NameKindType && opts.GeneratedProvider == "" {
+			if opts.HasArity {
+				if !hasCallable(defs, opts.Arity, nil) {
+					if call := s.injectedCall(callTarget{module, function, opts.Arity}, false); len(call.rows) > 0 {
+						opts.quoted = call.rows
+						return s.quotedReferences(ctx, call.injector, function, opts)
+					}
+				}
+			} else if len(s.usingProviders().unique) > 0 {
+				extraQuotedRows = s.injectedCall(callTarget{module, function, -1}, false).rows
+				if len(extraQuotedRows) > 0 && !hasCallable(defs, -1, nil) {
+					return s.appendQuotedReferences(ctx, function, opts, nil, extraQuotedRows, nil)
+				}
+			}
+		}
+		// A quoted-only request returns above. Do not start a second,
+		// unused provider search that would outlive that request.
+		if opts.Kind != NameKindType && len(injectors) == 0 && s.index.backgroundWork.start() {
+			injectorCh = make(chan []string, 1)
+			go func() {
+				defer s.index.backgroundWork.done()
+				defer func() {
+					if value := recover(); value != nil {
+						s.index.reporter.Panicked("request", "the search for __using__ injectors", value, debug.Stack())
+						injectorCh <- nil
+					}
+				}()
+				injectorCh <- s.findModulesWhoseUsingImports(module)
+			}()
+		}
+		moduleRefs, _ = s.store.LookupReferences(module, "")
 	}
-	// The arity of each reference is read only for a filter.
+	// An unrestricted import records bare calls under every potential
+	// provider. Even a module with a single definition can have index
+	// rows that belong to another module's function of a different arity.
+	imported := function != "" && opts.Kind != NameKindType && slices.ContainsFunc(moduleRefs, func(r store.ReferenceResult) bool {
+		return r.Kind == "import"
+	})
+	if opts.HasArity && function != "" {
+		// Even a single declared arity can have wrong-arity calls in an
+		// unfinished file or other exports generated by a macro. The
+		// name-only query discards arity, so filter in the covering index.
+		opts.arities = declarationArities(defs, function, opts.Arity)
+	}
 	lookupRefs := s.referenceLookup(opts)
-	refResults, err := lookupRefs(module, function)
+	var refResults []store.ReferenceResult
+	if imported && !opts.HasArity {
+		// CLI and MCP can ask for every arity, including a type of the
+		// same name. Restrict only direct references, not use chains.
+		var arities []int
+		for _, d := range filterLookupKind(defs, opts.Kind) {
+			if !slices.Contains(arities, d.Arity) {
+				arities = append(arities, d.Arity)
+			}
+		}
+		refResults, err = s.store.LookupReferencesWithArity(module, function, arities)
+	} else {
+		refResults, err = lookupRefs(module, function)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -274,11 +347,18 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 			}
 		}
 	} else {
-		moduleRefs := refResults
-		if function != "" {
-			moduleRefs, _ = s.store.LookupReferences(module, "")
+		if function == "" {
+			moduleRefs = refResults
+		} else {
+			refResults = s.filterOverriddenDirectCallRefs(module, function, refResults)
 		}
-		refResults = append(refResults, s.injectedAliasReferences(module, function, moduleRefs)...)
+		var aliasBindings map[string]*importScanFile
+		refResults, aliasBindings = s.withInjectedAliasBindings(module, function, moduleRefs, refResults)
+		// A bare use candidate is not a call of the injector's export,
+		// even when the use was written through an injected alias.
+		if len(defs) > 0 && opts.GeneratedProvider == "" {
+			refResults = slices.DeleteFunc(refResults, func(r store.ReferenceResult) bool { return r.Kind == parser.RefCallUsing })
+		}
 
 		if injectorCh != nil {
 			select {
@@ -287,7 +367,52 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 				return nil, ctx.Err()
 			}
 		}
-		for _, injector := range injectors {
+		matcher := usingMatcher{s: s, module: module, name: function, defs: defs, files: aliasBindings}
+		if len(injectors) > 0 && (imported || len(aliasBindings) > 0) {
+			matcher.direct = make(map[string]bool)
+			for _, ref := range moduleRefs {
+				if ref.Kind == "import" {
+					matcher.direct[ref.FilePath] = true
+				}
+			}
+			for path := range aliasBindings {
+				matcher.direct[path] = true
+			}
+		}
+		injRefsByMod := make([][]store.ReferenceResult, len(injectors))
+		if len(injectors) > 1 {
+			seenUseFile := make(map[string]string)
+			for idx, injector := range injectors {
+				injRefs, _ := s.store.LookupReferences(injector, "")
+				injRefs = s.withInjectedAliasReferences(injector, "", injRefs, injRefs)
+				injRefsByMod[idx] = injRefs
+				for _, r := range injRefs {
+					if r.Kind != "use" {
+						continue
+					}
+					if prev, ok := seenUseFile[r.FilePath]; ok && prev != injector {
+						if matcher.multi == nil {
+							matcher.multi = make(map[string]bool)
+						}
+						matcher.multi[r.FilePath] = true
+					} else {
+						seenUseFile[r.FilePath] = injector
+					}
+				}
+			}
+		}
+		if len(injectors) > 0 && len(defs) > 0 && !opts.HasArity {
+			var arities []int
+			for _, d := range defs {
+				if parser.IsFunctionKind(d.Kind) && !slices.Contains(arities, d.Arity) {
+					arities = append(arities, d.Arity)
+				}
+			}
+			lookupRefs = func(mod, name string) ([]store.ReferenceResult, error) {
+				return s.store.LookupReferencesWithArity(mod, name, arities)
+			}
+		}
+		for idx, injector := range injectors {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -295,18 +420,36 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 			if lookupErr != nil {
 				continue
 			}
+			injRefs := injRefsByMod[idx]
+			if injRefs == nil {
+				injRefs, _ = s.store.LookupReferences(injector, "")
+			}
+			if len(injRefs) > 0 {
+				transitive = s.withInjectedAliasReferences(injector, function, injRefs, transitive)
+			}
 			if opts.GeneratedProvider != "" {
 				transitive = s.filterGeneratedProviderReferences(opts.GeneratedProvider, function, transitive)
+			} else {
+				transitive = matcher.filter(injector, transitive)
 			}
 			refResults = append(refResults, transitive...)
+		}
+		if len(matcher.mixed) > 0 {
+			refResults = slices.DeleteFunc(refResults, func(r store.ReferenceResult) bool {
+				_, bare := parser.ImportFilterForRef(r.Kind)
+				return bare && matcher.mixed[r.FilePath] && !matcher.matches(r)
+			})
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if function != "" {
-			refResults = append(refResults, s.findBareCallRefs(module, function, opts.HasArity)...)
+		if opts.Kind == NameKindType {
+			defs = filterToTypes(defs)
 		}
-		if function != "" && opts.FollowDelegates {
+		if function != "" && (opts.Kind != NameKindType || len(defs) > 0) {
+			refResults = append(refResults, s.findBareCallRefs(module, function, opts.HasArity, defs)...)
+		}
+		if function != "" && opts.Kind != NameKindType && opts.FollowDelegates {
 			delegated, err := s.delegateReferences(ctx, module, function, moduleRefs, opts)
 			if err != nil {
 				return nil, err
@@ -314,7 +457,46 @@ func (s *Server) ReferenceNames(module, function string, opts NameReferenceOptio
 			refResults = append(refResults, delegated...)
 		}
 	}
-	return s.nameLocations(module, function, refResults, opts)
+	locs, err := s.nameLocations(module, function, refResults, opts, defs)
+	if err != nil || len(extraQuotedRows) == 0 {
+		return locs, err
+	}
+	return s.appendQuotedReferences(ctx, function, opts, defs, extraQuotedRows, locs)
+}
+
+// A name-wide query can span several providers and distinct declaration
+// lines in one quote. Each head needs its own origin and default-arity family.
+func (s *Server) appendQuotedReferences(ctx context.Context, name string, opts NameReferenceOptions, direct, quoted []store.LookupResult, locs []NameLocation) ([]NameLocation, error) {
+	var seen map[nameLocationKey]struct{}
+	for i, q := range quoted {
+		if !parser.IsFunctionKind(q.Kind) || hasCallable(direct, q.Arity, nil) {
+			continue
+		}
+		// Default arguments produce consecutive rows for the same head.
+		if i > 0 && quoted[i-1].FilePath == q.FilePath && quoted[i-1].Line == q.Line && !hasCallable(direct, quoted[i-1].Arity, nil) {
+			continue
+		}
+		opts.quoted = quoted[i : i+1]
+		opts.Arity, opts.HasArity = q.Arity, true
+		refs, err := s.quotedReferences(ctx, q.Module, name, opts)
+		if err != nil {
+			return nil, err
+		}
+		if len(locs) == 0 {
+			locs = refs
+			continue
+		}
+		if seen == nil {
+			seen = make(map[nameLocationKey]struct{}, len(locs)+len(refs))
+			for _, loc := range locs {
+				seen[nameLocationKey{loc.FilePath, loc.Line}] = struct{}{}
+			}
+		}
+		for _, loc := range refs {
+			appendNameLocation(&locs, seen, loc)
+		}
+	}
+	return locs, nil
 }
 
 // delegateReferences returns the defdelegate lines that forward to
@@ -337,27 +519,18 @@ func (s *Server) delegateReferences(ctx context.Context, module, function string
 	// head is a reference when its full arity is requested, and then the
 	// calls of all its arities are.
 	forwards := func(h delegateHead) bool { return !filtered || opts.arities[h.Arity] }
-	setOf := func(h delegateHead) map[int]bool {
-		if !filtered {
-			return nil
-		}
-		return h.arities
-	}
 	var out []store.ReferenceResult
 	// The facade modules of each facade function and arity set: one query for
 	// each group, so that a module's calls are filtered by its own head's
 	// arities, not by those of another facade of the same name.
 	type facadeKey struct{ fn, arities string }
 	facades := make(map[facadeKey][]string)
-	facadeArities := make(map[facadeKey]map[int]bool) // nil: all
+	facadeArities := make(map[facadeKey]map[int]bool)
 	addFacade := func(fn string, set map[int]bool, mods ...string) {
 		if len(mods) == 0 {
 			return
 		}
-		k := facadeKey{fn, "*"}
-		if set != nil {
-			k.arities = fmt.Sprint(slices.Sorted(maps.Keys(set)))
-		}
+		k := facadeKey{fn, fmt.Sprint(slices.Sorted(maps.Keys(set)))}
 		facades[k] = append(facades[k], mods...)
 		facadeArities[k] = set
 	}
@@ -371,7 +544,7 @@ func (s *Server) delegateReferences(ctx context.Context, module, function string
 			continue
 		}
 		out = append(out, store.ReferenceResult{FilePath: d.FilePath, Line: d.Line, Kind: siteDelegate, Arity: -1})
-		out = append(out, s.facadeReferences(d.Module, d.Function, setOf(d))...)
+		out = append(out, s.facadeReferences(d.Module, d.Function, d.arities)...)
 		var users []string
 		refs, _ := s.store.LookupReferences(d.Module, "")
 		for _, u := range refs {
@@ -382,7 +555,7 @@ func (s *Server) delegateReferences(ctx context.Context, module, function string
 				users = append(users, user)
 			}
 		}
-		addFacade(d.Function, setOf(d), users...)
+		addFacade(d.Function, d.arities, users...)
 	}
 	for _, d := range heads {
 		if err := ctx.Err(); err != nil {
@@ -393,12 +566,18 @@ func (s *Server) delegateReferences(ctx context.Context, module, function string
 		}
 		out = append(out, store.ReferenceResult{FilePath: d.FilePath, Line: d.Line, Kind: siteDelegate, Arity: -1})
 		if d.Module != module {
-			addFacade(d.Function, setOf(d), d.Module)
-			out = append(out, withAritiesIn(s.findBareCallRefs(d.Module, d.Function, filtered), setOf(d))...)
+			addFacade(d.Function, d.arities, d.Module)
+			defs, err := s.store.LookupFunction(d.Module, d.Function)
+			if err != nil {
+				return nil, err
+			}
+			// Even an all-arities target query only follows the facade's
+			// delegated heads, not other local functions with the same name.
+			out = append(out, withAritiesIn(s.findBareCallRefs(d.Module, d.Function, true, defs), d.arities)...)
 			continue
 		}
 		if d.Function != function {
-			out = append(out, s.facadeReferences(module, d.Function, setOf(d))...)
+			out = append(out, s.facadeReferences(module, d.Function, d.arities)...)
 		}
 		var users []string
 		for _, u := range moduleRefs {
@@ -409,7 +588,7 @@ func (s *Server) delegateReferences(ctx context.Context, module, function string
 				users = append(users, user)
 			}
 		}
-		addFacade(d.Function, setOf(d), users...)
+		addFacade(d.Function, d.arities, users...)
 	}
 	for k, mods := range facades {
 		if refs, err := s.store.LookupReferencesInModules(mods, k.fn); err == nil {
@@ -419,7 +598,7 @@ func (s *Server) delegateReferences(ctx context.Context, module, function string
 	return out, nil
 }
 
-// delegateHead is one defdelegate line, with the arities that its head
+// delegateHead is one defdelegate declaration, with the arities that its head
 // defines; Arity is the full one.
 type delegateHead struct {
 	store.DelegateEntry
@@ -427,16 +606,16 @@ type delegateHead struct {
 }
 
 // delegateHeads groups the entries of a defdelegate with default arguments,
-// one for each arity, into one head.
+// one for each arity, into one head. Distinct facades can share a line.
 func delegateHeads(entries []store.DelegateEntry) []delegateHead {
 	type key struct {
-		path string
-		line int
+		path, module, function string
+		line                   int
 	}
 	index := make(map[key]int, len(entries))
 	var heads []delegateHead
 	for _, e := range entries {
-		k := key{e.FilePath, e.Line}
+		k := key{e.FilePath, e.Module, e.Function, e.Line}
 		i, ok := index[k]
 		if !ok {
 			index[k] = len(heads)
@@ -451,16 +630,9 @@ func delegateHeads(entries []store.DelegateEntry) []delegateHead {
 	return heads
 }
 
-// facadeReferences are the calls of a facade function with an arity of set
-// (all calls when set is nil).
+// facadeReferences are the calls of a facade function with an arity of set.
 func (s *Server) facadeReferences(module, function string, set map[int]bool) []store.ReferenceResult {
-	var refs []store.ReferenceResult
-	var err error
-	if set == nil {
-		refs, err = s.store.LookupReferences(module, function)
-	} else {
-		refs, err = s.store.LookupReferencesWithArity(module, function, slices.Collect(maps.Keys(set)))
-	}
+	refs, err := s.store.LookupReferencesWithArity(module, function, slices.Collect(maps.Keys(set)))
 	if err != nil {
 		return nil
 	}
@@ -468,12 +640,12 @@ func (s *Server) facadeReferences(module, function string, set map[int]bool) []s
 }
 
 // withAritiesIn keeps the references with an arity of set or an unknown one
-// (all of them when set is nil), and marks each as unknown: a facade call is
+// and marks each as unknown: a facade call is
 // a call of the target with the head's full arity, whatever its own.
 func withAritiesIn(refs []store.ReferenceResult, set map[int]bool) []store.ReferenceResult {
 	out := refs[:0]
 	for _, r := range refs {
-		if set != nil && r.Arity >= 0 && !set[r.Arity] {
+		if r.Arity >= 0 && !set[r.Arity] {
 			continue
 		}
 		r.Arity = -1
@@ -500,38 +672,97 @@ func (s *Server) referenceLookup(opts NameReferenceOptions) func(module, functio
 
 // nameLocations filters references by kind, adds the declarations when
 // asked, and lists each line once.
-func (s *Server) nameLocations(module, function string, refResults []store.ReferenceResult, opts NameReferenceOptions) ([]NameLocation, error) {
-	refResults = filterReferenceKind(refResults, opts.Kind)
+func (s *Server) nameLocations(module, function string, refResults []store.ReferenceResult, opts NameReferenceOptions, defs []store.LookupResult) ([]NameLocation, error) {
 	arities := opts.arities
 	if opts.HasArity && function != "" && arities == nil {
-		arities, _ = s.aritySet(module, function, opts.Arity)
+		arities = s.aritySet(module, function, opts.Arity)
 	}
 	if !opts.HasArity {
 		arities = nil
 	}
 	locations := make([]NameLocation, 0, len(refResults)+1)
-	seen := make(map[nameLocationKey]struct{}, len(refResults)+1)
+	// Index hits arrive in file and line order. Adjacent deduplication
+	// suffices until a second source (e.g. an injector) breaks that order.
+	var seen map[nameLocationKey]struct{}
+	add := func(loc NameLocation) {
+		if seen == nil && len(locations) > 0 {
+			last := locations[len(locations)-1]
+			order := cmp.Compare(loc.FilePath, last.FilePath)
+			if order == 0 {
+				order = cmp.Compare(loc.Line, last.Line)
+			}
+			if order == 0 {
+				return
+			}
+			if order < 0 {
+				seen = make(map[nameLocationKey]struct{}, len(refResults)+1)
+				for _, l := range locations {
+					seen[nameLocationKey{l.FilePath, l.Line}] = struct{}{}
+				}
+			}
+		}
+		if seen == nil {
+			locations = append(locations, loc)
+		} else {
+			appendNameLocation(&locations, seen, loc)
+		}
+	}
+	var path string
+	var stdlib bool
+	var exports []beam.Function
+	checkedExports := false
 	for _, result := range refResults {
-		if opts.ExcludeStdlib && s.isStdlibPath(result.FilePath) {
+		if opts.Kind != NameKindAny && (opts.Kind == NameKindType) != (result.Kind == siteTypespec) {
+			continue
+		}
+		if opts.ExcludeStdlib && result.FilePath != path {
+			path = result.FilePath
+			stdlib = s.isStdlibPath(path)
+		}
+		if stdlib {
 			continue
 		}
 		if arities != nil && result.Arity >= 0 && !arities[result.Arity] {
 			continue
 		}
-		appendNameLocation(&locations, seen, NameLocation{FilePath: result.FilePath, Line: result.Line, Kind: result.Kind})
+		// An imported call must be public and match any category filter.
+		// Keep unknown providers, e.g. helpers generated by a macro.
+		if filter, imported := parser.ImportFilterForRef(result.Kind); imported {
+			if !hasCallable(defs, result.Arity, &filter) && (len(defs) > 0 || filter.All != "") {
+				// The source may define another arity of a generated export.
+				// Check the compiled candidates once, preserving only: filters.
+				if !checkedExports {
+					exports, _ = s.generatedSymbol(module, "", function)
+					checkedExports = true
+				}
+				if (len(defs) > 0 || len(exports) > 0) && len(importedExport(exports, result.Arity, filter)) == 0 {
+					continue
+				}
+			}
+			result.Kind = "call"
+		}
+		if result.Kind == parser.RefCallUsing {
+			result.Kind = "call"
+		}
+		add(NameLocation{FilePath: result.FilePath, Line: result.Line, Kind: result.Kind})
 	}
 	if opts.IncludeDeclaration {
 		lookupOpts := NameLookupOptions{Kind: opts.Kind, ExcludeStdlib: opts.ExcludeStdlib}
+		// A name-only lookup can hide a generated overload behind an
+		// unrelated source head. Keep default-argument families together.
+		if opts.Kind == NameKindCallable && len(arities) == 1 {
+			lookupOpts.CallArity, lookupOpts.HasArity = opts.Arity, true
+		}
 		declarations, lookupErr := s.LookupName(module, function, lookupOpts)
 		if lookupErr != nil {
 			return nil, lookupErr
 		}
 		for _, declaration := range declarations {
-			if arities != nil && isFunctionKind(declaration.Kind) && !arities[declaration.Arity] {
+			if arities != nil && parser.IsFunctionKind(declaration.Kind) && !arities[declaration.Arity] {
 				continue
 			}
 			declaration.IsDeclaration = true
-			appendNameLocation(&locations, seen, declaration)
+			add(declaration)
 		}
 	}
 	return locations, nil
@@ -542,13 +773,21 @@ func (s *Server) nameLocations(module, function string, refResults []store.Refer
 // arguments (`def f(a, b \\ 1)`, f/1 and f/2) is one function. A name with
 // no definition of the arity in the index (a generated or injected one) is
 // that arity alone.
-// whole is true when every definition of the name is in the set: the name
-// is one function, so no reference can be of another arity.
-func (s *Server) aritySet(module, function string, arity int) (set map[int]bool, whole bool) {
-	set = map[int]bool{arity: true}
+func (s *Server) aritySet(module, function string, arity int) map[int]bool {
 	defs, err := s.store.LookupFunction(module, function)
-	if err != nil || len(defs) == 0 {
-		defs = s.lookupThroughUseOfWithFollow(module, function, false)
+	if err != nil || !hasCallable(defs, arity, nil) {
+		injected := s.injectedCall(callTarget{module, function, -1}, false)
+		defs = append(defs, injected.rows...)
+	}
+	return declarationArities(defs, function, arity)
+}
+
+// A defaulted head and its full-arity implementation can be on different
+// lines. Resolve the family once from the indexed declaration rows.
+func declarationArities(defs []store.LookupResult, function string, arity int) map[int]bool {
+	set := map[int]bool{arity: true}
+	if len(defs) < 2 {
+		return set
 	}
 	type key struct {
 		path string
@@ -560,25 +799,25 @@ func (s *Server) aritySet(module, function string, arity int) (set map[int]bool,
 			lines[key{d.FilePath, d.Line}] = true
 		}
 	}
-	whole = len(lines) > 0
 	for _, d := range defs {
-		if lines[key{d.FilePath, d.Line}] {
+		if !lines[key{d.FilePath, d.Line}] {
+			continue
+		}
+		if d.Arity != arity {
+			// Two heads can share a line without sharing defaults. Only
+			// consult the source for these ambiguous index rows.
+			if fc := callerSpans.get(d.FilePath); fc != nil && len(fc.shared[d.Line]) > 0 {
+				same := slices.ContainsFunc(fc.shared[d.Line], func(c sharedClause) bool {
+					return c.caller.Function == function && c.minArity <= min(arity, d.Arity) && c.caller.Arity >= max(arity, d.Arity)
+				})
+				if !same {
+					continue
+				}
+			}
 			set[d.Arity] = true
-		} else if isFunctionKind(d.Kind) {
-			whole = false
 		}
 	}
-	return set, whole
-}
-
-// isFunctionKind reports whether a definition kind is a function or macro
-// (with an arity), not a module or a type.
-func isFunctionKind(kind string) bool {
-	switch kind {
-	case "def", "defp", "defmacro", "defmacrop", "defguard", "defguardp", "defdelegate":
-		return true
-	}
-	return false
+	return set
 }
 
 type nameLocationKey struct {
@@ -618,16 +857,13 @@ func filterArity(results []store.LookupResult, opts NameLookupOptions) []store.L
 	if !opts.HasArity || len(results) < 2 {
 		return results
 	}
-	var kept []store.LookupResult
 	for _, r := range results {
 		if r.Arity == opts.CallArity {
-			kept = append(kept, r)
+			// Like filterPublic, the lookup slice belongs to this request.
+			return slices.DeleteFunc(results, func(r store.LookupResult) bool { return r.Arity != opts.CallArity })
 		}
 	}
-	if len(kept) == 0 {
-		return results
-	}
-	return kept
+	return results
 }
 
 func filterLookupKind(results []store.LookupResult, kind NameKind) []store.LookupResult {
@@ -639,20 +875,6 @@ func filterLookupKind(results []store.LookupResult, kind NameKind) []store.Looku
 	default:
 		return results
 	}
-}
-
-func filterReferenceKind(results []store.ReferenceResult, kind NameKind) []store.ReferenceResult {
-	if kind == NameKindAny {
-		return results
-	}
-	filtered := results[:0]
-	for _, result := range results {
-		isType := result.Kind == "typespec"
-		if (kind == NameKindType) == isType {
-			filtered = append(filtered, result)
-		}
-	}
-	return filtered
 }
 
 // injectedDelegatesTo returns the defdelegate facades in a __using__ quote (or

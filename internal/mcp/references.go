@@ -53,7 +53,7 @@ func (h *Handler) references(ctx context.Context, args ReferencesParams) (string
 	var b strings.Builder
 	switch {
 	case len(refs) > 0:
-		h.writeReferences(&b, target, refs, function == "")
+		h.writeReferences(&b, module, function, refs)
 	case !h.moduleIndexed(module):
 		fmt.Fprintf(&b, "%s is not in the index. Use dexter_search to find the right name.%s\n", module, h.notWatchingNote())
 	case function == "":
@@ -72,7 +72,11 @@ func (h *Handler) references(ctx context.Context, args ReferencesParams) (string
 // writeReferences lists the references grouped by file, each with the code
 // that holds it: the function, or the test block or module body when the
 // reference is outside every def.
-func (h *Handler) writeReferences(b *strings.Builder, target string, refs []lsp.NameLocation, moduleOnly bool) {
+func (h *Handler) writeReferences(b *strings.Builder, module, function string, refs []lsp.NameLocation) {
+	target := module
+	if function != "" {
+		target += "." + function
+	}
 	sort.Slice(refs, func(i, j int) bool {
 		if refs[i].FilePath != refs[j].FilePath {
 			return refs[i].FilePath < refs[j].FilePath
@@ -99,13 +103,16 @@ func (h *Handler) writeReferences(b *strings.Builder, target string, refs []lsp.
 		if !ok {
 			line = r.Line
 		}
-		caller := callers.CallerAt(r.FilePath, r.Line)
-		fmt.Fprintf(b, "  %d: %s%s  [in %s]\n", line, strings.TrimSpace(srcLine), label, caller.Name())
+		var names []string
+		for _, caller := range callers.CallersOf(r.FilePath, r.Line, module, function, -1, false) {
+			names = append(names, caller.Name())
+		}
+		fmt.Fprintf(b, "  %d: %s%s  [in %s]\n", line, strings.TrimSpace(srcLine), label, strings.Join(names, ", "))
 		written++
 	}
 	if truncated > 0 {
 		fmt.Fprintf(b, "\n... and %s not shown.", plural(truncated, "more reference", "more references"))
-		if moduleOnly {
+		if function == "" {
 			b.WriteString(" Pass function to narrow the search.")
 		}
 		b.WriteString("\n")

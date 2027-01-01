@@ -305,3 +305,72 @@ end
 	out = e.callTool("dexter_search", map[string]any{"query": "qqqnothing"})
 	wantContains(t, out, "not file names; a space works as a dot")
 }
+
+func TestReferencesTool_SplitGuardImports(t *testing.T) {
+	e := setupUseChainProject(t)
+	e.indexFile("lib/my_app/guards.ex", `defmodule SharedLib.One do
+  defguard valid(x) when is_integer(x)
+end
+defmodule SharedLib.Two do
+  defguard valid(x, y) when x == y
+end
+defmodule MyApp.Flow do
+  import SharedLib.One
+  import SharedLib.Two
+  defguardp ready(x) when valid(x)
+  def run(x)
+      when ready(x)
+      when valid(x, :ok), do: x
+end
+`)
+	out := e.callTool("dexter_references", map[string]any{"module": "SharedLib.One", "function": "valid"})
+	wantContains(t, out, "10: defguardp ready(x) when valid(x)")
+	wantNotContains(t, out, "valid(x, :ok)")
+	out = e.callTool("dexter_references", map[string]any{"module": "MyApp.Flow", "function": "run", "callees": true})
+	wantContains(t, out, "MyApp.Flow.ready - defined at lib/my_app/guards.ex:10; called at line 12", "SharedLib.Two.valid - defined at lib/my_app/guards.ex:5; called at line 13")
+	wantNotContains(t, out, "SharedLib.One.valid")
+}
+
+func TestReferencesTool_SharedLineSameCallerDedupe(t *testing.T) {
+	e := setupUseChainProject(t)
+	e.indexFile("lib/my_app/shared_line.ex", `defmodule SharedLib.One do
+  def decorate(x), do: {:one, x}
+end
+defmodule MyApp.Flow do
+  def multi(0), do: SharedLib.One.decorate(0); def multi(x), do: SharedLib.One.decorate(x)
+end
+`)
+	out := e.callTool("dexter_references", map[string]any{"module": "SharedLib.One", "function": "decorate"})
+	wantContains(t, out, "[in MyApp.Flow.multi/1]")
+	wantNotContains(t, out, "MyApp.Flow.multi/1, MyApp.Flow.multi/1")
+}
+
+func TestReferencesTool_ConsumerInjectedFunction(t *testing.T) {
+	e := setupUseChainProject(t)
+	e.indexFile("lib/my_app/injected_refs.ex", `defmodule SharedLib.Base do
+  defmacro __using__(_) do
+    quote do
+      def work(x), do: {:ok, x}
+    end
+  end
+end
+defmodule MyApp.Worker do
+  use SharedLib.Base
+  def run(x), do: work(x)
+end
+defmodule MyApp.SecondWorker do
+  use SharedLib.Base
+  def work(x, y), do: {x, y}
+  def run_both(x), do: {work(x), work(x, 1)}
+end
+defmodule MyApp.Caller do
+  def call(x), do: MyApp.Worker.work(x)
+  def call_two(x), do: MyApp.SecondWorker.work(x, 2)
+end
+`)
+	out := e.callTool("dexter_references", map[string]any{"module": "MyApp.Worker", "function": "work"})
+	wantContains(t, out, "def run(x), do: work(x)", "def run_both(x), do: {work(x), work(x, 1)}", "def call(x), do: MyApp.Worker.work(x)")
+	wantNotContains(t, out, "call_two")
+	out = e.callTool("dexter_references", map[string]any{"module": "MyApp.SecondWorker", "function": "work"})
+	wantContains(t, out, "def run(x), do: work(x)", "def run_both(x), do: {work(x), work(x, 1)}", "def call(x), do: MyApp.Worker.work(x)", "def call_two(x), do: MyApp.SecondWorker.work(x, 2)")
+}

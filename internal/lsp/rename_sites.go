@@ -1,6 +1,7 @@
 package lsp
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -285,8 +286,9 @@ type siteFile struct {
 	// arities, when set, are the only arities to rename (a callback
 	// family); tokenIndex maps the offset of a name token to its index in
 	// the main token stream, for arityOK.
-	arities    *arityFilter
-	tokenIndex map[int]int
+	arities     *arityFilter
+	tokenIndex  map[int]int
+	interpArity map[int]int // call arity by byte offset inside #{}
 	// typeName holds the offsets of the name tokens in a typespec that are
 	// types: all but the name in a @spec or @callback head.
 	typeName map[int]bool
@@ -302,6 +304,7 @@ func (sf *siteFile) ensureTokens() {
 	src := []byte(strings.Join(sf.lines, "\n"))
 	res := parser.TokenizeFull(src)
 	sf.tf = NewTokenizedFileFromCache(res.Tokens, src, res.LineStarts, res.Interp)
+	sf.tf.interpSpans = res.InterpSpans
 	sf.lineStarts = res.LineStarts
 	sf.code = make(map[int]bool)
 	sf.call = make(map[int]bool)
@@ -314,23 +317,35 @@ func (sf *siteFile) ensureTokens() {
 			continue
 		}
 		end := parser.ScanTypespecEnd(src, toks, n, i)
-		for j := i + 1; j <= end && j < n; j++ {
+		for j := i + 1; j < end && j < n; j++ {
 			t := toks[j]
 			head := j == i+1 && kind != parser.TokAttrType
 			if !head && t.Kind == parser.TokIdent && t.End-t.Start == len(name) && string(src[t.Start:t.End]) == name {
 				sf.typeName[t.Start] = true
 			}
 		}
-		i = end
+		if end > i {
+			i = end - 1
+		}
 	}
+	interp := parser.InterpArities{Source: src, Spans: res.InterpSpans}
 	for k, toks := range [][]parser.Token{res.Tokens, res.Interp} {
 		for i, t := range toks {
+			if k == 0 && t.Kind == parser.TokAtom && t.End-t.Start == len(name)+1 && string(src[t.Start+1:t.End]) == name {
+				sf.tokenIndex[t.Start+1] = i
+			}
 			if t.Kind == parser.TokIdent && t.End-t.Start == len(name) && string(src[t.Start:t.End]) == name {
 				sf.code[t.Start] = true
 				if k == 0 {
 					sf.tokenIndex[t.Start] = i
-				}
-				if isCallToken(src, toks, i, k == 1) {
+					if _, call := parser.BareCall(src, toks, i, false); !sf.typeName[t.Start] && (call || parser.IsHeadName(toks, i)) {
+						sf.call[t.Start] = true
+					}
+				} else if a := interp.Arity(t); a >= 0 {
+					if sf.interpArity == nil {
+						sf.interpArity = make(map[int]int)
+					}
+					sf.interpArity[t.Start] = a
 					sf.call[t.Start] = true
 				}
 			}
@@ -373,17 +388,36 @@ func (sf *siteFile) codeColumns(line int, cols []int) []int {
 // lists, a single occurrence is the one the index resolved.
 func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token string) []int {
 	cols := s.siteColumnsAnyArity(sf, site, lineText, token)
-	if len(cols) > 0 && (site.kind == siteSpec || site.kind == siteTypespec || site.kind == "typespec") {
-		// A type of the function's name is not the function: in a
-		// typespec, only the name of a @spec or @callback head is.
-		sf.ensureTokens()
-		kept := cols[:0:0]
-		for _, c := range cols {
-			if !sf.typeName[sf.lineStarts[site.line-1]+c] {
-				kept = append(kept, c)
+	if len(site.importCols) > 0 {
+		// Exact keys and calls, checked again against the current buffer.
+		for _, col := range site.importCols {
+			if col >= 0 && col <= len(lineText) && strings.HasPrefix(lineText[col:], token) && isTokenBoundary(lineText, col, len(token)) {
+				cols = append(cols, col)
 			}
 		}
-		cols = kept
+		slices.Sort(cols)
+		cols = slices.Compact(cols)
+	}
+	// A line can hold both an export and a definition injected by
+	// its macro. A qualified call may also share it with a quoted call.
+	if site.bareOK && len(cols) > 0 && site.module != "" {
+		sf.ensureTokens()
+		cols = slices.DeleteFunc(cols, func(col int) bool {
+			offset := sf.lineStarts[site.line-1] + col
+			if _, qualified := sf.qualifierBefore(site.line, lineText, col); qualified {
+				return false
+			}
+			arity, _, _ := sf.arityAt(offset)
+			return len(sf.quotes.local(s, sf.tf, site.module, offset).lookup(token, arity)) > 0
+		})
+	}
+	// A use wins when siteCollector merges a typespec and a call on
+	// one line. Filter the actual columns even when the line is a call.
+	if len(cols) > 0 && (site.kind == siteSpec || site.kind == siteTypespec || len(sf.typeName) != 0) {
+		sf.ensureTokens()
+		cols = slices.DeleteFunc(cols, func(col int) bool {
+			return sf.typeName[sf.lineStarts[site.line-1]+col]
+		})
 	}
 	if site.localArities != nil && len(cols) > 0 {
 		sf.ensureTokens()
@@ -393,10 +427,8 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 				kept = append(kept, c)
 				continue
 			}
-			if i, ok := sf.tokenIndex[sf.lineStarts[site.line-1]+c]; ok {
-				if lo, hi, known := tokenArity(sf.tf.source, sf.tf.tokens, i); known && !anyArityIn(site.localArities, lo, hi) {
-					kept = append(kept, c)
-				}
+			if lo, hi, known := sf.arityAt(sf.lineStarts[site.line-1] + c); known && !anyArityIn(site.localArities, lo, hi) {
+				kept = append(kept, c)
 			}
 		}
 		cols = kept
@@ -405,14 +437,9 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 		sf.ensureTokens()
 		kept := cols[:0:0]
 		for _, c := range cols {
-			if _, qualified := sf.qualifierBefore(site.line, lineText, c); !qualified {
-				if i, ok := sf.tokenIndex[sf.lineStarts[site.line-1]+c]; ok {
-					if lo, hi, known := tokenArity(sf.tf.source, sf.tf.tokens, i); known && !anyArityIn(site.ownArities, lo, hi) {
-						continue
-					}
-				}
+			if _, qualified := sf.qualifierBefore(site.line, lineText, c); qualified || sf.arityOK(sf.lineStarts[site.line-1]+c, site.ownArities) {
+				kept = append(kept, c)
 			}
-			kept = append(kept, c)
 		}
 		cols = kept
 	}
@@ -427,7 +454,7 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 		// added the line (its own module, or the module the file imports).
 		module := site.module
 		if q, qualified := sf.qualifierBefore(site.line, lineText, c); qualified && q != "" {
-			module = s.qualifierModule(sf, site.line, q)
+			module = s.qualifierModule(sf, site.line, c, q)
 		}
 		if sf.arityOK(sf.lineStarts[site.line-1]+c, sf.arities.forModule(module)) {
 			out = append(out, c)
@@ -436,47 +463,36 @@ func (s *Server) siteColumns(sf *siteFile, site renameSite, lineText, token stri
 	return out
 }
 
-// arityOK reports whether the name token at offset has one of sf.arities: a
-// definition or a @spec head (with default arguments, a range of arities), a
-// call (one more argument when a pipe gives the first), a capture `&f/2`, or
-// a keyword key `f: 2`. An occurrence whose arity Dexter cannot read (in a
-// #{} interpolation, a call without parentheses) counts.
+func (sf *siteFile) arityAt(offset int) (lo, hi int, known bool) {
+	if i, ok := sf.tokenIndex[offset]; ok {
+		return tokenArity(sf.tf.source, sf.tf.tokens, i)
+	}
+	a, ok := sf.interpArity[offset]
+	return a, a, ok
+}
+
+// Keep unreadable calls. A declaration with defaults covers a range.
 func (sf *siteFile) arityOK(offset int, arities map[int]bool) bool {
-	i, ok := sf.tokenIndex[offset]
-	if !ok {
-		return true
-	}
-	toks, src := sf.tf.tokens, sf.tf.source
-	lo, hi, known := tokenArity(src, toks, i)
-	if !known {
-		return true
-	}
-	for a := range arities {
-		if a >= lo && a <= hi {
-			return true
-		}
-	}
-	return false
+	lo, hi, known := sf.arityAt(offset)
+	return !known || anyArityIn(arities, lo, hi)
 }
 
 // tokenArity reads the arity at the name token toks[i]; see arityOK. lo and
 // hi differ for a head with default arguments.
 func tokenArity(src []byte, toks []parser.Token, i int) (lo, hi int, known bool) {
+	if toks[i].Kind == parser.TokAtom {
+		a := parser.TupleKeyArity(src, toks, i)
+		return a, a, a >= 0
+	}
 	next := func(j int) int {
 		for j < len(toks) && (toks[j].Kind == parser.TokEOL || toks[j].Kind == parser.TokComment) {
 			j++
 		}
 		return j
 	}
-	prev := i - 1
-	head := false
-	if prev >= 0 {
-		switch toks[prev].Kind {
-		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
-			parser.TokDefguard, parser.TokDefguardp, parser.TokDefdelegate,
-			parser.TokAttrSpec, parser.TokAttrCallback:
-			head = true
-		}
+	headKind, head := parser.HeadKeywordToken(toks, i)
+	if headKind == parser.TokAttrType {
+		head = false
 	}
 	// A capture (`&f/2`, `&Mod.f/2`, `&(Mod.f/2)`) is read with the calls,
 	// by parser.CallArity.
@@ -500,7 +516,7 @@ func tokenArity(src []byte, toks []parser.Token, i int) (lo, hi int, known bool)
 		}
 		return 0, 0, false
 	}
-	if toks[prev].Kind == parser.TokAttrSpec || toks[prev].Kind == parser.TokAttrCallback {
+	if headKind == parser.TokAttrSpec || headKind == parser.TokAttrCallback {
 		n, defaults, _, _ := parser.CollectParams(src, toks, len(toks), j)
 		return n - defaults, n, true
 	}
@@ -517,7 +533,7 @@ func (s *Server) siteColumnsAnyArity(sf *siteFile, site renameSite, lineText, to
 	if len(cols) == 0 {
 		return cols
 	}
-	if site.fromIndex && len(cols) == 1 {
+	if site.fromIndex && len(cols) == 1 && len(site.importCols) == 0 {
 		// The occurrence that the index resolved; it is checked without
 		// tokenizing the file, because the index can attribute a call to
 		// the wrong module (a call in a module that `use`s another, or a
@@ -575,6 +591,9 @@ func (sf *siteFile) qualifierBefore(lineNum int, line string, col int) (q string
 	// A leading dot or a receiver at the start of the line can continue
 	// a path from a previous line, including MyApp. followed by Worker.run.
 	prefix := strings.TrimRight(line[:col], " \t")
+	if strings.HasSuffix(prefix, "..") {
+		return "", false
+	}
 	if strings.HasSuffix(prefix, ".") {
 		end := len(prefix) - 1
 		q, qualified = qualifierEndingAt(line, end)
@@ -583,7 +602,7 @@ func (sf *siteFile) qualifierBefore(lineNum int, line string, col int) (q string
 			prefix = strings.TrimRight(line[:end-len(q)], " \t")
 		}
 	}
-	if !strings.HasSuffix(prefix, ".") {
+	if !strings.HasSuffix(prefix, ".") || strings.HasSuffix(prefix, "..") {
 		if prefix != "" || lineNum <= 1 {
 			return q, qualified
 		}
@@ -623,33 +642,24 @@ func qualifierEndingAt(line string, end int) (q string, qualified bool) {
 }
 
 // qualifierModule returns the member module that the module expression q on
-// line (1-based) names, or "". A member's name, or the only member whose
-// name ends in q, needs no alias resolution.
-func (s *Server) qualifierModule(sf *siteFile, line int, q string) string {
-	match := ""
-	for _, m := range sf.modules {
-		if m == q {
-			return m
-		}
-		if strings.HasSuffix(m, "."+q) {
-			if match != "" {
-				match = ""
-				break
-			}
-			match = m
-		}
-	}
-	if match != "" {
-		return match
-	}
+// line (1-based) names, or "". Always resolve lexical aliases before checking
+// sf.modules so `alias Other, as: Tools` is never mistaken for `Elixir.Tools`.
+func (s *Server) qualifierModule(sf *siteFile, line, col int, q string) string {
 	sf.ensureTokens()
 	var resolved string
 	if rest, ok := strings.CutPrefix(q, "__MODULE__"); ok {
-		resolved = extractEnclosingModuleFromTokens(sf.tf.source, sf.tf.tokens, line-1) + rest
+		// Another call on this line may have added the site. Check the
+		// exact occurrence before binding __MODULE__ to the provider.
+		if sf.quotes.inCallerQuote(sf.tf.source, sf.tf.tokens, sf.tf.interpSpans, sf.lineStarts[line-1]+col) {
+			return ""
+		}
+		enclosing := extractEnclosingModuleFromTokens(sf.tf.source, sf.tf.tokens, line-1)
+		if enclosing == "" {
+			return ""
+		}
+		resolved = enclosing + rest
 	} else {
-		aliases := sf.tf.ExtractAliasesInScope(line - 1)
-		s.mergeAliasesFromUseTokenized(sf.tf, aliases)
-		resolved = resolveModule(q, aliases)
+		resolved = resolveModule(q, s.aliasesAt(sf.tf, line-1, col))
 	}
 	if slices.Contains(sf.modules, resolved) {
 		return resolved
@@ -658,25 +668,9 @@ func (s *Server) qualifierModule(sf *siteFile, line int, q string) string {
 }
 
 // qualifierIs reports whether the module expression q on line (1-based) of
-// the file names sf.module.
+// the file names one of sf.modules.
 func (s *Server) qualifierIs(sf *siteFile, line, col int, q string) bool {
-	in := func(m string) bool { return slices.Contains(sf.modules, m) }
-	if in(q) {
-		return true
-	}
-	sf.ensureTokens()
-	if rest, ok := strings.CutPrefix(q, "__MODULE__"); ok {
-		// Another call on this line may have added the site. Check the
-		// exact occurrence before binding __MODULE__ to the provider.
-		if sf.quotes.contains(sf.tf.source, sf.tf.tokens, sf.lineStarts[line-1]+col) {
-			return false
-		}
-		enclosing := extractEnclosingModuleFromTokens(sf.tf.source, sf.tf.tokens, line-1)
-		return enclosing != "" && in(enclosing+rest)
-	}
-	aliases := sf.tf.ExtractAliasesInScope(line - 1)
-	s.mergeAliasesFromUseTokenized(sf.tf, aliases)
-	return in(resolveModule(q, aliases))
+	return s.qualifierModule(sf, line, col, q) != ""
 }
 
 // parsedSource is a file's text and tokens, read once for a rename plan.
@@ -688,65 +682,9 @@ type parsedSource struct {
 	interpSpans []parser.Span
 	lineStarts  []int
 
-	modules  []string // the module at each line; see moduleAt
-	typespec []bool   // the lines in a typespec; see inTypespec
-}
-
-// bareCallArities returns, for each line, the arities of the unqualified
-// occurrences of name: a call, a capture, a pipe target, or a keyword key,
-// not a definition's own name. An occurrence whose arity cannot be read
-// gives -1. A call inside #{} is read from its interpolation.
-func (p *parsedSource) bareCallArities(name string) map[int][]int {
-	out := make(map[int][]int)
-	add := func(line, a int) {
-		for _, have := range out[line] {
-			if have == a {
-				return
-			}
-		}
-		out[line] = append(out[line], a)
-	}
-	for i, t := range p.tokens {
-		if t.Kind != parser.TokIdent || parser.TokenText(p.src, t) != name || parser.FollowsDot(p.tokens, i) {
-			continue
-		}
-		if i > 0 && isHeadKeyword(p.tokens[i-1].Kind) {
-			// A definition's own name is not a call of it. A line with only
-			// a head gets an empty list: it has no call.
-			if _, seen := out[t.Line]; !seen {
-				out[t.Line] = []int{}
-			}
-			continue
-		}
-		lo, hi, known := tokenArity(p.src, p.tokens, i)
-		if !known {
-			add(t.Line, -1)
-			continue
-		}
-		for a := lo; a <= hi; a++ {
-			add(t.Line, a)
-		}
-	}
-	interpArities := parser.InterpArities{Source: p.src, Spans: p.interpSpans}
-	for i, t := range p.interp {
-		if t.Kind != parser.TokIdent || parser.TokenText(p.src, t) != name || (i > 0 && p.interp[i-1].Kind == parser.TokDot) {
-			continue
-		}
-		add(t.Line, interpArities.Arity(t))
-	}
-	return out
-}
-
-// isHeadKeyword reports whether a token kind starts a definition head, whose
-// next name is the defined function.
-func isHeadKeyword(k parser.TokenKind) bool {
-	switch k {
-	case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
-		parser.TokDefguard, parser.TokDefguardp, parser.TokDefdelegate,
-		parser.TokAttrSpec, parser.TokAttrCallback:
-		return true
-	}
-	return false
+	modules       []string      // the module at each line; see moduleAt
+	typespec      []bool        // the lines in a typespec; see inTypespec
+	typespecSpans []parser.Span // exact byte intervals of typespecs; see inTypespecAt
 }
 
 // moduleAt is extractEnclosingModuleFromTokens for the 1-based line, from one
@@ -764,34 +702,51 @@ func (p *parsedSource) moduleAt(line int) string {
 	return p.modules[line]
 }
 
-// inTypespec is TokenizedFile.InTypespec for the 1-based line, from one pass
-// over the tokens for all the lines of the file.
-func (p *parsedSource) inTypespec(line int) bool {
-	if p.typespec == nil {
-		n := len(p.tokens)
-		last := 1
-		if n > 0 {
-			last = p.tokens[n-1].Line
-		}
-		p.typespec = make([]bool, last+2)
-		for i := 0; i < n; i++ {
-			switch p.tokens[i].Kind {
-			case parser.TokAttrType, parser.TokAttrSpec, parser.TokAttrCallback:
-				end := parser.ScanTypespecEnd(p.src, p.tokens, n, i)
-				endLine := last + 1
-				if end < n {
-					endLine = p.tokens[end].Line
-				}
-				for l := p.tokens[i].Line; l <= endLine && l < len(p.typespec); l++ {
-					p.typespec[l] = true
-				}
-				if end > i {
-					i = end
-				}
+func (p *parsedSource) buildTypespecs() {
+	if p.typespec != nil {
+		return
+	}
+	n := len(p.tokens)
+	last := 1
+	if n > 0 {
+		last = p.tokens[n-1].Line
+	}
+	p.typespec = make([]bool, last+2)
+	for i := 0; i < n; i++ {
+		switch p.tokens[i].Kind {
+		case parser.TokAttrType, parser.TokAttrSpec, parser.TokAttrCallback:
+			end := parser.ScanTypespecEnd(p.src, p.tokens, n, i)
+			endByte := len(p.src)
+			endLine := last + 1
+			if end < n {
+				endByte = p.tokens[end].Start
+				endLine = p.tokens[end].Line
+			}
+			p.typespecSpans = append(p.typespecSpans, parser.Span{Start: p.tokens[i].Start, End: endByte})
+			for l := p.tokens[i].Line; l <= endLine && l < len(p.typespec); l++ {
+				p.typespec[l] = true
+			}
+			if end > i {
+				i = end - 1
 			}
 		}
 	}
+}
+
+// inTypespec is TokenizedFile.InTypespec for the 1-based line, from one pass
+// over the tokens for all the lines of the file.
+func (p *parsedSource) inTypespec(line int) bool {
+	p.buildTypespecs()
 	return line >= 0 && line < len(p.typespec) && p.typespec[line]
+}
+
+// inTypespecAt reports whether byte offset lies inside a typespec attribute,
+// preserving calls after `;` on `@spec run() :: atom(); def run(), do: f()`.
+func (p *parsedSource) inTypespecAt(offset int) bool {
+	p.buildTypespecs()
+	spans := p.typespecSpans
+	i := sort.Search(len(spans), func(i int) bool { return spans[i].End > offset })
+	return i < len(spans) && spans[i].Start <= offset
 }
 
 // moduleLines returns, for each 1-based line, the module that
@@ -819,8 +774,10 @@ func selfCallLines(p *parsedSource, name string) []int {
 		for i := 0; i+2 < len(toks); i++ {
 			if (toks[i].Kind == parser.TokModule || toks[i].Kind == parser.TokIdent) && parser.TokenText(p.src, toks[i]) == "__MODULE__" &&
 				toks[i+1].Kind == parser.TokDot && toks[i+2].Kind == parser.TokIdent &&
+				parser.OnlyTriviaBetween(p.src, toks[i].End, toks[i+1].Start) &&
+				parser.OnlyTriviaBetween(p.src, toks[i+1].End, toks[i+2].Start) &&
 				parser.TokenText(p.src, toks[i+2]) == name {
-				if !quotes.contains(p.src, p.tokens, toks[i+2].Start) {
+				if !quotes.inCallerQuote(p.src, p.tokens, p.interpSpans, toks[i+2].Start) {
 					lines = append(lines, toks[i+2].Line)
 				}
 			}
@@ -829,14 +786,31 @@ func selfCallLines(p *parsedSource, name string) []int {
 	return lines
 }
 
+type quoteSpan struct {
+	parser.Span
+	from, limit  int
+	allowUnquote bool
+}
+
 // quoteSpans holds disjoint source byte ranges, built on the first self
 // call. Literals include all their interpolations, even on a closing line
 // shared with code outside the quote.
-type quoteSpans []parser.Span
+type quoteSpans []quoteSpan
 
-func (q *quoteSpans) contains(src []byte, tokens []parser.Token, offset int) bool {
+func (q *quoteSpans) inCallerQuote(src []byte, tokens []parser.Token, interpSpans []parser.Span, offset int) bool {
+	span, ok := q.at(src, tokens, offset)
+	if !ok {
+		return false
+	}
+	return !span.allowUnquote || !parser.InsideUnquoteRange(src, tokens, interpSpans, span.from, span.limit, offset)
+}
+
+func (q *quoteSpans) at(src []byte, tokens []parser.Token, offset int) (quoteSpan, bool) {
 	if *q == nil {
 		*q = quoteSpans{}
+		if !bytes.Contains(src, []byte("quote")) {
+			return quoteSpan{}, false
+		}
 		w := parser.NewTokenWalker(src, tokens)
 		for w.More() {
 			i := w.Pos()
@@ -844,103 +818,24 @@ func (q *quoteSpans) contains(src []byte, tokens []parser.Token, offset int) boo
 			if tokens[i].Kind != parser.TokIdent || parser.TokenText(src, tokens[i]) != "quote" || parser.FollowsDot(tokens, i) {
 				continue
 			}
-			start, end := parser.ScanQuoteBody(src, tokens, i+1)
+			start, end, allow := parser.ScanQuoteBodyWithOptions(src, tokens, i+1)
 			if start < end {
-				*q = append(*q, parser.Span{Start: tokens[start].Start, End: tokens[end-1].End})
+				*q = append(*q, quoteSpan{
+					Span:         parser.Span{Start: tokens[start].Start, End: tokens[end-1].End},
+					from:         start,
+					limit:        end,
+					allowUnquote: allow && bytes.Contains(src[tokens[start].Start:tokens[end-1].End], []byte("unquote")),
+				})
 				w.AdvanceTo(end)
 			}
 		}
 	}
 	spans := *q
 	i := sort.Search(len(spans), func(i int) bool { return spans[i].End > offset })
-	return i < len(spans) && spans[i].Start <= offset
-}
-
-// importOptions are the only: or except: options of one import.
-type importOptions struct {
-	kind  string           // "", "only", or "except"
-	names map[string][]int // function → the lines of its keys in the list
-	all   string           // only: :functions or only: :macros
-}
-
-// imports reports whether the import brings name (a macro when macro) in.
-func (o importOptions) imports(name string, macro bool) bool {
-	switch o.kind {
-	case "only":
-		if _, ok := o.names[name]; ok {
-			return true
-		}
-		return (o.all == ":functions" && !macro) || (o.all == ":macros" && macro)
-	case "except":
-		_, ok := o.names[name]
-		return !ok
+	if i == len(spans) || spans[i].Start > offset {
+		return quoteSpan{}, false
 	}
-	return true
-}
-
-// parseImportOptions reads the options of the import on line (1-based) from
-// the file's tokens, so a keyword list over several lines counts: `only: [`
-// on one line and `foo: 1` on the next.
-func parseImportOptions(p *parsedSource, line int) importOptions {
-	opts := importOptions{names: map[string][]int{}}
-	toks := p.tokens
-	i := 0
-	for i < len(toks) && (toks[i].Kind != parser.TokImport || toks[i].Line != line) {
-		i++
-	}
-	if i == len(toks) {
-		return opts
-	}
-	// The module name, then a comma before any option.
-	i++
-	for i < len(toks) && (toks[i].Kind == parser.TokModule || toks[i].Kind == parser.TokDot || toks[i].Kind == parser.TokIdent) {
-		i++
-	}
-	if i >= len(toks) || toks[i].Kind != parser.TokComma {
-		return opts
-	}
-	depth := 0
-	key := ""
-	lastSig := parser.TokComma
-	for i++; i < len(toks); i++ {
-		t := toks[i]
-		switch t.Kind {
-		case parser.TokEOF:
-			return opts
-		case parser.TokEOL, parser.TokComment:
-			// A statement goes on after a comma, a colon, or an open bracket.
-			if depth == 0 && lastSig != parser.TokComma && lastSig != parser.TokColon {
-				return opts
-			}
-			continue
-		case parser.TokOpenBracket, parser.TokOpenParen, parser.TokOpenBrace:
-			depth++
-		case parser.TokCloseBracket, parser.TokCloseParen, parser.TokCloseBrace:
-			depth--
-			if depth < 0 {
-				return opts
-			}
-		case parser.TokDo, parser.TokEnd:
-			return opts
-		case parser.TokIdent:
-			if i+1 < len(toks) && toks[i+1].Kind == parser.TokColon {
-				name := parser.TokenText(p.src, t)
-				switch {
-				case depth == 0 && (name == "only" || name == "except"):
-					key = name
-					opts.kind = name
-				case depth == 1 && key != "":
-					opts.names[name] = append(opts.names[name], t.Line)
-				}
-			}
-		case parser.TokAtom:
-			if depth == 0 && key == "only" {
-				opts.all = parser.TokenText(p.src, t)
-			}
-		}
-		lastSig = t.Kind
-	}
-	return opts
+	return spans[i], true
 }
 
 // hasImplBefore reports whether the attributes right above line (1-based)
@@ -967,49 +862,6 @@ func hasImplBefore(text string, line int) bool {
 		}
 	}
 	return false
-}
-
-// isCallToken reports whether the identifier toks[i] is a call (`foo(`,
-// `foo arg`, `|> foo`), a capture (`&foo/1`), or the name in a definition or
-// a @spec, rather than a variable of the same name. interp is true for the
-// #{} stream, which has no parentheses: there the source decides.
-func isCallToken(src []byte, toks []parser.Token, i int, interp bool) bool {
-	t := toks[i]
-	if interp {
-		j := t.End
-		for j < len(src) && (src[j] == ' ' || src[j] == '\t') {
-			j++
-		}
-		return j < len(src) && src[j] == '('
-	}
-	if i > 0 {
-		switch p := toks[i-1]; p.Kind {
-		case parser.TokDef, parser.TokDefp, parser.TokDefmacro, parser.TokDefmacrop,
-			parser.TokDefguard, parser.TokDefguardp, parser.TokDefdelegate,
-			parser.TokAttrSpec, parser.TokAttrCallback, parser.TokPipe:
-			return true
-		case parser.TokOther:
-			if parser.TokenText(src, p) == "&" {
-				return true
-			}
-		case parser.TokEOL:
-			// `|>` at the end of the line before.
-			for k := i - 1; k >= 0; k-- {
-				if toks[k].Kind == parser.TokPipe {
-					return true
-				}
-				if toks[k].Kind != parser.TokEOL && toks[k].Kind != parser.TokComment {
-					break
-				}
-			}
-		}
-	}
-	if i+1 < len(toks) && toks[i+1].Kind == parser.TokOpenParen {
-		return true
-	}
-	// A call without parentheses, `foo arg`, by the rule that the parser
-	// and findBareCallLines use, so that the line and the column agree.
-	return parser.NoParenArgCount(src, toks, i) >= 0
 }
 
 // anyArityIn reports whether arities has an arity from lo to hi.

@@ -6,12 +6,13 @@ import (
 	"strings"
 
 	"github.com/remoteoss/dexter/internal/lsp"
+	"github.com/remoteoss/dexter/internal/parser"
 	"github.com/remoteoss/dexter/internal/store"
 )
 
 type ModuleAPIParams struct {
 	Module         string `json:"module" jsonschema:"fully-qualified module name, e.g. MyApp.Accounts (aliases are not resolved)"`
-	IncludePrivate bool   `json:"include_private,omitempty" jsonschema:"also list defp/defmacrop definitions (default false)"`
+	IncludePrivate bool   `json:"include_private,omitempty" jsonschema:"also list defp/defmacrop/defguardp definitions (default false)"`
 	ProjectParam
 }
 
@@ -74,7 +75,8 @@ func (h *Handler) moduleAPI(ctx context.Context, args ModuleAPIParams) (string, 
 	// Bucket by section, preserving store order (name, arity).
 	sections := map[string][]store.CompletionResult{}
 	for _, f := range funcs {
-		sections[sectionFor(f.Kind)] = append(sections[sectionFor(f.Kind)], f)
+		section := sectionFor(f.Kind)
+		sections[section] = append(sections[section], f)
 	}
 
 	docs := h.newDocExtractor()
@@ -157,6 +159,9 @@ func (h *Handler) moduleAPI(ctx context.Context, args ModuleAPIParams) (string, 
 }
 
 func sectionFor(kind string) string {
+	if parser.IsPrivateFunctionKind(kind) {
+		return "private"
+	}
 	switch kind {
 	case "defmacro":
 		return "macros"
@@ -166,8 +171,6 @@ func sectionFor(kind string) string {
 		return "delegates"
 	case "type", "opaque":
 		return "types"
-	case "defp", "defmacrop", "defguardp":
-		return "private"
 	default:
 		return "functions"
 	}
